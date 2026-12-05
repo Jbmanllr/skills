@@ -3,16 +3,27 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Reusable Agent Skills compatible with skills.sh and the Agent Skills specification.",
+  "description": "Harness- and agent-agnostic Agent Skills compatible with skills.sh and the Agent Skills specification, plus skill-doctor deterministic linting.",
   "license": "MIT",
   "engines": {
     "node": ">=22.20.0"
   },
   "scripts": {
     "validate": "node scripts/validate-skills.mjs",
-    "test": "node --test scripts/validate-skills.test.mjs"
+    "doctor": "node tools/skill-doctor/src/cli.ts",
+    "doctor:changed": "node tools/skill-doctor/src/cli.ts --scope changed",
+    "doctor:catalog": "node tools/skill-doctor/src/cli.ts --mode catalog",
+    "new-skill": "node scripts/new-skill.ts",
+    "docs:sync": "node scripts/sync-rules-doc.ts",
+    "docs:check": "node scripts/sync-rules-doc.ts --check",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test 'scripts/*.test.mjs' 'tools/skill-doctor/tests/**/*.test.ts'"
+  },
+  "dependencies": {
+    "yaml": "^2.7.0"
   },
   "devDependencies": {
-    "yaml": "^2.7.0"
+    "@types/node": "^26.6.11",
+    "typescript": "^7.0.2"
   }
 }

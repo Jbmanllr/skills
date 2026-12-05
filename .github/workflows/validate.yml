@@ -168,6 +168,7 @@ jobs:
         shell: bash
         env:
           DO_NOT_TRACK: "1"
+          NO_COLOR: "1"
           NPM_CONFIG_IGNORE_SCRIPTS: "true"
         run: |
           set -euo pipefail
@@ -223,9 +224,10 @@ jobs:
               process.exit(1);
             }
 
+            const stripAnsi = (s) => (s || "").replace(/\u001b\[[0-9;?]*[ -/]*[@-~]/g, "");
             const hasSlug = (out, slug) => {
               const escaped = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-              return new RegExp(`(?:^|[^a-z0-9-])${escaped}(?:$|[^a-z0-9-])`).test(out || "");
+              return new RegExp(`(?:^|[^a-z0-9-])${escaped}(?:$|[^a-z0-9-])`).test(stripAnsi(out));
             };
 
             const pubOut = process.env.PUBLIC_OUT || "";

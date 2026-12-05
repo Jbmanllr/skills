@@ -13,7 +13,7 @@ Canonical terms shared across `Jbmanllr/skills` and aligned with sibling reposit
 
 ## Verification & Hygiene Concepts
 
-- **RED Gate**: Observing a real agent failure before writing or expanding a skill. Prevents one-shot speculative skills that empirically degrade pass rates.
+- **RED Gate**: Observing a real agent failure before writing or expanding a skill. Prevents one-shot speculative skills, which have been associated with lower pass rates in benchmark diagnostics when generated without execution feedback.
 - **Gate 0**: Fast, offline, zero-LLM static security and integrity screening (`skill-doctor` `security/*` and `spec/file-integrity` rules, aligned by finding kind with `../llm-eval`'s static `_gate0.py` scanner; see ADR-0001 for the exact accord/divergence table). Never guarantees immunity against semantic router-steering attacks (CORSA) and never replaces behavioral evaluation.
 - **Autofix Class**: Strict safety tier assigned to every `skill-doctor` rule:
   - `safe`: Mechanical, semantics-preserving fix allowed under `--fix` (e.g., removing UTF-8 BOM, CRLF to LF, verified Windows backslash to POSIX slash). Never follows symlinks or transforms invalid UTF-8 bytes.

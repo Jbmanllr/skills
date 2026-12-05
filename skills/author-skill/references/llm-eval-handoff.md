@@ -5,7 +5,7 @@ Use this reference when a user requests formal behavioral evaluation, multi-arm 
 ## 1. Strict Repository Boundary
 
 - **Skills repository (authoring & Gate 0):** Owns `SKILL.md`, bundled `references/` / `scripts/` / `assets/`, and deterministic static linting (`skill-doctor`). Never add an LLM evaluation harness, provider SDK, or statistical runner to a skills repository.
-- **Evaluation repository (`Jbmanllr/llm-eval`):** Owns behavioral multi-arm experiments (`Absent` / `Available` / `Forced` and `v1 vs v2`), paired statistical inference, sealed holdouts, digest verification, and isolated `--network=none` Docker Gate 1 / Gate 3 security scanners.
+- **Evaluation repository (`Jbmanllr/llm-eval`):** Owns behavioral multi-arm experiments (`Absent` / `Available` / `Forced` and `v1 vs v2`), paired statistical inference, sealed holdouts, digest verification, offline `--network=none` Docker Gate 1 scanners, and the planned `v0.2` Gate 3 dynamic sandbox (internal network with a controlled sink).
 - **Bundle cleanliness rule:** Never place evaluation manifests, test suites, grading scripts, or sealed holdout data inside `skills/<skill-name>/`. Pass the skill directory path (or immutable Git commit SHA) to `llm-eval` as a **read-only input**.
 
 ## 2. Pre-Flight Checklist (Before Leaving the Skills Repo)

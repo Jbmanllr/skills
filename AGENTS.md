@@ -42,6 +42,7 @@ Write all repository files (code, skills, ADRs, glossary, documentation, comment
 ## Reference pointers
 
 - **Authoring guide, cross-harness limits, `skills.sh.json`, publishing:** read `CONTRIBUTING.md`.
+- **Foundational research archive (authoring methods, 15-harness matrix, linters, Gate 0 security, eval boundary):** read `docs/research/README.md`.
 - **Architecture & Gate 0 accord/divergence with `../llm-eval`:** read `docs/adr/0001-skill-doctor-architecture-and-rule-unification.md`.
 - **Adding or changing a `skill-doctor` rule (false-positive & SemVer discipline):** read `docs/HOW-TO-WRITE-A-RULE.md` and `docs/RULES.md`.
 - **Canonical vocabulary & rejected concepts:** read `GLOSSARY.md` and `.out-of-scope/`.

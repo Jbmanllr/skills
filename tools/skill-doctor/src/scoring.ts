@@ -23,7 +23,8 @@ export function computeScores(diagnostics: readonly Diagnostic[]): {
     counts.set(area, { errors: 0, warnings: 0, infos: 0 });
   }
 
-  let totalErrors = 0;
+  let heavyErrors = 0;
+  let standardErrors = 0;
   let totalWarnings = 0;
   let totalInfos = 0;
 
@@ -32,7 +33,11 @@ export function computeScores(diagnostics: readonly Diagnostic[]): {
     if (!bucket) continue;
     if (d.severity === "error") {
       bucket.errors += 1;
-      totalErrors += 1;
+      if (d.area === "security" || d.area === "spec") {
+        heavyErrors += 1;
+      } else {
+        standardErrors += 1;
+      }
     } else if (d.severity === "warning") {
       bucket.warnings += 1;
       totalWarnings += 1;
@@ -53,8 +58,9 @@ export function computeScores(diagnostics: readonly Diagnostic[]): {
     };
   });
 
-  // Overall score weights security & spec errors slightly heavier while staying 0..100 transparent.
-  const overallPenalty = totalErrors * 12 + totalWarnings * 3 + Math.min(totalInfos, 10) * 0.5;
+  // Overall score weights security & spec errors slightly heavier (15 vs 12) while staying 0..100 transparent.
+  const overallPenalty =
+    heavyErrors * 15 + standardErrors * 12 + totalWarnings * 3 + Math.min(totalInfos, 10) * 0.5;
   const score = Math.max(0, Math.round(100 - overallPenalty));
 
   return { score, areaScores };

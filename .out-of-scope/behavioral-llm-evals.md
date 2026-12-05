@@ -1,9 +1,12 @@
 # Out of Scope: Behavioral LLM Evaluation Harnesses
 
-This repository does **not** implement LLM execution runners, multi-arm behavioral benchmarks, LLM-as-judge rubrics, Docker sandboxes, or statistical inference engines.
+## Rejected Concept
 
-## Why
+Embedding an LLM evaluation harness (Inspect AI runner, multi-arm `Absent` / `Available` / `Forced` trial loops, statistical inference, LLM-as-judge rubrics, sealed holdouts, or Docker `--network=none` Gate 1 / Gate 3 dynamic security scanners) inside `Jbmanllr/skills`.
 
-1. **Single clear boundary:** Sibling repository `../llm-eval` (`Jbmanllr/llm-eval`, Apache-2.0, Python >= 3.12) owns the complete scientific behavioral evaluation stack (Inspect AI 3-arm / 5-arm protocol, `eval-stats`, sealed Holdout, pure host graders, and Docker `--network=none` Gate 1 / Gate 3 security scanners).
-2. **Zero-LLM guarantee here:** Keeping `Jbmanllr/skills` 100% deterministic, zero-LLM, and zero-network-by-default ensures `< 1 s` local feedback and zero API cost or credential requirements for contributors and CI.
-3. **Clean seam:** `skill-doctor` aligns its rule metadata 1:1 with `../llm-eval`'s Gate 0 (`G0_*`) and Spec 04 portability diagnostic codes so static checks and behavioral evaluation share one canonical vocabulary.
+## Rationale
+
+- Sibling repository `../llm-eval` (`Jbmanllr/llm-eval`, Apache-2.0, Python `>= 3.12`) already owns the full scientific behavioral evaluation stack, paired statistics, sealed holdouts (`ADR-0013`), and isolated Docker Gate 1 / Gate 3 security execution.
+- `Jbmanllr/skills` owns authoring, deterministic sub-second static linting (`skill-doctor` Gate 0, aligned by finding kind per `docs/adr/0001-skill-doctor-architecture-and-rule-unification.md`), scaffolding, and read-only catalog health auditing with **zero LLM calls** and **zero default network egress**.
+- Keeping behavioral evals strictly in `../llm-eval` prevents duplicated schemas, API-key leakage into a zero-secret skills CI, eval suites leaking into `skills/<name>/` bundles, and slow or flaky PR checks.
+- When formal behavioral evaluation is requested from this repository, agents follow the light-coupling handoff guide in `skills/author-skill/references/llm-eval-handoff.md`.

@@ -57,6 +57,8 @@ export interface StrictYamlResult {
   readonly bodyStartLine: number;
 }
 
+export type FileReadSkipReason = "symlink" | "special-file" | "oversize" | "read-error";
+
 export interface SkillFileRecord {
   readonly relPath: string;
   readonly absPath: string;
@@ -65,6 +67,7 @@ export interface SkillFileRecord {
   readonly sizeBytes: number;
   readonly execBit: boolean;
   readonly rawBytes: Buffer | null;
+  readonly readSkipReason?: FileReadSkipReason;
 }
 
 export interface OpenAiYamlArtifact {
@@ -87,6 +90,8 @@ export interface SkillArtifact {
   readonly depth: number;
   readonly dirIsSymlink: boolean;
   readonly skillMdIsSymlink: boolean;
+  readonly skillMdTooLarge: boolean;
+  readonly skillMdReadError: string | null;
   readonly rawBytes: Buffer;
   readonly utf8Text: string;
   readonly invalidUtf8: boolean;
@@ -175,6 +180,7 @@ export interface DoctorOptions {
   readonly target?: DoctorTarget;
   readonly contextTokens?: number;
   readonly baseline?: BaselineFile | null;
+  readonly allowSecurityBaseline?: boolean;
   readonly fix?: boolean;
   readonly unsafeFix?: boolean;
   readonly dryRun?: boolean;
@@ -185,6 +191,7 @@ export interface DoctorResult {
   readonly scope: DoctorScope;
   readonly target: DoctorTarget;
   readonly skillCount: number;
+  readonly evaluatedSkillCount: number;
   readonly diagnostics: readonly Diagnostic[];
   readonly suppressedCount: number;
   readonly staleBaselineCount: number;

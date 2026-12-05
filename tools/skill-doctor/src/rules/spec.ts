@@ -1,53 +1,29 @@
 import { existsSync, readFileSync } from "node:fs";
-import { join } from "node:path";
+import { isAbsolute, join, relative, resolve } from "node:path";
 import type { Diagnostic, DoctorMode, SkillArtifact } from "../types.ts";
 import {
+  HARNESS_LIMITS,
   RESERVED_NAME_SUBSTRINGS,
   RESERVED_SKILL_NAMES,
   SPEC_LIMITS,
 } from "../thresholds.ts";
 import { countCodepoints, formatCutoffExcerpt } from "../parsers/markdown.ts";
-import { getRuleDescriptor } from "./registry.ts";
+import { makeDiag } from "./diag.ts";
 
-function makeDiag(
-  ruleId: string,
-  params: {
-    readonly severity?: "error" | "warning" | "info";
-    readonly mode: DoctorMode;
-    readonly skill: string;
-    readonly filePath: string;
-    readonly line?: number;
-    readonly subject?: string;
-    readonly message: string;
-    readonly hint?: string;
-  },
-): Diagnostic {
-  const desc = getRuleDescriptor(ruleId);
-  const defaultSev = params.mode === "repo" ? desc.defaultSeverity.repo : desc.defaultSeverity.catalog;
-  const severity = params.severity ?? (defaultSev === "disabled" ? "info" : defaultSev);
-  return {
-    ruleId: desc.id,
-    area: desc.area,
-    severity,
-    skill: params.skill,
-    filePath: params.filePath,
-    line: params.line,
-    subject: params.subject,
-    message: params.message,
-    hint: params.hint,
-    llmEvalCode: desc.llmEvalCode,
-    autofix: desc.autofix,
-  };
+const YAML_11_BOOL_SCALARS = new Set(["yes", "no", "on", "off", "y", "n"]);
+const SKILLS_SH_ALLOWED_KEYS = new Set(["$schema", "schema", "notGrouped", "groupings", "paths"]);
+const SKILLS_SH_GROUP_ALLOWED_KEYS = new Set(["title", "description", "skills"]);
+const SKILLS_SH_PATH_RE = /^\.\/[^\\]+$/;
+
+function isQuotedYamlScalar(raw: string): boolean {
+  return (
+    (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) ||
+    (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2)
+  );
 }
 
 function unquoteYamlScalar(raw: string): string {
-  if (
-    (raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2) ||
-    (raw.startsWith("'") && raw.endsWith("'") && raw.length >= 2)
-  ) {
-    return raw.slice(1, -1);
-  }
-  return raw;
+  return isQuotedYamlScalar(raw) ? raw.slice(1, -1) : raw;
 }
 
 export function runSpecRulesOnSkill(
@@ -55,6 +31,7 @@ export function runSpecRulesOnSkill(
   mode: DoctorMode,
 ): readonly Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
+  const skillPrefix = skill.skillMdRelPath.replace(/SKILL\.md$/i, "");
 
   // 1. spec/utf8-bom
   if (skill.hasBom) {
@@ -67,11 +44,36 @@ export function runSpecRulesOnSkill(
         subject: "utf8-bom",
         message: "SKILL.md begins with a UTF-8 BOM (EF BB BF), which breaks Codex frontmatter parsing",
         hint: "Strip the leading BOM (safe-fixable via --fix).",
+        llmEvalCode: ["BOM_OR_STRICT_YAML"],
       }),
     );
   }
 
-  // 2. spec/file-integrity
+  // 2. spec/file-integrity (SKILL.md + whole-payload Gate 0 coverage & symlink checks)
+  if (skill.skillMdTooLarge) {
+    diagnostics.push(
+      makeDiag("spec/file-integrity", {
+        mode,
+        skill: skill.name,
+        filePath: skill.skillMdRelPath,
+        subject: "skill-md-oversize",
+        message: `SKILL.md exceeds ${HARNESS_LIMITS.maxSkillMdReadBytes.toLocaleString("en-US")} byte safety read limit and could not be scanned completely`,
+        llmEvalCode: ["G0_INVALID_MANIFEST"],
+      }),
+    );
+  }
+  if (skill.skillMdReadError !== null) {
+    diagnostics.push(
+      makeDiag("spec/file-integrity", {
+        mode,
+        skill: skill.name,
+        filePath: skill.skillMdRelPath,
+        subject: "skill-md-unreadable",
+        message: `SKILL.md could not be read: ${skill.skillMdReadError}`,
+        llmEvalCode: ["G0_INVALID_MANIFEST"],
+      }),
+    );
+  }
   if (skill.invalidUtf8) {
     diagnostics.push(
       makeDiag("spec/file-integrity", {
@@ -80,6 +82,7 @@ export function runSpecRulesOnSkill(
         filePath: skill.skillMdRelPath,
         subject: "invalid-utf8",
         message: "SKILL.md is not valid UTF-8",
+        llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
     );
   }
@@ -91,6 +94,7 @@ export function runSpecRulesOnSkill(
         filePath: skill.skillMdRelPath,
         subject: "nul-byte",
         message: "SKILL.md contains NUL (0x00) bytes",
+        llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
     );
   }
@@ -102,6 +106,7 @@ export function runSpecRulesOnSkill(
         filePath: skill.skillMdRelPath,
         subject: "filename-casing",
         message: `Skill manifest must use exact filename "SKILL.md" (found "${skill.actualSkillMdFilename}")`,
+        llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
     );
   }
@@ -114,8 +119,74 @@ export function runSpecRulesOnSkill(
         subject: "skill-md-symlink",
         message: "SKILL.md is a symlink; Codex silently skips symlinked SKILL.md files",
         hint: "Store SKILL.md as a regular file (symlink the parent skill directory instead if needed).",
+        llmEvalCode: ["SKILL_MD_SYMLINK", "G0_SYMLINK_OR_SPECIAL"],
       }),
     );
+  }
+  if (skill.dirIsSymlink && mode === "repo") {
+    diagnostics.push(
+      makeDiag("spec/file-integrity", {
+        mode,
+        skill: skill.name,
+        filePath: skill.skillMdRelPath,
+        subject: "skill-dir-symlink",
+        message: "Skill directory is a symlink inside repository; store authored skills as regular directories",
+        llmEvalCode: ["G0_SYMLINK_OR_SPECIAL"],
+      }),
+    );
+  }
+
+  // Whole-payload coverage: never silently skip symlinks, special files, oversize files, or unreadable files.
+  for (const file of skill.files) {
+    if (file.relPath === skill.actualSkillMdFilename) continue;
+    if (!file.readSkipReason) continue;
+    const filePath = `${skillPrefix}${file.relPath}`;
+    if (file.readSkipReason === "symlink") {
+      diagnostics.push(
+        makeDiag("spec/file-integrity", {
+          mode,
+          skill: skill.name,
+          filePath,
+          subject: `payload-symlink:${file.relPath}`,
+          message: `Symlink "${file.relPath}" inside skill payload is forbidden (can escape skill root or evade static Gate 0 scanning)`,
+          llmEvalCode: ["G0_SYMLINK_OR_SPECIAL"],
+        }),
+      );
+    } else if (file.readSkipReason === "special-file") {
+      diagnostics.push(
+        makeDiag("spec/file-integrity", {
+          mode,
+          skill: skill.name,
+          filePath,
+          subject: `payload-special:${file.relPath}`,
+          message: `Non-regular special file "${file.relPath}" inside skill payload cannot be scanned safely`,
+          llmEvalCode: ["G0_SYMLINK_OR_SPECIAL"],
+        }),
+      );
+    } else if (file.readSkipReason === "oversize") {
+      diagnostics.push(
+        makeDiag("spec/file-integrity", {
+          mode,
+          skill: skill.name,
+          filePath,
+          subject: `payload-oversize:${file.relPath}`,
+          message: `Payload file "${file.relPath}" (${file.sizeBytes.toLocaleString("en-US")} bytes) exceeds ${HARNESS_LIMITS.maxGate0ReadBytes.toLocaleString("en-US")}-byte Gate 0 scan limit (incomplete security coverage)`,
+          hint: "Remove large artifacts from skill bundles so Gate 0 can inspect 100% of payload bytes.",
+          llmEvalCode: [],
+        }),
+      );
+    } else if (file.readSkipReason === "read-error") {
+      diagnostics.push(
+        makeDiag("spec/file-integrity", {
+          mode,
+          skill: skill.name,
+          filePath,
+          subject: `payload-unreadable:${file.relPath}`,
+          message: `Payload file "${file.relPath}" could not be read for Gate 0 security inspection`,
+          llmEvalCode: [],
+        }),
+      );
+    }
   }
 
   // 3. spec/strict-yaml
@@ -130,6 +201,7 @@ export function runSpecRulesOnSkill(
         subject: "crlf",
         message: "SKILL.md uses CRLF (\\r\\n) line endings; several validators require LF",
         hint: "Convert line endings to LF (safe-fixable via --fix).",
+        llmEvalCode: [],
       }),
     );
   }
@@ -145,6 +217,7 @@ export function runSpecRulesOnSkill(
           subject: "yaml-parse",
           message: `invalid YAML frontmatter: ${err}`,
           hint: 'Quote YAML values containing ": " or indicator characters and avoid tabs, duplicate keys, anchors, or aliases.',
+          llmEvalCode: ["BOM_OR_STRICT_YAML", "G0_INVALID_MANIFEST"],
         }),
       );
     }
@@ -170,6 +243,7 @@ export function runSpecRulesOnSkill(
           rawNameValue === undefined
             ? "Missing required `name` field in frontmatter"
             : `Frontmatter \`name\` must be a non-empty string (parsed as ${typeof rawNameValue}${rawScalarText ? ` from raw scalar "${rawScalarText}"` : ""})`,
+        llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
     );
   } else {
@@ -183,6 +257,25 @@ export function runSpecRulesOnSkill(
           line: nameLine,
           subject: "scalar-coercion",
           message: `Frontmatter \`name\` raw text "${rawScalarText}" differs from parsed value "${cleanName}"`,
+          llmEvalCode: ["G0_INVALID_MANIFEST"],
+        }),
+      );
+    }
+    if (
+      rawScalarText !== undefined &&
+      !isQuotedYamlScalar(rawScalarText) &&
+      YAML_11_BOOL_SCALARS.has(rawScalarText.toLowerCase())
+    ) {
+      diagnostics.push(
+        makeDiag("spec/valid-name", {
+          mode,
+          skill: skill.name,
+          filePath: skill.skillMdRelPath,
+          line: nameLine,
+          subject: "yaml11-bool-name",
+          message: `Unquoted \`name: ${rawScalarText}\` is coerced to a boolean by YAML 1.1 parsers (PyYAML / llm-eval)`,
+          hint: `Quote the value (name: "${cleanName}") or choose a non-boolean slug.`,
+          llmEvalCode: ["G0_INVALID_MANIFEST"],
         }),
       );
     }
@@ -195,6 +288,7 @@ export function runSpecRulesOnSkill(
           line: nameLine,
           subject: "name-length",
           message: `\`name\` exceeds ${SPEC_LIMITS.maxNameLength} characters`,
+          llmEvalCode: [],
         }),
       );
     }
@@ -207,6 +301,7 @@ export function runSpecRulesOnSkill(
           line: nameLine,
           subject: "name-pattern",
           message: `\`name\` "${cleanName}" must be lowercase alphanumeric with single hyphens (no leading, trailing, or consecutive hyphens)`,
+          llmEvalCode: [],
         }),
       );
     }
@@ -219,6 +314,7 @@ export function runSpecRulesOnSkill(
           line: nameLine,
           subject: "dir-mismatch",
           message: `\`name\` "${cleanName}" must match parent directory "${skill.dirName}"`,
+          llmEvalCode: ["NAME_DIR_MISMATCH"],
         }),
       );
     }
@@ -236,6 +332,7 @@ export function runSpecRulesOnSkill(
           subject: `reserved:${cleanName}`,
           message: `\`name\` "${cleanName}" uses a reserved or built-in colliding slug`,
           hint: "Choose a distinct, vendor-neutral slug (e.g. skill-audit instead of skill-doctor).",
+          llmEvalCode: [],
         }),
       );
     }
@@ -253,6 +350,7 @@ export function runSpecRulesOnSkill(
         line: descLine,
         subject: "missing-description",
         message: "Missing required non-empty `description` string in frontmatter",
+        llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
     );
   } else {
@@ -266,6 +364,7 @@ export function runSpecRulesOnSkill(
           line: descLine,
           subject: "description-length",
           message: `\`description\` exceeds ${SPEC_LIMITS.maxDescriptionCodepoints} characters (${descCodepoints} chars): "${formatCutoffExcerpt(rawDesc, SPEC_LIMITS.maxDescriptionCodepoints)}"`,
+          llmEvalCode: ["DESC_OVER_LIMIT"],
         }),
       );
     }
@@ -279,6 +378,7 @@ export function runSpecRulesOnSkill(
           subject: "angle-brackets",
           message: "`description` contains '<' or '>' characters, which break claude.ai/Skills API XML listing validation",
           hint: "Replace angle-bracket placeholders with [brackets] or plain prose.",
+          llmEvalCode: [],
         }),
       );
     }
@@ -296,6 +396,7 @@ export function runSpecRulesOnSkill(
           line: keyLines.get("license"),
           subject: "license-type",
           message: "`license` must be a non-empty string",
+          llmEvalCode: [],
         }),
       );
     }
@@ -312,6 +413,7 @@ export function runSpecRulesOnSkill(
           line: keyLines.get("compatibility"),
           subject: "compatibility-type",
           message: "`compatibility` must be a non-empty string",
+          llmEvalCode: [],
         }),
       );
     } else if (countCodepoints(compat) > SPEC_LIMITS.maxCompatibilityLength) {
@@ -323,6 +425,7 @@ export function runSpecRulesOnSkill(
           line: keyLines.get("compatibility"),
           subject: "compatibility-length",
           message: `\`compatibility\` exceeds ${SPEC_LIMITS.maxCompatibilityLength} characters (${countCodepoints(compat)} chars): "${formatCutoffExcerpt(compat, SPEC_LIMITS.maxCompatibilityLength)}"`,
+          llmEvalCode: [],
         }),
       );
     }
@@ -339,28 +442,47 @@ export function runSpecRulesOnSkill(
           filePath: skill.skillMdRelPath,
           line: metaLine,
           subject: "metadata-type",
-          message: "`metadata` must be a flat key-value mapping",
+          message: "`metadata` must be a flat key-value string mapping",
+          llmEvalCode: ["G0_INVALID_MANIFEST"],
         }),
       );
     } else {
       for (const [k, v] of Object.entries(meta)) {
         if (k === "internal") {
-          if (typeof v !== "boolean") {
-            diagnostics.push(
-              makeDiag("spec/fields-and-config", {
-                mode,
-                skill: skill.name,
-                filePath: skill.skillMdRelPath,
-                line: metaLine,
-                subject: "metadata.internal",
-                message: `\`metadata.internal\` must be a YAML boolean (\`true\` / \`false\`), got ${typeof v}`,
-                hint: "Use unquoted `internal: true` so `npx skills add` skips WIP/internal skills.",
-              }),
-            );
+          const validString = v === "true" || v === "false" || v === "1" || v === "0";
+          const isBool = typeof v === "boolean";
+          if (!validString) {
+            if (isBool && mode === "catalog") {
+              diagnostics.push(
+                makeDiag("spec/fields-and-config", {
+                  mode,
+                  severity: "info",
+                  skill: skill.name,
+                  filePath: skill.skillMdRelPath,
+                  line: metaLine,
+                  subject: "metadata.internal",
+                  message: '`metadata.internal` uses a YAML boolean; prefer quoted `"true"` / `"false"` for strict agentskills.io string-map compliance',
+                  llmEvalCode: [],
+                }),
+              );
+            } else {
+              diagnostics.push(
+                makeDiag("spec/fields-and-config", {
+                  mode,
+                  skill: skill.name,
+                  filePath: skill.skillMdRelPath,
+                  line: metaLine,
+                  subject: "metadata.internal",
+                  message: `\`metadata.internal\` must be a quoted string ("true" / "false") per agentskills.io string-map spec and vercel-labs/skills, got ${typeof v}`,
+                  hint: 'Use quoted `internal: "true"` (accepted by both agentskills.io and `npx skills add`).',
+                  llmEvalCode: [],
+                }),
+              );
+            }
           }
           continue;
         }
-        if (v === null || typeof v === "object") {
+        if (typeof v !== "string") {
           diagnostics.push(
             makeDiag("spec/fields-and-config", {
               mode,
@@ -368,7 +490,9 @@ export function runSpecRulesOnSkill(
               filePath: skill.skillMdRelPath,
               line: metaLine,
               subject: `metadata.${k}`,
-              message: `\`metadata.${k}\` must be a flat scalar string value (nested objects/arrays fail strict agentskills.io validators)`,
+              message: `\`metadata.${k}\` must be a string value per agentskills.io specification (got ${v === null ? "null" : Array.isArray(v) ? "array" : typeof v})`,
+              hint: `Quote non-string scalars (e.g. ${k}: "${String(v)}").`,
+              llmEvalCode: [],
             }),
           );
         }
@@ -393,6 +517,7 @@ export function runSpecRulesOnSkill(
           line: toolsLine,
           subject: "allowed-tools-type",
           message: "`allowed-tools` must be a non-empty space-separated string",
+          llmEvalCode: [],
         }),
       );
     } else {
@@ -409,6 +534,7 @@ export function runSpecRulesOnSkill(
             line: toolsLine,
             subject: "allowed-tools-wildcard",
             message: "`allowed-tools` grants an unbounded wildcard or unrestricted Bash tool",
+            llmEvalCode: [],
           }),
         );
       }
@@ -416,6 +542,28 @@ export function runSpecRulesOnSkill(
   }
 
   return diagnostics;
+}
+
+export function extractValidSkillsShPaths(rootDir: string): readonly string[] {
+  const configPath = join(rootDir, "skills.sh.json");
+  if (!existsSync(configPath)) return [];
+  try {
+    const parsed = JSON.parse(readFileSync(configPath, "utf8")) as Record<string, unknown>;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return [];
+    const paths = parsed["paths"];
+    if (!Array.isArray(paths)) return [];
+    const valid: string[] = [];
+    for (const p of paths) {
+      if (typeof p !== "string" || !SKILLS_SH_PATH_RE.test(p)) continue;
+      const abs = resolve(rootDir, p);
+      const rel = relative(rootDir, abs);
+      if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) continue;
+      valid.push(abs);
+    }
+    return valid;
+  } catch {
+    return [];
+  }
 }
 
 export function runSkillsShConfigRule(
@@ -440,6 +588,7 @@ export function runSkillsShConfigRule(
         filePath: "skills.sh.json",
         subject: "skills-sh-json-parse",
         message: `skills.sh.json: invalid JSON (${msg})`,
+        llmEvalCode: [],
       }),
     );
     return diagnostics;
@@ -453,12 +602,45 @@ export function runSkillsShConfigRule(
         filePath: "skills.sh.json",
         subject: "skills-sh-json-root",
         message: "skills.sh.json: root must be a JSON object",
+        llmEvalCode: [],
       }),
     );
     return diagnostics;
   }
 
   const record = parsed as Record<string, unknown>;
+
+  for (const key of Object.keys(record)) {
+    if (!SKILLS_SH_ALLOWED_KEYS.has(key)) {
+      diagnostics.push(
+        makeDiag("spec/fields-and-config", {
+          mode,
+          skill: "skills.sh.json",
+          filePath: "skills.sh.json",
+          subject: `skills-sh-json-key:${key}`,
+          message: `skills.sh.json: unknown top-level property "${key}" (not allowed by skills.sh schema)`,
+          llmEvalCode: [],
+        }),
+      );
+    }
+  }
+
+  if ("notGrouped" in record) {
+    const ng = record["notGrouped"];
+    if (ng !== "top" && ng !== "bottom") {
+      diagnostics.push(
+        makeDiag("spec/fields-and-config", {
+          mode,
+          skill: "skills.sh.json",
+          filePath: "skills.sh.json",
+          subject: "skills-sh-json-notGrouped",
+          message: `skills.sh.json: \`notGrouped\` must be "top" or "bottom" (got ${JSON.stringify(ng)})`,
+          llmEvalCode: [],
+        }),
+      );
+    }
+  }
+
   const groupings = record["groupings"];
   const paths = record["paths"];
   const hasGroupings = Array.isArray(groupings) && groupings.length > 0;
@@ -472,19 +654,81 @@ export function runSkillsShConfigRule(
         filePath: "skills.sh.json",
         subject: "skills-sh-json-empty",
         message: "skills.sh.json: must define at least one non-empty `groupings` or `paths` entry",
+        llmEvalCode: [],
       }),
     );
   }
 
+  if (paths !== undefined) {
+    if (!Array.isArray(paths) || paths.length === 0) {
+      diagnostics.push(
+        makeDiag("spec/fields-and-config", {
+          mode,
+          skill: "skills.sh.json",
+          filePath: "skills.sh.json",
+          subject: "skills-sh-json-paths",
+          message: "skills.sh.json: `paths` must be a non-empty array of ./relative paths",
+          llmEvalCode: [],
+        }),
+      );
+    } else {
+      const seenPaths = new Set<string>();
+      for (const [idx, entry] of paths.entries()) {
+        if (typeof entry !== "string" || !SKILLS_SH_PATH_RE.test(entry)) {
+          diagnostics.push(
+            makeDiag("spec/fields-and-config", {
+              mode,
+              skill: "skills.sh.json",
+              filePath: "skills.sh.json",
+              subject: `paths[${idx}]`,
+              message: `skills.sh.json: paths[${idx}] must be a string matching "^\\./[^\\\\]+$" (got ${JSON.stringify(entry)})`,
+              llmEvalCode: [],
+            }),
+          );
+          continue;
+        }
+        const abs = resolve(rootDir, entry);
+        const rel = relative(rootDir, abs);
+        if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+          diagnostics.push(
+            makeDiag("spec/fields-and-config", {
+              mode,
+              skill: "skills.sh.json",
+              filePath: "skills.sh.json",
+              subject: `paths[${idx}]`,
+              message: `skills.sh.json: paths[${idx}] ("${entry}") must stay inside the repository (and cannot be repository root)`,
+              llmEvalCode: [],
+            }),
+          );
+          continue;
+        }
+        if (seenPaths.has(entry)) {
+          diagnostics.push(
+            makeDiag("spec/fields-and-config", {
+              mode,
+              skill: "skills.sh.json",
+              filePath: "skills.sh.json",
+              subject: `paths-dup:${entry}`,
+              message: `skills.sh.json: duplicate path "${entry}" in \`paths\``,
+              llmEvalCode: [],
+            }),
+          );
+        }
+        seenPaths.add(entry);
+      }
+    }
+  }
+
   if (groupings !== undefined) {
-    if (!Array.isArray(groupings)) {
+    if (!Array.isArray(groupings) || groupings.length === 0 || groupings.length > 50) {
       diagnostics.push(
         makeDiag("spec/fields-and-config", {
           mode,
           skill: "skills.sh.json",
           filePath: "skills.sh.json",
           subject: "skills-sh-json-groupings",
-          message: "skills.sh.json: `groupings` must be an array",
+          message: "skills.sh.json: `groupings` must be an array of 1–50 group objects",
+          llmEvalCode: [],
         }),
       );
     } else {
@@ -497,44 +741,85 @@ export function runSkillsShConfigRule(
               filePath: "skills.sh.json",
               subject: `groupings[${idx}]`,
               message: `skills.sh.json: groupings[${idx}] must be an object`,
+              llmEvalCode: [],
             }),
           );
           continue;
         }
         const g = group as Record<string, unknown>;
-        if (typeof g["title"] !== "string" || g["title"].trim() === "") {
+        for (const gk of Object.keys(g)) {
+          if (!SKILLS_SH_GROUP_ALLOWED_KEYS.has(gk)) {
+            diagnostics.push(
+              makeDiag("spec/fields-and-config", {
+                mode,
+                skill: "skills.sh.json",
+                filePath: "skills.sh.json",
+                subject: `groupings[${idx}].${gk}`,
+                message: `skills.sh.json: groupings[${idx}] has unknown property "${gk}"`,
+                llmEvalCode: [],
+              }),
+            );
+          }
+        }
+        if (typeof g["title"] !== "string" || g["title"].trim() === "" || g["title"].length > 120) {
           diagnostics.push(
             makeDiag("spec/fields-and-config", {
               mode,
               skill: "skills.sh.json",
               filePath: "skills.sh.json",
               subject: `groupings[${idx}].title`,
-              message: `skills.sh.json: groupings[${idx}] missing \`title\``,
+              message: `skills.sh.json: groupings[${idx}].title must be a 1–120 character string`,
+              llmEvalCode: [],
+            }),
+          );
+        }
+        if ("description" in g && (typeof g["description"] !== "string" || g["description"].length > 500)) {
+          diagnostics.push(
+            makeDiag("spec/fields-and-config", {
+              mode,
+              skill: "skills.sh.json",
+              filePath: "skills.sh.json",
+              subject: `groupings[${idx}].description`,
+              message: `skills.sh.json: groupings[${idx}].description must be a string <= 500 characters`,
+              llmEvalCode: [],
             }),
           );
         }
         const slugs = g["skills"];
-        if (!Array.isArray(slugs) || slugs.length === 0) {
+        if (!Array.isArray(slugs) || slugs.length === 0 || slugs.length > 500) {
           diagnostics.push(
             makeDiag("spec/fields-and-config", {
               mode,
               skill: "skills.sh.json",
               filePath: "skills.sh.json",
               subject: `groupings[${idx}].skills`,
-              message: `skills.sh.json: groupings[${idx}] must have a non-empty \`skills\` array`,
+              message: `skills.sh.json: groupings[${idx}] must define a non-empty \`skills\` array (1–500 entries)`,
+              llmEvalCode: [],
             }),
           );
           continue;
         }
         for (const slug of slugs) {
-          if (typeof slug !== "string" || !knownSkillNames.has(slug)) {
+          if (typeof slug !== "string" || slug.trim() === "" || slug.length > 120) {
             diagnostics.push(
               makeDiag("spec/fields-and-config", {
                 mode,
                 skill: "skills.sh.json",
                 filePath: "skills.sh.json",
-                subject: `groupings[${idx}]:${String(slug)}`,
-                message: `skills.sh.json: groupings[${idx}] references unknown skill "${String(slug)}"`,
+                subject: `groupings[${idx}].skills`,
+                message: `skills.sh.json: groupings[${idx}] contains invalid skill slug ${JSON.stringify(slug)}`,
+                llmEvalCode: [],
+              }),
+            );
+          } else if (!knownSkillNames.has(slug)) {
+            diagnostics.push(
+              makeDiag("spec/fields-and-config", {
+                mode,
+                skill: "skills.sh.json",
+                filePath: "skills.sh.json",
+                subject: `groupings[${idx}]:${slug}`,
+                message: `skills.sh.json: unknown skill "${slug}" in group "${String(g["title"] ?? idx)}"`,
+                llmEvalCode: [],
               }),
             );
           }

@@ -22,7 +22,7 @@ function writeSkill(repoDir: string, relDir: string, content: string): string {
   return fullDir;
 }
 
-test("portability/frontmatter-keys: errors on vendor keys in repo mode, warns on allowed-tools, and stays informational in catalog mode", () => {
+test("portability/frontmatter-keys: errors on vendor keys, unknown keys, and allowed-tools in repo mode; stays non-blocking in catalog mode", () => {
   withTempRepo((dir) => {
     writeSkill(
       dir,
@@ -51,9 +51,9 @@ test("portability/frontmatter-keys: errors on vendor keys in repo mode, warns on
       repoFindings.some((d) => d.subject === "disable-model-invocation" && d.severity === "error"),
     );
     assert.ok(repoFindings.some((d) => d.subject === "version" && d.severity === "error"));
-    assert.ok(repoFindings.some((d) => d.subject === "allowed-tools" && d.severity === "warning"));
+    assert.ok(repoFindings.some((d) => d.subject === "allowed-tools" && d.severity === "error"));
     assert.ok(
-      repoFindings.some((d) => d.subject === "unknown-typo-field" && d.severity === "warning"),
+      repoFindings.some((d) => d.subject === "unknown-typo-field" && d.severity === "error"),
     );
 
     const catalogResult = runDoctor({
@@ -71,9 +71,9 @@ test("portability/frontmatter-keys: errors on vendor keys in repo mode, warns on
   });
 });
 
-test("portability/no-harness-lock-in: flags harness tools, body DSL, vendor paths, and model slugs while staying quiet on fenced examples and prohibitions", () => {
+test("portability/no-harness-lock-in: scans SKILL.md and references/, catches expanded vendor tokens/paths/models, and stays quiet on Sass vars and prohibitions", () => {
   withTempRepo((dir) => {
-    writeSkill(
+    const lockedDir = writeSkill(
       dir,
       "locked-skill",
       [
@@ -82,26 +82,34 @@ test("portability/no-harness-lock-in: flags harness tools, body DSL, vendor path
         'description: "Detect harness lock-in leaks. Use when auditing prose."',
         "---",
         "",
-        "Call the Skill tool with \"grilling\" and run AskUserQuestion.",
-        "Pass $ARGUMENTS to !`git status` inside ${CLAUDE_SKILL_DIR} or .claude/skills/foo.",
-        "Invoke $other-skill using claude-opus-4-5 and then run /compact.",
+        'Call the Skill tool with "grilling", use Task tool, Bash tool, WebFetch, apply_patch, and AskUserQuestion.',
+        "Pass $ARGUMENTS to !`git status` inside ${CLAUDE_SKILL_DIR} or ~/.claude/skills/foo or $HOME/.codex/config.",
+        "Invoke $other-skill using claude-3-5-sonnet-20241022 or gemini-1.5-pro and run /compact instead of waiting.",
+        "See [extra](references/extra.md).",
         "",
       ].join("\n"),
     );
+    mkdirSync(join(lockedDir, "references"), { recursive: true });
+    writeFileSync(
+      join(lockedDir, "references", "extra.md"),
+      "In this reference, call AskUserQuestion and inspect '.cursor/rules/foo.mdc'.\n",
+      "utf8",
+    );
 
-    // Adversarial false-positive trap: clean capability-neutral prose + fenced examples + explicit prohibitions + standard env vars.
+    // Adversarial false-positive trap: clean neutral prose + Sass variable + fenced examples + explicit preceding prohibitions.
     writeSkill(
       dir,
       "clean-neutral",
       [
         "---",
         "name: clean-neutral",
-        'description: "Audit portability without lock-in. Use when checking skills."',
+        'description: "Audit portability and SCSS variables without lock-in. Use when checking styles."',
         "---",
         "",
         "Read the file, ask the user in plain text, and run the verification command.",
         "Never use $ARGUMENTS, ${CLAUDE_SKILL_DIR}, or the Skill tool in portable skills.",
         "Use `$HOME` and `$PATH` and `$TMPDIR` when resolving local paths.",
+        "Set `$primary-color: #112233` or `color: $primary-color` in your SCSS theme.",
         "",
         "```markdown",
         "Avoid: Call the Skill tool or !`cmd` or .claude/settings.json",
@@ -117,27 +125,27 @@ test("portability/no-harness-lock-in: flags harness tools, body DSL, vendor path
     assert.ok(lockedFindings.some((d) => d.message.includes("Skill tool")));
     assert.ok(lockedFindings.some((d) => d.message.includes("AskUserQuestion")));
     assert.ok(lockedFindings.some((d) => d.message.includes("$ARGUMENTS")));
-    assert.ok(lockedFindings.some((d) => d.message.includes("!`")));
-    assert.ok(lockedFindings.some((d) => d.message.includes("${CLAUDE_SKILL_DIR}")));
-    assert.ok(lockedFindings.some((d) => d.message.includes("$other-skill")));
-    assert.ok(lockedFindings.some((d) => d.message.includes("claude-opus-4-5")));
+    assert.ok(lockedFindings.some((d) => d.message.includes("~/.claude/")));
+    assert.ok(lockedFindings.some((d) => d.message.includes("claude-3-5-sonnet")));
+    assert.ok(lockedFindings.some((d) => d.filePath.endsWith("references/extra.md") && d.message.includes("AskUserQuestion")));
+    assert.ok(lockedFindings.some((d) => d.filePath.endsWith("references/extra.md") && d.message.includes(".cursor/")));
 
     const cleanFindings = result.diagnostics.filter(
       (d) => d.ruleId === "portability/no-harness-lock-in" && d.skill === "clean-neutral",
     );
-    assert.deepEqual(cleanFindings, [], "clean neutral skill with prohibitions & fences must stay quiet");
+    assert.deepEqual(cleanFindings, [], "clean neutral skill with Sass vars, prohibitions & fences must stay quiet");
   });
 });
 
-test("portability/description-limits: catches Codex 1021 truncation, Copilot UTF-16 >1024, and metadata.short-description shadowing", () => {
+test("portability/description-limits: allows exact 1,024 ASCII codepoints (Codex intact), catches Copilot UTF-16 >1024 and short-description shadowing", () => {
   withTempRepo((dir) => {
-    // 1022 codepoints (valid <=1024 spec, warns for Codex 1021)
+    // 1,024 ASCII codepoints is VALID on agentskills.io AND intact on Codex (render.rs:1228)!
     writeSkill(
       dir,
-      "codex-trunc",
-      `---\nname: codex-trunc\ndescription: "${"a".repeat(1022)}"\n---\n\nBody text here.\n`,
+      "codex-exact-1024",
+      `---\nname: codex-exact-1024\ndescription: "Use when auditing exact boundary descriptions. ${"a".repeat(977)}"\n---\n\nBody text here.\n`,
     );
-    // 1020 ASCII + 3 emojis = 1023 codepoints (valid spec) but 1026 UTF-16 code units (drops on Copilot CLI!)
+    // 1020 ASCII + 3 non-BMP emojis = 1023 codepoints (valid spec) but 1026 UTF-16 code units (drops on Copilot CLI!)
     writeSkill(
       dir,
       "utf16-drop",
@@ -163,7 +171,11 @@ test("portability/description-limits: catches Codex 1021 truncation, Copilot UTF
     const defFindings = defRes.diagnostics.filter(
       (d) => d.ruleId === "portability/description-limits",
     );
-    assert.ok(defFindings.some((d) => d.skill === "codex-trunc" && d.message.includes("1,021")));
+    assert.deepEqual(
+      defFindings.filter((d) => d.skill === "codex-exact-1024"),
+      [],
+      "1,024 ASCII codepoints must not emit phantom codex-1021 warning",
+    );
     assert.ok(
       defFindings.some(
         (d) => d.skill === "utf16-drop" && d.severity === "warning" && d.message.includes("UTF-16"),
@@ -181,14 +193,18 @@ test("portability/description-limits: catches Codex 1021 truncation, Copilot UTF
   });
 });
 
-test("portability/body-size-caps & portability/discovery-depth & portability/optional-sidecar-health", () => {
+test("portability/body-size-caps, discovery-depth, optional-sidecar-health & root vendor plugin manifests enforce hard boundaries in repo mode", () => {
   withTempRepo((dir) => {
-    const bigBody = ("This is a long instruction line for testing caps.\n").repeat(520);
+    const bigBody = "This is a long instruction line for testing caps.\n".repeat(520);
     writeSkill(
       dir,
       "big-body",
       `---\nname: big-body\ndescription: "Check body size ceilings across harnesses. Use when testing."\n---\n\n${bigBody}`,
     );
+    // Exact 500 lines with trailing newline must NOT trigger lines-500!
+    const exact500 = `---\nname: exact-500\ndescription: "Check exact 500-line count with trailing newline. Use when testing."\n---\n\n${"line\n".repeat(495)}`;
+    writeSkill(dir, "exact-500", exact500);
+
     writeSkill(
       dir,
       "category/nested-skill",
@@ -203,34 +219,59 @@ test("portability/body-size-caps & portability/discovery-depth & portability/opt
     const sidecarDir = writeSkill(
       dir,
       "bad-sidecar",
-      '---\nname: bad-sidecar\ndescription: "Skill with broken openai.yaml sidecar. Use when testing."\n---\n\nBody text here.\n',
+      '---\nname: bad-sidecar\ndescription: "Skill with bad openai.yaml sidecar. Use when testing."\n---\n\nBody text here.\n',
     );
     mkdirSync(join(sidecarDir, "agents"), { recursive: true });
     writeFileSync(
       join(sidecarDir, "agents", "openai.yaml"),
-      "policy:\n  allow_implicit_invocation: false\n  broken: [unclosed\n",
+      'policy:\n  allow_implicit_invocation: "nope"\n',
       "utf8",
     );
+
+    // Root vendor plugin manifest directory must fail in repo mode!
+    mkdirSync(join(dir, ".claude-plugin"), { recursive: true });
+    writeFileSync(join(dir, ".claude-plugin", "plugin.json"), "{}\n", "utf8");
 
     const result = runDoctor({ rootDir: dir, mode: "repo" });
     assert.ok(
       result.diagnostics.some(
-        (d) => d.ruleId === "portability/body-size-caps" && d.skill === "big-body" && d.message.includes("24,000"),
+        (d) =>
+          d.ruleId === "portability/body-size-caps" &&
+          d.skill === "big-body" &&
+          d.severity === "error" &&
+          d.message.includes("24,000"),
       ),
     );
     assert.ok(
       result.diagnostics.some(
-        (d) => d.ruleId === "portability/body-size-caps" && d.skill === "big-body" && d.message.includes("500"),
+        (d) =>
+          d.ruleId === "portability/body-size-caps" &&
+          d.skill === "big-body" &&
+          d.severity === "error" &&
+          d.message.includes("500"),
+      ),
+    );
+    assert.deepEqual(
+      result.diagnostics.filter(
+        (d) => d.ruleId === "portability/body-size-caps" && d.skill === "exact-500",
+      ),
+      [],
+      "500-line file with trailing newline must count as 500 lines, not 501",
+    );
+    assert.ok(
+      result.diagnostics.some(
+        (d) =>
+          d.ruleId === "portability/discovery-depth" &&
+          d.skill === "nested-skill" &&
+          d.severity === "error",
       ),
     );
     assert.ok(
       result.diagnostics.some(
-        (d) => d.ruleId === "portability/discovery-depth" && d.skill === "nested-skill" && d.severity === "warning",
-      ),
-    );
-    assert.ok(
-      result.diagnostics.some(
-        (d) => d.ruleId === "portability/discovery-depth" && d.skill === "too-deep" && d.severity === "error",
+        (d) =>
+          d.ruleId === "portability/discovery-depth" &&
+          d.skill === "too-deep" &&
+          d.severity === "error",
       ),
     );
     assert.ok(
@@ -239,7 +280,15 @@ test("portability/body-size-caps & portability/discovery-depth & portability/opt
           d.ruleId === "portability/optional-sidecar-health" &&
           d.skill === "bad-sidecar" &&
           d.severity === "error" &&
-          d.message.includes("fails open"),
+          d.subject === "openai-yaml-policy-allow-implicit-type",
+      ),
+    );
+    assert.ok(
+      result.diagnostics.some(
+        (d) =>
+          d.ruleId === "portability/optional-sidecar-health" &&
+          d.subject === "vendor-plugin-manifest:.claude-plugin" &&
+          d.severity === "error",
       ),
     );
   });

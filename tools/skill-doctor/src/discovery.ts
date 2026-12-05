@@ -10,6 +10,7 @@ import { basename, dirname, join, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 import type {
   DoctorMode,
+  FileReadSkipReason,
   OpenAiYamlArtifact,
   SkillArtifact,
   SkillFileRecord,
@@ -17,7 +18,9 @@ import type {
 import { HARNESS_LIMITS } from "./thresholds.ts";
 import { extractAndParseFrontmatter, parseStrictYamlDocument } from "./parsers/strict-yaml.ts";
 
-const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true });
+// ignoreBOM: true ensures decoded text preserves leading U+FEFF consistently so
+// explicit BOM stripping never trims the first '-' of '---'.
+const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
 export interface DiscoveryRoot {
   readonly path: string;
@@ -28,12 +31,23 @@ function toPosix(p: string): string {
   return sep === "\\" ? p.replaceAll("\\", "/") : p;
 }
 
-function safeDecodeUtf8(buf: Buffer): { text: string; invalid: boolean } {
+export function safeDecodeUtf8(buf: Buffer): { text: string; invalid: boolean } {
   try {
     return { text: STRICT_UTF8_DECODER.decode(buf), invalid: false };
   } catch {
     return { text: buf.toString("utf8"), invalid: true };
   }
+}
+
+export function countPhysicalLines(text: string): number {
+  if (text.length === 0) return 0;
+  const trimmedTrailingNewline = text.endsWith("\r\n")
+    ? text.slice(0, -2)
+    : text.endsWith("\n") || text.endsWith("\r")
+      ? text.slice(0, -1)
+      : text;
+  if (trimmedTrailingNewline.length === 0) return 1;
+  return trimmedTrailingNewline.split(/\r\n|\n|\r/).length;
 }
 
 /**
@@ -81,6 +95,16 @@ function collectWholePayloadFiles(skillDir: string): readonly SkillFileRecord[] 
       try {
         lstat = lstatSync(absPath);
       } catch {
+        files.push({
+          relPath,
+          absPath,
+          isSymlink: false,
+          isRegularFile: false,
+          sizeBytes: 0,
+          execBit: false,
+          rawBytes: null,
+          readSkipReason: "read-error",
+        });
         continue;
       }
 
@@ -93,6 +117,7 @@ function collectWholePayloadFiles(skillDir: string): readonly SkillFileRecord[] 
           sizeBytes: 0,
           execBit: false,
           rawBytes: null,
+          readSkipReason: "symlink",
         });
         continue;
       }
@@ -106,11 +131,18 @@ function collectWholePayloadFiles(skillDir: string): readonly SkillFileRecord[] 
       const sizeBytes = lstat.size;
       const execBit = (lstat.mode & 0o111) !== 0;
       let rawBytes: Buffer | null = null;
-      if (isRegularFile && sizeBytes <= HARNESS_LIMITS.maxGate0ReadBytes) {
+      let readSkipReason: FileReadSkipReason | undefined;
+
+      if (!isRegularFile) {
+        readSkipReason = "special-file";
+      } else if (sizeBytes > HARNESS_LIMITS.maxGate0ReadBytes) {
+        readSkipReason = "oversize";
+      } else {
         try {
           rawBytes = readFileSync(absPath);
         } catch {
           rawBytes = null;
+          readSkipReason = "read-error";
         }
       }
 
@@ -122,6 +154,7 @@ function collectWholePayloadFiles(skillDir: string): readonly SkillFileRecord[] 
         sizeBytes,
         execBit,
         rawBytes,
+        readSkipReason,
       });
     }
   }
@@ -135,7 +168,7 @@ function loadOpenAiYaml(skillDir: string): OpenAiYamlArtifact | null {
   if (!existsSync(absPath)) return null;
   try {
     const lst = lstatSync(absPath);
-    if (!lst.isFile()) return null;
+    if (!lst.isFile() || lst.size > HARNESS_LIMITS.maxGate0ReadBytes) return null;
     const rawText = readFileSync(absPath, "utf8");
     const stripped = rawText.charCodeAt(0) === 0xfeff ? rawText.slice(1) : rawText;
     const parsedDoc = parseStrictYamlDocument(stripped, 1);
@@ -155,7 +188,7 @@ function loadOpenAiYaml(skillDir: string): OpenAiYamlArtifact | null {
   }
 }
 
-export function loadSkillArtifact(params: {
+export interface LoadSkillParams {
   readonly skillMdAbsPath: string;
   readonly actualFilename: string;
   readonly rootPath: string;
@@ -164,10 +197,32 @@ export function loadSkillArtifact(params: {
   readonly depth: number;
   readonly dirIsSymlink: boolean;
   readonly skillMdIsSymlink: boolean;
-}): SkillArtifact {
+  readonly overrideRawBytes?: Buffer;
+  readonly overrideFiles?: readonly SkillFileRecord[];
+}
+
+export function buildSkillArtifact(params: LoadSkillParams): SkillArtifact {
   const skillDir = dirname(params.skillMdAbsPath);
   const dirName = basename(skillDir);
-  const rawBytes = readFileSync(params.skillMdAbsPath);
+  let rawBytes: Buffer = Buffer.alloc(0);
+  let skillMdTooLarge = false;
+  let skillMdReadError: string | null = null;
+
+  if (params.overrideRawBytes !== undefined) {
+    rawBytes = params.overrideRawBytes;
+  } else {
+    try {
+      const st = statSync(params.skillMdAbsPath);
+      if (st.size > HARNESS_LIMITS.maxSkillMdReadBytes) {
+        skillMdTooLarge = true;
+      } else {
+        rawBytes = readFileSync(params.skillMdAbsPath);
+      }
+    } catch (err) {
+      skillMdReadError = err instanceof Error ? err.message : String(err);
+    }
+  }
+
   const hasBom =
     rawBytes.length >= 3 &&
     rawBytes[0] === 0xef &&
@@ -175,10 +230,27 @@ export function loadSkillArtifact(params: {
     rawBytes[2] === 0xbf;
   const hasNul = rawBytes.includes(0x00);
   const decoded = safeDecodeUtf8(rawBytes);
-  const textWithoutBom = hasBom ? decoded.text.slice(1) : decoded.text;
+  const textWithoutBom =
+    hasBom && decoded.text.charCodeAt(0) === 0xfeff ? decoded.text.slice(1) : decoded.text;
   const hasCrlf = textWithoutBom.includes("\r\n");
-  const frontmatter = extractAndParseFrontmatter(textWithoutBom);
-  const lineCount = textWithoutBom.split(/\r?\n/).length;
+  const frontmatter =
+    skillMdTooLarge || skillMdReadError !== null
+      ? {
+          ok: false,
+          data: null,
+          rawScalarMap: new Map<string, string>(),
+          keyLines: new Map<string, number>(),
+          errors: [
+            skillMdTooLarge
+              ? `SKILL.md exceeds ${HARNESS_LIMITS.maxSkillMdReadBytes.toLocaleString("en-US")} byte read limit`
+              : `Unable to read SKILL.md: ${skillMdReadError}`,
+          ],
+          frontmatterEndLine: 0,
+          body: "",
+          bodyStartLine: 1,
+        }
+      : extractAndParseFrontmatter(textWithoutBom);
+  const lineCount = countPhysicalLines(textWithoutBom);
   const bodyByteLength = Buffer.byteLength(frontmatter.body, "utf8");
   const parsedName =
     frontmatter.data && typeof frontmatter.data["name"] === "string"
@@ -200,6 +272,8 @@ export function loadSkillArtifact(params: {
     depth: params.depth,
     dirIsSymlink: params.dirIsSymlink,
     skillMdIsSymlink: params.skillMdIsSymlink,
+    skillMdTooLarge,
+    skillMdReadError,
     rawBytes,
     utf8Text: textWithoutBom,
     invalidUtf8: decoded.invalid,
@@ -211,10 +285,22 @@ export function loadSkillArtifact(params: {
     frontmatter,
     body: frontmatter.body,
     bodyStartLine: frontmatter.bodyStartLine,
-    files: collectWholePayloadFiles(skillDir),
+    files: params.overrideFiles ?? collectWholePayloadFiles(skillDir),
     openaiYaml: loadOpenAiYaml(skillDir),
   };
 }
+
+export function loadSkillArtifact(params: LoadSkillParams): SkillArtifact {
+  return buildSkillArtifact(params);
+}
+
+const SKILL_INTERNAL_RESOURCE_DIRS = new Set<string>([
+  "references",
+  "scripts",
+  "assets",
+  "evals",
+  "agents",
+]);
 
 export function discoverSkills(params: {
   readonly roots: readonly DiscoveryRoot[];
@@ -249,6 +335,7 @@ export function discoverSkills(params: {
       entries.sort((a, b) => a.name.localeCompare(b.name));
 
       // Check for SKILL.md (or wrong-cased skill.md) in this directory.
+      let dirHasSkillMd = false;
       for (const entry of entries) {
         if (entry.name.toLowerCase() === "skill.md") {
           const fileAbs = join(dir, entry.name);
@@ -269,7 +356,6 @@ export function discoverSkills(params: {
           } else if (!lst.isFile()) {
             continue;
           }
-          // Deduplicate identical physical SKILL.md files symlinked across multiple harness roots.
           try {
             const realFile = realpathSync(fileAbs);
             if (params.mode === "catalog") {
@@ -279,6 +365,7 @@ export function discoverSkills(params: {
           } catch {
             continue;
           }
+          dirHasSkillMd = true;
           artifacts.push(
             loadSkillArtifact({
               skillMdAbsPath: fileAbs,
@@ -294,17 +381,17 @@ export function discoverSkills(params: {
         }
       }
 
-      // Recurse into subdirectories (skip hidden dot-dirs like .trash/.git and Claude's synced/ cache).
+      // Recurse into subdirectories.
+      // Only skip standard skill-internal subdirs (references/scripts/assets/evals/agents)
+      // when already inside a skill directory (dirHasSkillMd === true) so a top-level skill
+      // legitimately named `skills/scripts` or `skills/agents` is still discovered.
       for (const entry of entries) {
         if (
-          entry.name.startsWith(".") ||
-          (params.mode === "catalog" && depth === 0 && entry.name === "synced") ||
+          entry.name === ".git" ||
           entry.name === "node_modules" ||
-          entry.name === "references" ||
-          entry.name === "scripts" ||
-          entry.name === "assets" ||
-          entry.name === "evals" ||
-          entry.name === "agents"
+          (params.mode === "catalog" && entry.name.startsWith(".")) ||
+          (params.mode === "catalog" && depth === 0 && entry.name === "synced") ||
+          (dirHasSkillMd && SKILL_INTERNAL_RESOURCE_DIRS.has(entry.name))
         ) {
           continue;
         }
@@ -317,13 +404,13 @@ export function discoverSkills(params: {
         }
         if (lst.isDirectory()) {
           walk(childAbs, depth + 1, inheritedDirSymlink);
-        } else if (lst.isSymbolicLink() && params.mode === "catalog") {
+        } else if (lst.isSymbolicLink()) {
           try {
             if (statSync(childAbs).isDirectory()) {
               walk(childAbs, depth + 1, true);
             }
           } catch {
-            // Broken symlink directory; skip safely.
+            // Broken symlink directory; handled separately if inside a skill payload.
           }
         }
       }

@@ -6,8 +6,8 @@ import test from "node:test";
 import { runDoctor } from "../src/engine.ts";
 
 /**
- * Permanent regression suite locking confirmed false positives discovered
- * during real-world --mode catalog audits (react-doctor fuzz/regression pattern).
+ * Permanent regression suite locking confirmed false positives and discovery edge cases
+ * discovered during real-world audits and adversarial reviews.
  */
 function withTempDir(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "skill-doctor-reg-"));
@@ -83,7 +83,6 @@ test("regression: catalog discovery deduplicates symlinked multi-root installs a
       '---\nname: real-skill\ndescription: "Real unique skill. Use when testing dedup."\n---\n\nFollow the checklist.\n',
       "utf8",
     );
-    // Symlink the exact same skill directory into claudeRoot (as `npx skills add -g` does).
     symlinkSync(join(agentsRoot, "real-skill"), join(claudeRoot, "real-skill"));
 
     writeFileSync(
@@ -126,6 +125,42 @@ test("regression: BM25 trigger-collision skips duplicate entries sharing the sam
     assert.deepEqual(
       res.diagnostics.filter((d) => d.ruleId === "catalog/trigger-collision"),
       [],
+    );
+  });
+});
+
+test("regression: top-level skills named scripts/ or agents/ and symlinked skill dirs in repo mode are discovered instead of silently skipped", () => {
+  withTempDir((dir) => {
+    for (const slug of ["scripts", "agents"]) {
+      const sDir = join(dir, "skills", slug);
+      mkdirSync(sDir, { recursive: true });
+      writeFileSync(
+        join(sDir, "SKILL.md"),
+        `---\nname: ${slug}\ndescription: "Manage ${slug} safely in repositories. Use when auditing ${slug}."\n---\n\nCheck ${slug} cleanly.\n`,
+        "utf8",
+      );
+    }
+
+    const externalSkill = join(dir, "external-skill");
+    mkdirSync(externalSkill, { recursive: true });
+    writeFileSync(
+      join(externalSkill, "SKILL.md"),
+      '---\nname: linked-dir\ndescription: "External linked skill. Use when testing symlinks."\n---\n\nBody text.\n',
+      "utf8",
+    );
+    symlinkSync(externalSkill, join(dir, "skills", "linked-dir"));
+
+    const res = runDoctor({ rootDir: dir, mode: "repo" });
+    assert.equal(res.skillCount, 3, "skills/scripts, skills/agents, and symlinked repo dir must all be discovered");
+    assert.ok(
+      res.diagnostics.some(
+        (d) =>
+          d.ruleId === "spec/file-integrity" &&
+          d.skill === "linked-dir" &&
+          d.subject === "skill-dir-symlink" &&
+          d.severity === "error",
+      ),
+      "symlinked skill directory in repo mode must error instead of being silently skipped",
     );
   });
 });

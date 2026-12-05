@@ -101,12 +101,18 @@ export function stripInlineCodeSpans(line: string): string {
 
 const INLINE_LINK_RE = /!?\[[^\]]*\]\(([^)\s]+(?:\s+"[^"]*")?)\)/g;
 const ANGLE_LINK_RE = /!?\[[^\]]*\]\(<([^>\n]+)>\)/g;
-const REF_DEF_RE = /^[ ]{0,3}\[[^\]]+\]:[ \t]+<?([^\s>]+)>?/;
+const REF_DEF_RE = /^[ ]{0,3}\[[^\]]+\]:[ \t]+(?:<([^>\n]+)>|([^\s>]+))/;
 const BACKTICK_SPAN_RE = /`([^`\n]+)`/g;
-const SKILL_PATH_TOKEN_RE = /^(?:\.\.?\/)?(?:references|scripts|assets|agents|playbooks|docs)\/[^\s`'",;)]+$/;
+// Only standard agentskills.io bundle subdirectories (not target-project folders like docs/ or playbooks/).
+const SKILL_PATH_TOKEN_RE = /^(?:\.\.?\/)?(?:references|scripts|assets|agents)\/[^\s`'",;)]+$/;
 const RELATIVE_ESCAPE_TOKEN_RE = /^\.\.\/[a-zA-Z0-9._/-]+$/;
+const TARGET_PROJECT_CREATION_RE =
+  /\b(?:create|mkdir|add|write|generate|scaffold|initialize|put|place|store|save|copy|output|check\s+if)\b/i;
 
-function cleanLinkTarget(raw: string): string {
+function cleanLinkTarget(raw: string, preserveSpaces = false): string {
+  if (preserveSpaces) {
+    return raw.trim().replace(/^<|>$/g, "");
+  }
   const trimmed = raw.trim().split(/\s+/)[0] ?? "";
   return trimmed.replace(/^<|>$/g, "");
 }
@@ -127,12 +133,22 @@ export function extractLinkAndProsePaths(
     const stripped = stripInlineCodeSpans(rawLine);
 
     const refMatch = REF_DEF_RE.exec(stripped);
-    if (refMatch && refMatch[1]) {
-      refs.push({
-        target: cleanLinkTarget(refMatch[1]),
-        line: lineNo,
-        kind: "reference-def",
-      });
+    if (refMatch) {
+      const angleTarget = refMatch[1];
+      const plainTarget = refMatch[2];
+      if (angleTarget) {
+        refs.push({
+          target: cleanLinkTarget(angleTarget, true),
+          line: lineNo,
+          kind: "reference-def",
+        });
+      } else if (plainTarget) {
+        refs.push({
+          target: cleanLinkTarget(plainTarget, false),
+          line: lineNo,
+          kind: "reference-def",
+        });
+      }
     }
 
     ANGLE_LINK_RE.lastIndex = 0;
@@ -140,7 +156,7 @@ export function extractLinkAndProsePaths(
     while (angleMatch !== null) {
       if (angleMatch[1]) {
         refs.push({
-          target: cleanLinkTarget(angleMatch[1]),
+          target: cleanLinkTarget(angleMatch[1], true),
           line: lineNo,
           kind: "markdown-link",
         });
@@ -154,7 +170,7 @@ export function extractLinkAndProsePaths(
       const rawTarget = inlineMatch[1] ?? "";
       if (!rawTarget.startsWith("<")) {
         refs.push({
-          target: cleanLinkTarget(rawTarget),
+          target: cleanLinkTarget(rawTarget, false),
           line: lineNo,
           kind: "markdown-link",
         });
@@ -162,13 +178,17 @@ export function extractLinkAndProsePaths(
       inlineMatch = INLINE_LINK_RE.exec(stripped);
     }
 
-    // Backticked prose paths (pstack validateProsePaths pattern).
+    // Backticked prose paths (scoped strictly to agentskills.io bundle roots + ../ escapes).
     BACKTICK_SPAN_RE.lastIndex = 0;
     let tickMatch = BACKTICK_SPAN_RE.exec(rawLine);
     while (tickMatch !== null) {
       const token = (tickMatch[1] ?? "").trim();
+      const preceding = rawLine.slice(Math.max(0, tickMatch.index - 60), tickMatch.index);
+      const isDirMentionInCreationProse =
+        token.endsWith("/") && TARGET_PROJECT_CREATION_RE.test(preceding);
       if (
         !token.includes(" ") &&
+        !isDirMentionInCreationProse &&
         (SKILL_PATH_TOKEN_RE.test(token) || RELATIVE_ESCAPE_TOKEN_RE.test(token))
       ) {
         refs.push({
@@ -248,11 +268,15 @@ export function levenshtein(a: string, b: string): number {
       const sub = (prev[j - 1] ?? 0) + cost;
       curr[j] = Math.min(del, ins, sub);
     }
-    [prev, curr] = [curr, prev];
+    const tmp = prev;
+    prev = curr;
+    curr = tmp;
   }
   return prev[n] ?? 0;
 }
 
 export function countCodepoints(text: string): number {
-  return Array.from(text).length;
+  let count = 0;
+  for (const _ of text) count += 1;
+  return count;
 }

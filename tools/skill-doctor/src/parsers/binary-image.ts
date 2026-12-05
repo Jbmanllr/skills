@@ -17,6 +17,11 @@ const BINARY_MAGIC_PREFIXES: readonly { readonly bytes: readonly number[]; reado
   { bytes: [0xfd, 0x37, 0x7a, 0x58, 0x5a, 0x00], label: "xz archive" },
   { bytes: [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c], label: "7z archive" },
   { bytes: [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07], label: "RAR archive" },
+  { bytes: [0x25, 0x50, 0x44, 0x46, 0x2d], label: "PDF document" },
+  { bytes: [0x80, 0x02], label: "Python pickle v2 payload" },
+  { bytes: [0x80, 0x03], label: "Python pickle v3 payload" },
+  { bytes: [0x80, 0x04], label: "Python pickle v4 payload" },
+  { bytes: [0x80, 0x05], label: "Python pickle v5 payload" },
 ];
 
 const BINARY_EXTENSIONS = new Set<string>([
@@ -38,9 +43,19 @@ const BINARY_EXTENSIONS = new Set<string>([
   ".rar",
   ".jar",
   ".whl",
+  ".pdf",
+  ".pkl",
+  ".pickle",
+  ".joblib",
+  ".pt",
+  ".pth",
+  ".onnx",
+  ".safetensors",
 ]);
 
 const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
+const GIF87A_SIGNATURE = [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] as const;
+const GIF89A_SIGNATURE = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] as const;
 
 const SVG_ACTIVE_RE =
   /<\s*(?:script|foreignObject|iframe|embed|object)\b|\bon[a-z]+\s*=|javascript\s*:|(?:xlink:)?href\s*=\s*["']\s*https?:\/\//i;
@@ -48,6 +63,11 @@ const SVG_ACTIVE_RE =
 export interface BinaryImageFinding {
   readonly kind: "binary" | "svg-active" | "png-text" | "jpeg-hidden" | "gif-hidden";
   readonly detail: string;
+}
+
+export interface BinaryImageScanResult {
+  readonly findings: readonly BinaryImageFinding[];
+  readonly isAllowlistedImage: boolean;
 }
 
 function hasPrefix(buf: Buffer, prefix: readonly number[]): boolean {
@@ -144,7 +164,6 @@ function scanJpeg(buf: Buffer): readonly BinaryImageFinding[] {
       break;
     }
     if (marker === 0xda) {
-      // Scan for EOI marker FF D9 from the end to detect trailing polyglot bytes.
       const eoiIdx = buf.lastIndexOf(Buffer.from([0xff, 0xd9]));
       if (eoiIdx !== -1 && eoiIdx + 2 < buf.length) {
         findings.push({
@@ -174,53 +193,171 @@ function scanJpeg(buf: Buffer): readonly BinaryImageFinding[] {
   return findings;
 }
 
+function readGifSubBlocks(buf: Buffer, startOffset: number): { readonly nextOffset: number; readonly bytes: Buffer } {
+  const chunks: Buffer[] = [];
+  let offset = startOffset;
+  let total = 0;
+  while (offset < buf.length) {
+    const subLen = buf[offset] ?? 0;
+    offset += 1;
+    if (subLen === 0) break;
+    const end = Math.min(offset + subLen, buf.length);
+    if (total < 256) {
+      chunks.push(buf.subarray(offset, end));
+      total += end - offset;
+    }
+    offset = end;
+  }
+  return { nextOffset: offset, bytes: Buffer.concat(chunks) };
+}
+
+function scanGif(buf: Buffer): readonly BinaryImageFinding[] {
+  if (!hasPrefix(buf, GIF87A_SIGNATURE) && !hasPrefix(buf, GIF89A_SIGNATURE)) return [];
+  if (buf.length < 13) return [];
+  const findings: BinaryImageFinding[] = [];
+  let offset = 6;
+  const packed = buf[offset + 4] ?? 0;
+  offset += 7; // Logical Screen Descriptor
+
+  if ((packed & 0x80) !== 0) {
+    const gctSize = 3 * (1 << ((packed & 0x07) + 1));
+    offset += gctSize;
+  }
+
+  let steps = 0;
+  while (offset < buf.length && steps < 10_000) {
+    steps += 1;
+    const blockId = buf[offset] ?? 0;
+    offset += 1;
+
+    if (blockId === 0x3b) {
+      if (offset < buf.length) {
+        findings.push({
+          kind: "gif-hidden",
+          detail: `GIF contains ${buf.length - offset} trailing polyglot byte(s) after Trailer`,
+        });
+      }
+      break;
+    }
+
+    if (blockId === 0x21) {
+      if (offset >= buf.length) break;
+      const label = buf[offset] ?? 0;
+      offset += 1;
+      const sub = readGifSubBlocks(buf, offset);
+      offset = sub.nextOffset;
+      if (label === 0xfe) {
+        const preview = sub.bytes
+          .toString("utf8")
+          .replace(/[^\x20-\x7e]/g, " ")
+          .trim()
+          .slice(0, 60);
+        findings.push({
+          kind: "gif-hidden",
+          detail: `GIF Comment Extension detected (${sub.bytes.length} bytes${preview ? `: "${preview}"` : ""})`,
+        });
+      }
+      continue;
+    }
+
+    if (blockId === 0x2c) {
+      if (offset + 9 > buf.length) break;
+      const imgPacked = buf[offset + 8] ?? 0;
+      offset += 9;
+      if ((imgPacked & 0x80) !== 0) {
+        const lctSize = 3 * (1 << ((imgPacked & 0x07) + 1));
+        offset += lctSize;
+      }
+      if (offset >= buf.length) break;
+      offset += 1; // LZW minimum code size
+      const sub = readGifSubBlocks(buf, offset);
+      offset = sub.nextOffset;
+      continue;
+    }
+
+    break;
+  }
+
+  return findings;
+}
+
 export function scanBinaryOrImageFile(
   relPath: string,
   buf: Buffer,
-): readonly BinaryImageFinding[] {
+): BinaryImageScanResult {
   const ext = extname(relPath).toLowerCase();
 
+  // 1. Magic bytes ALWAYS take precedence over file extension (catches ELF renamed .png/.svg).
+  for (const magic of BINARY_MAGIC_PREFIXES) {
+    if (hasPrefix(buf, magic.bytes)) {
+      return {
+        findings: [
+          {
+            kind: "binary",
+            detail: `Unallowlisted binary/archive (${magic.label}) detected`,
+          },
+        ],
+        isAllowlistedImage: false,
+      };
+    }
+  }
+
+  // 2. Allowlisted raster images verified by real signature.
+  if (hasPrefix(buf, PNG_SIGNATURE)) {
+    return { findings: scanPng(buf), isAllowlistedImage: true };
+  }
+
+  if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) {
+    return { findings: scanJpeg(buf), isAllowlistedImage: true };
+  }
+
+  if (hasPrefix(buf, GIF87A_SIGNATURE) || hasPrefix(buf, GIF89A_SIGNATURE)) {
+    return { findings: scanGif(buf), isAllowlistedImage: true };
+  }
+
+  // 3. SVG active content inspection (after binary magic rejection).
   if (ext === ".svg") {
     const text = buf.toString("utf8");
     const match = SVG_ACTIVE_RE.exec(text);
     if (match) {
-      return [
-        {
-          kind: "svg-active",
-          detail: `Active SVG construct "${match[0]}" detected`,
-        },
-      ];
+      return {
+        findings: [
+          {
+            kind: "svg-active",
+            detail: `Active SVG construct "${match[0]}" detected`,
+          },
+        ],
+        isAllowlistedImage: true,
+      };
     }
-    return [];
+    return { findings: [], isAllowlistedImage: true };
   }
 
-  if (ext === ".png" || hasPrefix(buf, PNG_SIGNATURE)) {
-    return scanPng(buf);
-  }
-
-  if (ext === ".jpg" || ext === ".jpeg" || (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8)) {
-    return scanJpeg(buf);
-  }
-
-  for (const magic of BINARY_MAGIC_PREFIXES) {
-    if (hasPrefix(buf, magic.bytes)) {
-      return [
+  // 4. Unallowlisted binary extensions (even if empty or custom format).
+  if (BINARY_EXTENSIONS.has(ext)) {
+    return {
+      findings: [
         {
           kind: "binary",
-          detail: `Unallowlisted binary/archive (${magic.label}) detected`,
+          detail: `Unallowlisted binary extension "${ext}" detected`,
         },
-      ];
-    }
+      ],
+      isAllowlistedImage: false,
+    };
   }
 
-  if (BINARY_EXTENSIONS.has(ext)) {
-    return [
-      {
-        kind: "binary",
-        detail: `Unallowlisted binary extension "${ext}" detected`,
-      },
-    ];
+  // 5. Image extensions whose bytes do not match their declared format and contain NUL bytes.
+  if ((ext === ".png" || ext === ".jpg" || ext === ".jpeg" || ext === ".gif") && buf.includes(0x00)) {
+    return {
+      findings: [
+        {
+          kind: "binary",
+          detail: `Malformed or disguised binary payload with image extension "${ext}"`,
+        },
+      ],
+      isAllowlistedImage: false,
+    };
   }
 
-  return [];
+  return { findings: [], isAllowlistedImage: false };
 }

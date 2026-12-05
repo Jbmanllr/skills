@@ -1,14 +1,49 @@
 {
-  "name": "jbmanllr-skills",
+  "name": "@jbmanllr/skill-doctor",
   "version": "0.1.0",
-  "private": true,
   "type": "module",
-  "description": "Harness- and agent-agnostic Agent Skills compatible with skills.sh and the Agent Skills specification, plus skill-doctor deterministic linting.",
+  "description": "Deterministic zero-LLM Agent Skills linter, scaffolder, and catalog health auditor, paired with strictly harness- and agent-agnostic skills.",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/Jbmanllr/skills.git"
+  },
+  "homepage": "https://github.com/Jbmanllr/skills#readme",
+  "bugs": {
+    "url": "https://github.com/Jbmanllr/skills/issues"
+  },
+  "keywords": [
+    "agent-skills",
+    "skills",
+    "skills-sh",
+    "linter",
+    "skill-doctor",
+    "agentskills"
+  ],
+  "publishConfig": {
+    "access": "public"
+  },
   "engines": {
     "node": ">=22.20.0"
   },
+  "bin": {
+    "skill-doctor": "./dist/cli.js"
+  },
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "files": [
+    "dist",
+    "skills",
+    "README.md",
+    "LICENSE"
+  ],
   "scripts": {
+    "build": "node scripts/build.mjs",
+    "prepack": "npm run build",
     "validate": "node scripts/validate-skills.mjs",
     "doctor": "node tools/skill-doctor/src/cli.ts",
     "doctor:changed": "node tools/skill-doctor/src/cli.ts --scope changed",
@@ -17,7 +52,7 @@
     "docs:sync": "node scripts/sync-rules-doc.ts",
     "docs:check": "node scripts/sync-rules-doc.ts --check",
     "typecheck": "tsc --noEmit",
-    "test": "node --test 'scripts/*.test.mjs' 'tools/skill-doctor/tests/**/*.test.ts'"
+    "test": "node scripts/run-tests.mjs"
   },
   "dependencies": {
     "yaml": "^2.7.0"

@@ -17,11 +17,31 @@ function makeKey(entry: {
   return `${entry.skill}|${entry.ruleId}|${entry.filePath}|${entry.subject ?? ""}`;
 }
 
-export function createBaselineFromResult(result: DoctorResult): BaselineFile {
+export function createBaselineFromResult(
+  result: DoctorResult,
+  existingBaseline?: BaselineFile | null,
+  options?: { readonly includeSecurity?: boolean },
+): BaselineFile {
+  const includeSecurity = options?.includeSecurity ?? false;
   const seen = new Set<string>();
   const entries: BaselineEntry[] = [];
+
+  // Preserve valid existing entries when updating an existing baseline in place
+  // (`--baseline X --write-baseline X` merges instead of wiping suppressed findings).
+  if (existingBaseline) {
+    for (const prev of existingBaseline.entries) {
+      if (prev.ruleId === "unexpected-error") continue;
+      if (!includeSecurity && prev.ruleId.startsWith("security/")) continue;
+      const key = makeKey(prev);
+      if (seen.has(key)) continue;
+      seen.add(key);
+      entries.push(prev);
+    }
+  }
+
   for (const d of result.diagnostics) {
     if (d.ruleId === "unexpected-error") continue;
+    if (!includeSecurity && d.area === "security") continue;
     const entry: BaselineEntry =
       d.subject !== undefined
         ? { skill: d.skill, ruleId: d.ruleId, filePath: d.filePath, subject: d.subject }
@@ -89,6 +109,7 @@ export function loadBaselineFile(filePath: string): BaselineFile {
 export function applyBaseline(
   diagnostics: readonly Diagnostic[],
   baseline: BaselineFile | null | undefined,
+  options?: { readonly allowSecurityBaseline?: boolean },
 ): {
   readonly active: readonly Diagnostic[];
   readonly suppressedCount: number;
@@ -98,6 +119,7 @@ export function applyBaseline(
     return { active: diagnostics, suppressedCount: 0, staleBaselineCount: 0 };
   }
 
+  const allowSecurity = options?.allowSecurityBaseline ?? false;
   const baselineKeys = new Set<string>(baseline.entries.map((e) => makeKey(e)));
   const matchedKeys = new Set<string>();
   const active: Diagnostic[] = [];
@@ -108,17 +130,30 @@ export function applyBaseline(
       active.push(d);
       continue;
     }
+    // Security findings are NEVER suppressed by a baseline unless explicitly opted in.
+    if (d.area === "security" && !allowSecurity) {
+      active.push(d);
+      continue;
+    }
+
     const exactKey = makeKey(d);
-    const broadKey = makeKey({ skill: d.skill, ruleId: d.ruleId, filePath: d.filePath });
     if (baselineKeys.has(exactKey)) {
       matchedKeys.add(exactKey);
       suppressedCount += 1;
-    } else if (baselineKeys.has(broadKey)) {
-      matchedKeys.add(broadKey);
-      suppressedCount += 1;
-    } else {
-      active.push(d);
+      continue;
     }
+
+    // Security entries ALWAYS require an exact content-hashed subject match (never broad suppression).
+    if (d.area !== "security") {
+      const broadKey = makeKey({ skill: d.skill, ruleId: d.ruleId, filePath: d.filePath });
+      if (baselineKeys.has(broadKey)) {
+        matchedKeys.add(broadKey);
+        suppressedCount += 1;
+        continue;
+      }
+    }
+
+    active.push(d);
   }
 
   const staleBaselineCount = baselineKeys.size - matchedKeys.size;

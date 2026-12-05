@@ -1,44 +1,13 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
-import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Diagnostic, DoctorMode, SkillArtifact } from "../types.ts";
-import { existsCaseSensitive } from "../discovery.ts";
+import { existsCaseSensitive, safeDecodeUtf8 } from "../discovery.ts";
 import {
   analyzeCodeFences,
   extractLinkAndProsePaths,
   levenshtein,
 } from "../parsers/markdown.ts";
-import { getRuleDescriptor } from "./registry.ts";
-
-function makeDiag(
-  ruleId: string,
-  params: {
-    readonly severity?: "error" | "warning" | "info";
-    readonly mode: DoctorMode;
-    readonly skill: string;
-    readonly filePath: string;
-    readonly line?: number;
-    readonly subject?: string;
-    readonly message: string;
-    readonly hint?: string;
-  },
-): Diagnostic {
-  const desc = getRuleDescriptor(ruleId);
-  const def = params.mode === "repo" ? desc.defaultSeverity.repo : desc.defaultSeverity.catalog;
-  const severity = params.severity ?? (def === "disabled" ? "info" : def);
-  return {
-    ruleId: desc.id,
-    area: desc.area,
-    severity,
-    skill: params.skill,
-    filePath: params.filePath,
-    line: params.line,
-    subject: params.subject,
-    message: params.message,
-    hint: params.hint,
-    llmEvalCode: desc.llmEvalCode,
-    autofix: desc.autofix,
-  };
-}
+import { makeDiag } from "./diag.ts";
 
 function toPosix(p: string): string {
   return sep === "\\" ? p.replaceAll("\\", "/") : p;
@@ -56,8 +25,23 @@ const EXTRANEOUS_ROOT_DOCS = new Set<string>([
 const TODO_STANDALONE_RE = /^[ ]{0,3}(?:[-*+][ ]+)?(?:\[TODO:[^\n]*\]|TODO:|FIXME:)/i;
 const WINDOWS_RESOURCE_PATH_RE = /(?:^|[\s(`"'])(references|scripts|assets)\\([a-zA-Z0-9._/\\-]+)/;
 const HARDCODED_HOME_PATH_RE =
-  /(?:^|[\s(`"'])((?:\/Users\/|\/home\/)[a-zA-Z0-9._-]+\/[^\s`'"()]+|[A-Z]:\\Users\\[a-zA-Z0-9._-]+\\[^\s`'"()]+)/;
+  /(?:^|[\s(`"'])((?:\/Users\/|\/home\/)([a-zA-Z0-9._-]+)\/[^\s`'"()]+|[A-Z]:\\Users\\([a-zA-Z0-9._-]+)\\[^\s`'"()]+)/;
 const COUNTEREXAMPLE_LINE_RE = /\b(?:avoid|never|bad|example|don't|do not|windows:|wrong)\b/i;
+
+// Standard container / example / CI usernames that are NOT personal developer home directories.
+const GENERIC_CONTAINER_HOME_USERS = new Set<string>([
+  "node",
+  "runner",
+  "app",
+  "user",
+  "username",
+  "your-user",
+  "vscode",
+  "ubuntu",
+  "codespace",
+  "dev",
+  "example",
+]);
 
 function isIgnoredTarget(target: string): boolean {
   if (!target || target.startsWith("#") || target.startsWith("/")) return true;
@@ -104,12 +88,85 @@ function suggestSiblingFilename(skillDir: string, relPosix: string): string | nu
   return best;
 }
 
+function scanHygieneInText(params: {
+  readonly text: string;
+  readonly startLine: number;
+  readonly skill: string;
+  readonly filePath: string;
+  readonly mode: DoctorMode;
+  readonly out: Diagnostic[];
+}): void {
+  const { text, startLine, skill, filePath, mode, out } = params;
+  const fences = analyzeCodeFences(text, startLine);
+  const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (fences.lineInFence[i]) continue;
+    const lineText = lines[i] ?? "";
+    const lineNo = startLine + i;
+
+    if (TODO_STANDALONE_RE.test(lineText)) {
+      out.push(
+        makeDiag("structure/hygiene-and-placeholders", {
+          mode,
+          severity: mode === "repo" ? "error" : "warning",
+          skill,
+          filePath,
+          line: lineNo,
+          subject: `todo:${lineNo}`,
+          message: `Unresolved [TODO:]/FIXME placeholder on line ${lineNo}`,
+          llmEvalCode: [],
+        }),
+      );
+    }
+
+    if (!COUNTEREXAMPLE_LINE_RE.test(lineText)) {
+      const winMatch = WINDOWS_RESOURCE_PATH_RE.exec(lineText);
+      if (winMatch) {
+        out.push(
+          makeDiag("structure/hygiene-and-placeholders", {
+            mode,
+            skill,
+            filePath,
+            line: lineNo,
+            subject: `win-path:${winMatch[1]}\\${winMatch[2]}`,
+            message: `Windows backslash resource path "${winMatch[1]}\\${winMatch[2]}" fails on POSIX harnesses`,
+            hint: "Use POSIX forward slashes (safe-fixable via --fix when target exists).",
+            llmEvalCode: [],
+          }),
+        );
+      }
+
+      const homeMatch = HARDCODED_HOME_PATH_RE.exec(lineText);
+      if (homeMatch && homeMatch[1]) {
+        const userSegment = (homeMatch[2] ?? homeMatch[3] ?? "").toLowerCase();
+        if (!GENERIC_CONTAINER_HOME_USERS.has(userSegment)) {
+          out.push(
+            makeDiag("structure/hygiene-and-placeholders", {
+              mode,
+              severity: mode === "repo" ? "error" : "warning",
+              skill,
+              filePath,
+              line: lineNo,
+              subject: `hardcoded-home:${homeMatch[1]}`,
+              message: `Hardcoded personal home directory path "${homeMatch[1]}" breaks for other users`,
+              hint: "Use relative paths or environment variables like $HOME.",
+              llmEvalCode: [],
+            }),
+          );
+        }
+      }
+    }
+  }
+}
+
 export function runStructureRulesOnSkill(
   skill: SkillArtifact,
   mode: DoctorMode,
 ): readonly Diagnostic[] {
   const diagnostics: Diagnostic[] = [];
   const fences = analyzeCodeFences(skill.body, skill.bodyStartLine);
+  const skillPrefix = skill.skillMdRelPath.replace(/SKILL\.md$/i, "");
 
   // 1. structure/empty-body
   const strippedComments = skill.body.replace(/<!--[\s\S]*?-->/g, " ");
@@ -123,6 +180,7 @@ export function runStructureRulesOnSkill(
         line: skill.bodyStartLine,
         subject: "empty-body",
         message: "SKILL.md body has fewer than 3 non-comment instruction words",
+        llmEvalCode: [],
       }),
     );
   }
@@ -138,11 +196,12 @@ export function runStructureRulesOnSkill(
         subject: `unclosed-fence:${fences.unclosedFence.line}`,
         message: `Unclosed Markdown code fence (${fences.unclosedFence.marker}) opened at line ${fences.unclosedFence.line}`,
         hint: "Close the fenced block so following instructions are not swallowed as code.",
+        llmEvalCode: [],
       }),
     );
   }
 
-  // 3. structure/broken-relative-link (Markdown links + backticked prose paths, within-skill + case-sensitive)
+  // 3. structure/broken-relative-link (Markdown links + backticked skill paths, within-skill + case-sensitive)
   const refs = extractLinkAndProsePaths(skill.body, skill.bodyStartLine, fences);
   const directLinkedFiles = new Set<string>();
   const seenTargets = new Set<string>();
@@ -166,6 +225,7 @@ export function runStructureRulesOnSkill(
           subject: decoded,
           message: `Relative path "${decoded}" escapes skill directory (breaks standalone npx skills add --skill installs)`,
           hint: "Keep all referenced files self-contained inside the skill directory.",
+          llmEvalCode: [],
         }),
       );
       continue;
@@ -181,6 +241,7 @@ export function runStructureRulesOnSkill(
           line: ref.line,
           subject: decoded,
           message: `Broken or case-mismatched relative path "${decoded}"${suggestion ? ` (did you mean "${suggestion}"?)` : ""}`,
+          llmEvalCode: [],
         }),
       );
       continue;
@@ -189,7 +250,7 @@ export function runStructureRulesOnSkill(
     directLinkedFiles.add(relFromSkill);
   }
 
-  // 4. structure/unreferenced-files (BFS reachability + ref depth > 1 + extraneous root docs)
+  // 4. structure/unreferenced-files (BFS reachability + ref depth > 1 + broken secondary links + extraneous root docs)
   const trackedDirs = new Set(["references", "scripts", "assets"]);
   const inventory = new Set<string>();
   for (const file of skill.files) {
@@ -200,10 +261,11 @@ export function runStructureRulesOnSkill(
           mode,
           severity: mode === "repo" ? "warning" : "info",
           skill: skill.name,
-          filePath: `${skill.skillMdRelPath.replace(/SKILL\.md$/i, "")}${file.relPath}`,
+          filePath: `${skillPrefix}${file.relPath}`,
           subject: file.relPath,
           message: `Extraneous auxiliary doc "${file.relPath}" inside skill directory`,
           hint: "Move agent-needed content into SKILL.md or references/ and keep repo docs at the repository root.",
+          llmEvalCode: ["SKILL_EXTRA_FILES_DROPPED"],
         }),
       );
       continue;
@@ -218,7 +280,6 @@ export function runStructureRulesOnSkill(
     const depthMap = new Map<string, number>();
     const queue: { relPath: string; depth: number }[] = [];
 
-    // Also count plain text mentions of inventory paths inside SKILL.md body (case-sensitive).
     for (const inv of inventory) {
       if (directLinkedFiles.has(inv) || skill.body.includes(inv)) {
         depthMap.set(inv, 1);
@@ -226,7 +287,6 @@ export function runStructureRulesOnSkill(
       }
     }
 
-    // BFS across linked text files inside the skill to find transitive depth > 1 files.
     let head = 0;
     while (head < queue.length) {
       const curr = queue[head];
@@ -244,12 +304,49 @@ export function runStructureRulesOnSkill(
       const subFences = analyzeCodeFences(text, 1);
       const subRefs = extractLinkAndProsePaths(text, 1, subFences);
       const currDir = dirname(abs);
+      const currFilePath = `${skillPrefix}${curr.relPath}`;
+      const seenSubTargets = new Set<string>();
 
       for (const sref of subRefs) {
         const dec = decodeLinkTarget(sref.target);
         if (isIgnoredTarget(dec)) continue;
+        if (seenSubTargets.has(`${sref.line}:${dec}`)) continue;
+        seenSubTargets.add(`${sref.line}:${dec}`);
+
         const resolvedSub = resolve(currDir, dec);
         const relFromSkill = toPosix(relative(skill.skillDir, resolvedSub));
+
+        if (relFromSkill.startsWith("..") || isAbsolute(relFromSkill)) {
+          diagnostics.push(
+            makeDiag("structure/broken-relative-link", {
+              mode,
+              skill: skill.name,
+              filePath: currFilePath,
+              line: sref.line,
+              subject: dec,
+              message: `Relative path "${dec}" inside "${curr.relPath}" escapes skill directory`,
+              llmEvalCode: [],
+            }),
+          );
+          continue;
+        }
+
+        if (!existsCaseSensitive(skill.skillDir, relFromSkill)) {
+          const suggestion = suggestSiblingFilename(skill.skillDir, relFromSkill);
+          diagnostics.push(
+            makeDiag("structure/broken-relative-link", {
+              mode,
+              skill: skill.name,
+              filePath: currFilePath,
+              line: sref.line,
+              subject: dec,
+              message: `Broken or case-mismatched relative path "${dec}" inside "${curr.relPath}"${suggestion ? ` (did you mean "${suggestion}"?)` : ""}`,
+              llmEvalCode: [],
+            }),
+          );
+          continue;
+        }
+
         if (inventory.has(relFromSkill) && !depthMap.has(relFromSkill)) {
           const nextDepth = curr.depth + 1;
           depthMap.set(relFromSkill, nextDepth);
@@ -269,6 +366,7 @@ export function runStructureRulesOnSkill(
             subject: inv,
             message: `Unreferenced bundled file "${inv}" is not linked from SKILL.md`,
             hint: "Link it from SKILL.md with a clear condition for when to read it, or delete it.",
+            llmEvalCode: ["SKILL_EXTRA_FILES_DROPPED"],
           }),
         );
       } else if (d > 1 && inv.startsWith("references/")) {
@@ -279,13 +377,14 @@ export function runStructureRulesOnSkill(
             filePath: skill.skillMdRelPath,
             subject: inv,
             message: `Reference file "${inv}" is nested at reference depth ${d} (keep references one level deep from SKILL.md)`,
+            llmEvalCode: [],
           }),
         );
       }
     }
   }
 
-  // 5. structure/hygiene-and-placeholders
+  // 5. structure/hygiene-and-placeholders (frontmatter, SKILL.md body, and references/)
   if (
     skill.frontmatter.ok &&
     skill.frontmatter.data &&
@@ -295,66 +394,40 @@ export function runStructureRulesOnSkill(
     diagnostics.push(
       makeDiag("structure/hygiene-and-placeholders", {
         mode,
+        severity: mode === "repo" ? "error" : "warning",
         skill: skill.name,
         filePath: skill.skillMdRelPath,
         line: skill.frontmatter.keyLines.get("description") ?? 2,
         subject: "todo-description",
         message: "Frontmatter `description` still contains an unresolved [TODO:] placeholder",
+        llmEvalCode: [],
       }),
     );
   }
 
-  const lines = skill.body.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  for (let i = 0; i < lines.length; i += 1) {
-    if (fences.lineInFence[i]) continue;
-    const lineText = lines[i] ?? "";
-    const lineNo = skill.bodyStartLine + i;
+  scanHygieneInText({
+    text: skill.body,
+    startLine: skill.bodyStartLine,
+    skill: skill.name,
+    filePath: skill.skillMdRelPath,
+    mode,
+    out: diagnostics,
+  });
 
-    if (TODO_STANDALONE_RE.test(lineText)) {
-      diagnostics.push(
-        makeDiag("structure/hygiene-and-placeholders", {
-          mode,
-          skill: skill.name,
-          filePath: skill.skillMdRelPath,
-          line: lineNo,
-          subject: `todo:${lineNo}`,
-          message: `Unresolved [TODO:]/FIXME placeholder on line ${lineNo}`,
-        }),
-      );
-    }
-
-    if (!COUNTEREXAMPLE_LINE_RE.test(lineText)) {
-      const winMatch = WINDOWS_RESOURCE_PATH_RE.exec(lineText);
-      if (winMatch) {
-        diagnostics.push(
-          makeDiag("structure/hygiene-and-placeholders", {
-            mode,
-            skill: skill.name,
-            filePath: skill.skillMdRelPath,
-            line: lineNo,
-            subject: `win-path:${winMatch[1]}\\${winMatch[2]}`,
-            message: `Windows backslash resource path "${winMatch[1]}\\${winMatch[2]}" fails on POSIX harnesses`,
-            hint: "Use POSIX forward slashes (safe-fixable via --fix when target exists).",
-          }),
-        );
-      }
-
-      const homeMatch = HARDCODED_HOME_PATH_RE.exec(lineText);
-      if (homeMatch && homeMatch[1]) {
-        diagnostics.push(
-          makeDiag("structure/hygiene-and-placeholders", {
-            mode,
-            severity: mode === "repo" ? "error" : "warning",
-            skill: skill.name,
-            filePath: skill.skillMdRelPath,
-            line: lineNo,
-            subject: `hardcoded-home:${homeMatch[1]}`,
-            message: `Hardcoded personal home directory path "${homeMatch[1]}" breaks for other users`,
-            hint: "Use relative paths or environment variables like $HOME.",
-          }),
-        );
-      }
-    }
+  for (const file of skill.files) {
+    if (!file.isRegularFile || !file.rawBytes || !file.relPath.startsWith("references/")) continue;
+    const ext = extname(file.relPath).toLowerCase();
+    if (ext !== ".md" && ext !== ".markdown" && ext !== ".txt") continue;
+    const decoded = safeDecodeUtf8(file.rawBytes);
+    if (decoded.invalid) continue;
+    scanHygieneInText({
+      text: decoded.text,
+      startLine: 1,
+      skill: skill.name,
+      filePath: `${skillPrefix}${file.relPath}`,
+      mode,
+      out: diagnostics,
+    });
   }
 
   return diagnostics;

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { Diagnostic, DoctorResult } from "../types.ts";
 import { RULE_REGISTRY } from "../rules/registry.ts";
+import { getPackageVersion } from "../fs-utils.ts";
 
 function sarifLevel(sev: Diagnostic["severity"]): "error" | "warning" | "note" {
   if (sev === "error") return "error";
@@ -8,14 +9,28 @@ function sarifLevel(sev: Diagnostic["severity"]): "error" | "warning" | "note" {
   return "note";
 }
 
+/**
+ * Stable content-addressed fingerprint (omits mutable line number so edits elsewhere do not churn alerts).
+ */
 function fingerprint(d: Diagnostic): string {
   return createHash("sha256")
-    .update(`${d.ruleId}\0${d.filePath}\0${d.subject ?? ""}\0${d.line ?? 0}`)
+    .update(`${d.ruleId}\0${d.filePath}\0${d.subject ?? d.message}`)
     .digest("hex")
     .slice(0, 32);
 }
 
+function resolveSarifUri(d: Diagnostic, fallbackCatalogUri: string): string {
+  const raw = d.filePath.replace(/^\/+/, "");
+  if (raw === "<catalog>" || raw.includes("<") || raw.includes(">")) {
+    return fallbackCatalogUri;
+  }
+  return raw;
+}
+
 export function formatSarifReport(result: DoctorResult): string {
+  const largestSkill = result.catalogMetrics.largestEntries[0]?.skill;
+  const fallbackCatalogUri = largestSkill ? `skills/${largestSkill}/SKILL.md` : "README.md";
+
   const sarif = {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
     version: "2.1.0",
@@ -24,7 +39,7 @@ export function formatSarifReport(result: DoctorResult): string {
         tool: {
           driver: {
             name: "skill-doctor",
-            version: "0.1.0",
+            version: getPackageVersion(),
             informationUri: "https://github.com/Jbmanllr/skills",
             rules: RULE_REGISTRY.map((rule) => ({
               id: rule.id,
@@ -36,7 +51,17 @@ export function formatSarifReport(result: DoctorResult): string {
                 autofix: rule.autofix,
                 source: rule.source,
                 llmEvalCode: rule.llmEvalCode,
-                tags: [rule.area, ...rule.llmEvalCode],
+                ...(rule.area === "security"
+                  ? {
+                      "security-severity":
+                        rule.defaultSeverity.repo === "error" ? "8.9" : "5.5",
+                    }
+                  : {}),
+                tags: [
+                  ...(rule.area === "security" ? ["security"] : []),
+                  rule.area,
+                  ...rule.llmEvalCode,
+                ],
               },
             })),
           },
@@ -44,33 +69,41 @@ export function formatSarifReport(result: DoctorResult): string {
         originalUriBaseIds: {
           SRCROOT: { uri: "file:///" },
         },
-        results: result.diagnostics.map((d) => ({
-          ruleId: d.ruleId,
-          level: sarifLevel(d.severity),
-          message: { text: d.message },
-          partialFingerprints: {
-            primaryLocationLineHash: fingerprint(d),
-          },
-          locations: [
-            {
-              physicalLocation: {
-                artifactLocation: {
-                  uri: d.filePath.replace(/^\/+/, ""),
-                  uriBaseId: "SRCROOT",
-                },
-                region: d.line
-                  ? { startLine: d.line, startColumn: d.column ?? 1 }
-                  : undefined,
-              },
+        results: result.diagnostics.map((d) => {
+          const isCatalog = d.filePath === "<catalog>";
+          return {
+            ruleId: d.ruleId,
+            level: sarifLevel(d.severity),
+            message: { text: d.message },
+            partialFingerprints: {
+              primaryLocationLineHash: fingerprint(d),
             },
-          ],
-          properties: {
-            skill: d.skill,
-            area: d.area,
-            autofix: d.autofix,
-            llmEvalCode: d.llmEvalCode,
-          },
-        })),
+            locations: [
+              {
+                physicalLocation: {
+                  artifactLocation: {
+                    uri: resolveSarifUri(d, fallbackCatalogUri),
+                    uriBaseId: "SRCROOT",
+                  },
+                  region: d.line
+                    ? { startLine: d.line, startColumn: d.column ?? 1 }
+                    : undefined,
+                },
+                ...(isCatalog
+                  ? {
+                      logicalLocations: [{ name: "<catalog>", kind: "module" }],
+                    }
+                  : {}),
+              },
+            ],
+            properties: {
+              skill: d.skill,
+              area: d.area,
+              autofix: d.autofix,
+              llmEvalCode: d.llmEvalCode,
+            },
+          };
+        }),
       },
     ],
   };

@@ -6,8 +6,13 @@ export function formatTextReport(result: DoctorResult, verbose: boolean): string
   const warnings = result.diagnostics.filter((d) => d.severity === "warning");
   const infos = result.diagnostics.filter((d) => d.severity === "info");
 
+  const scopeCountLabel =
+    result.scope === "changed"
+      ? `${result.evaluatedSkillCount}/${result.skillCount} skill(s) in diff`
+      : `${result.skillCount} skill(s)`;
+
   lines.push(
-    `skill-doctor  score ${result.score}/100  (${result.skillCount} skill(s), mode=${result.mode}, scope=${result.scope}, target=${result.target})`,
+    `skill-doctor  score ${result.score}/100  (${scopeCountLabel}, mode=${result.mode}, scope=${result.scope}, target=${result.target})`,
   );
   lines.push(
     `Summary: ${errors.length} error(s), ${warnings.length} warning(s), ${infos.length} info(s)` +
@@ -37,7 +42,7 @@ export function formatTextReport(result: DoctorResult, verbose: boolean): string
         );
       }
       if (result.catalogMetrics.largestEntries.length > 0) {
-        lines.push("  Largest skill descriptions:");
+        lines.push("  Largest model-invoked skill descriptions:");
         for (const item of result.catalogMetrics.largestEntries.slice(0, 8)) {
           lines.push(
             `    - ${item.skill}: ${item.descriptionChars} desc chars, ${item.bodyBytes.toLocaleString("en-US")} body B`,
@@ -50,7 +55,7 @@ export function formatTextReport(result: DoctorResult, verbose: boolean): string
   if (result.fixSummary) {
     lines.push("");
     lines.push(
-      `Autofix (${result.fixSummary.dryRun ? "dry-run" : "applied"}): ${result.fixSummary.applied}/${result.fixSummary.attempted} applied, ${result.fixSummary.skippedNonMonotonic} reverted non-monotonic, ${result.fixSummary.blockedSecurity} security finding(s) never auto-fixed`,
+      `Autofix (${result.fixSummary.dryRun ? "dry-run" : "applied"}): ${result.fixSummary.applied}/${result.fixSummary.attempted} applied, ${result.fixSummary.skippedNonMonotonic} skipped non-monotonic, ${result.fixSummary.blockedSecurity} security finding(s) never auto-fixed`,
     );
   }
 

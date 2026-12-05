@@ -42,7 +42,7 @@ Run Phases 4–5 **only** for authorized `--mode repo` working-tree cleanups. `-
 
 Carry the exact `--root <dir>` and `--scope <full|changed>` (plus `--base <git-ref>` if supplied) flags from Phase 1 into every preview and apply command below:
 
-1. Preview mechanical fixes first:
+1. Preview mechanical fixes first (add `--format json` to inspect exact per-file `fixSummary.changes` before/after previews):
    ```bash
    npx --yes @jbmanllr/skill-doctor [--root <dir>] [--scope <full|changed>] --fix --dry-run
    ```

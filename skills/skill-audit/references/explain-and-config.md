@@ -32,7 +32,7 @@ npx --yes @jbmanllr/skill-doctor init <skill-name> [--internal] [--references] [
 | `--roots <dir1,dir2,...>` | Comma-separated root directories for `--mode catalog` |
 | `--target <default\|copilot-cli>` | Portability profile (`copilot-cli` escalates descriptions `> 1,024` UTF-16 code units from warning to error) |
 | `--context-tokens <int>` | Context window token count for catalog budget simulation (default `200000`) |
-| `--format <text\|json\|sarif\|github>` | Output format on `stdout` (`text` default; `json` deterministic JSON — pass `--silent` with `npm run`; `sarif` SARIF 2.1.0 with `%SRCROOT%`-relative URIs and `security-severity`; `github` `::error` / `::warning` / `::notice` annotations). All four formats include `STATIC_LIMIT_NOTICE`. |
+| `--format <text\|json\|sarif\|github>` | Output format on `stdout` (`text` default; `json` deterministic JSON — pass `--silent` with `npm run`; `sarif` SARIF 2.1.0 with percent-encoded checkout-relative URIs and `security-severity`; `github` `::error` / `::warning` / `::notice` annotations). All four formats include `STATIC_LIMIT_NOTICE`. |
 | `--score` | Takes precedence over `--format` and prints only the `0–100` integer health score on `stdout` |
 | `--verbose` | Include `info` diagnostics and remediation hints in `text` output |
 | `--fix` | Apply safe in-memory-verified monotonic autofixes (forbidden in `--mode catalog`; never touches `security/*`) |

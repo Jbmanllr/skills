@@ -32,12 +32,12 @@ The `v0.1` CLI is implemented in `Jbmanllr/llm-eval` (`main`, merged via PR `#44
 
 ```bash
 command -v llm-eval \
-  || uv --directory ../llm-eval run llm-eval --help >/dev/null \
+  || uv run --project ../llm-eval llm-eval --help >/dev/null \
   || ../llm-eval/.venv/bin/llm-eval --help >/dev/null
 ```
 
 - **If `llm-eval` is not installed or accessible in the current environment:** Stop here and report the prerequisite clearly to the user (state that static Gate 0 passed and that formal behavioral evaluation requires a working `llm-eval` CLI installation from `Jbmanllr/llm-eval`). Never improvise a substitute LLM eval harness inside the skills repository.
-- **If `llm-eval` is available:** Proceed with the canonical Spec 05 pipeline below from the evaluation workspace (never inside `skills/<skill-name>/`). If running from a sibling checkout rather than a global install, substitute `uv --directory ../llm-eval run llm-eval` (or the sibling `.venv` binary) for `llm-eval` in each command.
+- **If `llm-eval` is available:** Proceed with the canonical Spec 05 pipeline below from the evaluation workspace (never inside `skills/<skill-name>/`). If running from a sibling checkout rather than a global install, substitute `uv run --project <path-to-llm-eval> llm-eval` (preserves caller working directory, unlike `uv --directory`) or `<path-to-llm-eval>/.venv/bin/llm-eval` for `llm-eval` in each command.
 
 ## 4. Canonical `llm-eval` CLI Handoff Sequence
 
@@ -51,9 +51,9 @@ Run these commands in order from the external evaluation workspace against the r
 
 1. **Offline Security Gate 0 + Docker Gate 1 (`--network=none`) with persisted attestation:**
    ```bash
-   llm-eval security <target-and-distractor-dirs> --gate 0,1 --record-attestation --format table
+   llm-eval security <target-and-distractor-dirs> --gate 0,1 --record-attestation --format json
    ```
-   *(Prints each bundle's canonical `skill_tree_sha256` content digest and persists raw, non-waived attestations into the shared store. In `v0.1`, `--gate` accepts `0`, `1`, or `0,1` only — Gate 3 `isolated_sink` is planned for `v0.2`. Gate 1 ships a bundled 4-record OSV seed unless the Gate 1 image is built with an external digest-pinned snapshot via `OSV_SNAPSHOT_URL` + `OSV_SNAPSHOT_SHA256`.)*
+   *(Prints each bundle's full 64-hex `skill_tree_sha256` content digest without table truncation — use `--format markdown` for a readable full-digest summary — and persists raw, non-waived attestations into the shared store. In `v0.1`, `--gate` accepts `0`, `1`, or `0,1` only — Gate 3 `isolated_sink` is planned for `v0.2`. Gate 1 ships a bundled 4-record OSV seed unless the Gate 1 image is built with an external digest-pinned snapshot via `OSV_SNAPSHOT_URL` + `OSV_SNAPSHOT_SHA256`.)*
 2. **Compile & verify immutable lockfile (0 USD, zero network):**
    ```bash
    llm-eval lock <manifest.toml> -o manifest.lock.json

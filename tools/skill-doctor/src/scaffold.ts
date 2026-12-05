@@ -95,7 +95,7 @@ export function scaffoldSkill(options: ScaffoldOptions): ScaffoldResult {
       "utf8",
     );
     chmodSync(scriptPath, 0o755);
-    extraLinks.push(`- Run [scripts/${scriptFile}](scripts/${scriptFile}) (pass \`--help\` first).`);
+    extraLinks.push(`- Run \`node scripts/${scriptFile}\` ([scripts/${scriptFile}](scripts/${scriptFile}); pass \`--help\` first).`);
   }
 
   if (options.withAssets) {
@@ -110,7 +110,7 @@ export function scaffoldSkill(options: ScaffoldOptions): ScaffoldResult {
 
   const skillMdLines = [
     "---",
-    `name: ${name}`,
+    `name: "${name}"`,
     'description: "[TODO: State what this skill does and concrete trigger contexts (Use when ...).]"',
     "license: MIT",
     ...metaLines,

@@ -3,6 +3,7 @@ import { chmodSync, mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync }
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createBaselineFromResult } from "../src/baseline.ts";
 import { runDoctor } from "../src/engine.ts";
 
 /**
@@ -157,7 +158,7 @@ test("regression: top-level skills named scripts/ or agents/ and symlinked skill
         (d) =>
           d.ruleId === "spec/file-integrity" &&
           d.skill === "linked-dir" &&
-          d.subject === "skill-dir-symlink" &&
+          /^skill-dir-symlink:[0-9a-f]{10}$/.test(d.subject ?? "") &&
           d.severity === "error",
       ),
       "symlinked skill directory in repo mode must error instead of being silently skipped",
@@ -299,7 +300,7 @@ test("regression: fail-closed payload walk flags nested .git/node_modules, unrea
           (d) =>
             d.skill === "broken-skill-link" &&
             d.ruleId === "spec/file-integrity" &&
-            d.subject === "skill-md-unreadable",
+            /^skill-md-unreadable:[0-9a-f]{10}$/.test(d.subject ?? ""),
         ),
         "broken SKILL.md symlink must also record unreadable manifest error",
       );
@@ -311,7 +312,7 @@ test("regression: fail-closed payload walk flags nested .git/node_modules, unrea
               d.skill === "unreadable-subdir" &&
               d.ruleId === "spec/file-integrity" &&
               d.severity === "error" &&
-              d.subject === "payload-unreadable:locked",
+              /^payload-unreadable:locked:[0-9a-f]{10}$/.test(d.subject ?? ""),
           ),
           "chmod 000 subdir inside skill payload must fail closed with spec/file-integrity error",
         );
@@ -321,5 +322,52 @@ test("regression: fail-closed payload walk flags nested .git/node_modules, unrea
         chmodSync(lockedSubdir, 0o755);
       }
     }
+  });
+});
+
+test("regression: content-bound spec/file-integrity baselines re-fire when oversized or invalid-UTF8 payloads change", () => {
+  withTempDir((dir) => {
+    const oversizeDir = join(dir, "skills", "oversize-ref");
+    mkdirSync(join(oversizeDir, "references"), { recursive: true });
+    writeFileSync(
+      join(oversizeDir, "SKILL.md"),
+      '---\nname: oversize-ref\ndescription: "Check oversize baseline hashing. Use when auditing payload caps."\n---\n\nSee [blob](references/blob.txt).\n',
+      "utf8",
+    );
+    const blobPath = join(oversizeDir, "references", "blob.txt");
+    writeFileSync(blobPath, Buffer.alloc(2 * 1024 * 1024 + 64, 0x61));
+
+    const first = runDoctor({ rootDir: dir, mode: "repo" });
+    const oversizeDiag = first.diagnostics.find(
+      (d) => d.ruleId === "spec/file-integrity" && d.filePath.endsWith("references/blob.txt"),
+    );
+    assert.match(oversizeDiag?.subject ?? "", /^payload-oversize:references\/blob\.txt:[0-9a-f]{10}$/);
+
+    const base = createBaselineFromResult(first, null, { includeSecurity: true });
+    const suppressed = runDoctor({
+      rootDir: dir,
+      mode: "repo",
+      baseline: base,
+      allowSecurityBaseline: true,
+    });
+    assert.deepEqual(
+      suppressed.diagnostics.filter((d) => d.ruleId === "spec/file-integrity"),
+      [],
+    );
+
+    // Replace with a differently sized oversized payload -> old baseline must NOT mask it!
+    writeFileSync(blobPath, Buffer.alloc(2 * 1024 * 1024 + 256, 0x62));
+    const swapped = runDoctor({
+      rootDir: dir,
+      mode: "repo",
+      baseline: base,
+      allowSecurityBaseline: true,
+    });
+    assert.ok(
+      swapped.diagnostics.some(
+        (d) => d.ruleId === "spec/file-integrity" && d.filePath.endsWith("references/blob.txt"),
+      ),
+      "swapped oversized payload must produce a new hash subject and re-fire spec/file-integrity",
+    );
   });
 });

@@ -6,12 +6,15 @@ on:
     branches:
       - main
 
+permissions: {}
+
 jobs:
   validate:
-    name: Validate skills & tests
+    name: Validate skills, skill-doctor & tests
     runs-on: ubuntu-latest
     permissions:
       contents: read
+      security-events: write
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -25,8 +28,37 @@ jobs:
       - name: Install dependencies
         run: npm ci
 
-      - name: Validate SKILL.md files
-        run: npm run validate
+      - name: Typecheck TypeScript sources
+        run: npm run typecheck
 
-      - name: Run validator tests
+      - name: Run unit, adversarial, and regression tests
         run: npm test
+
+      - name: Check docs/RULES.md and README.md sync
+        run: npm run docs:check
+
+      - name: Run skill-doctor (GitHub annotations)
+        id: doctor
+        continue-on-error: true
+        run: npm run doctor -- --scope full --format github
+
+      - name: Generate SARIF 2.1.0 report
+        if: always()
+        continue-on-error: true
+        run: node tools/skill-doctor/src/cli.ts --scope full --format sarif > skill-doctor.sarif
+
+      - name: Upload SARIF to GitHub Code Scanning
+        if: always() && hashFiles('skill-doctor.sarif') != '' && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
+        uses: github/codeql-action/upload-sarif@v3
+        continue-on-error: true
+        with:
+          sarif_file: skill-doctor.sarif
+
+      - name: Enforce skill-doctor gate
+        if: steps.doctor.outcome != 'success'
+        run: exit 1
+
+      - name: Verify npx skills CLI discovery round-trip
+        env:
+          INSTALL_INTERNAL_SKILLS: "1"
+        run: npx --yes skills@latest add . --list

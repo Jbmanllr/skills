@@ -129,6 +129,7 @@ export function runScriptRulesOnSkill(params: {
           subject: "missing-shebang",
           message: `Shell script "${file.relPath}" is missing a portable shebang (e.g. #!/usr/bin/env sh)`,
           llmEvalCode: [],
+          autofix: "never",
         }),
       );
     }
@@ -159,6 +160,7 @@ export function runScriptRulesOnSkill(params: {
             message: `Script "${file.relPath}" has a shebang but lacks the executable bit (${gitMode ? `Git index ${gitMode}` : "filesystem mode"})`,
             hint: "Run `chmod +x` (or `git update-index --chmod=+x`), or apply `--fix --unsafe`.",
             llmEvalCode: [],
+            autofix: "unsafe",
           }),
         );
       }
@@ -175,6 +177,7 @@ export function runScriptRulesOnSkill(params: {
           message: `Script "${file.relPath}" runs package manager auto-install at runtime, which breaks offline/sandboxed harnesses`,
           hint: "Prefer zero-dependency Node 22 or POSIX sh scripts.",
           llmEvalCode: [],
+          autofix: "never",
         }),
       );
     }

@@ -1401,3 +1401,44 @@ test("reporters hardening: SARIF emits percent-encoded checkout-relative URIs wi
     );
   });
 });
+
+test("scripts/executable-hygiene reports accurate per-diagnostic autofix classes (safe CRLF, unsafe exec-bit, never shebang/auto-install)", () => {
+  withTempDir("skill-doctor-script-autofix-meta-", (dir) => {
+    const skillDir = join(dir, "skills", "script-meta");
+    mkdirSync(join(skillDir, "scripts"), { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
+      [
+        "---",
+        'name: "script-meta"',
+        'description: "Use when checking script autofix metadata across sub-diagnostics."',
+        "---",
+        "",
+        "# Script Meta",
+        "",
+        "Run [scripts/crlf-and-mode.sh](scripts/crlf-and-mode.sh) and [scripts/no-shebang.sh](scripts/no-shebang.sh).",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(join(skillDir, "scripts", "crlf-and-mode.sh"), "#!/usr/bin/env sh\r\necho ok\r\n", {
+      mode: 0o644,
+    });
+    writeFileSync(join(skillDir, "scripts", "no-shebang.sh"), "npm install left-pad\n", {
+      mode: 0o644,
+    });
+
+    const result = runDoctor({ rootDir: dir, mode: "repo", scope: "full" });
+    const bySubj = new Map(
+      result.diagnostics
+        .filter((d) => d.ruleId === "scripts/executable-hygiene")
+        .map((d) => [d.subject, d]),
+    );
+    assert.equal(bySubj.get("script-crlf")?.autofix, "safe");
+    if (process.platform !== "win32") {
+      assert.equal(bySubj.get("missing-exec-bit")?.autofix, "unsafe");
+    }
+    assert.equal(bySubj.get("missing-shebang")?.autofix, "never");
+    assert.equal(bySubj.get("runtime-auto-install")?.autofix, "never");
+  });
+});

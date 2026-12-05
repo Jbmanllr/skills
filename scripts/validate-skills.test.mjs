@@ -29,17 +29,17 @@ test("accepts an empty skills directory", () => {
   });
 });
 
-test("accepts valid flat and categorized skills and valid skills.sh.json", () => {
+test("accepts valid flat depth-1 skills and valid skills.sh.json", () => {
   withTempRepo((dir) => {
     writeSkill(
       dir,
       "commit-helper",
-      `---\nname: commit-helper\ndescription: "Write clear git commits. Use when committing changes."\n---\n\n# Commit Helper\n`,
+      `---\nname: commit-helper\ndescription: "Write clear git commits. Use when committing changes."\n---\n\n# Commit Helper\n\nInspect staged changes before committing.\n`,
     );
     writeSkill(
       dir,
-      "frontend/css-audit",
-      `---\nname: css-audit\ndescription: "Audit CSS layout issues. Use when debugging styles."\ncompatibility: Requires Node.js 22+\nmetadata:\n  version: "1.0"\n---\n\n# CSS Audit\n`,
+      "css-audit",
+      `---\nname: css-audit\ndescription: "Audit CSS layout issues. Use when debugging styles."\ncompatibility: Requires Node.js 22+\nmetadata:\n  version: "1.0"\n---\n\n# CSS Audit\n\nInspect stylesheet rules carefully.\n`,
     );
     writeFileSync(
       join(dir, "skills.sh.json"),
@@ -57,28 +57,34 @@ test("accepts valid flat and categorized skills and valid skills.sh.json", () =>
   });
 });
 
-test("rejects mismatched directory name, bad YAML, duplicates, and deep nesting", () => {
+test("rejects mismatched directory name, bad YAML, duplicates, and nested skills (> depth 1)", () => {
   withTempRepo((dir) => {
     writeSkill(
       dir,
       "wrong-dir",
-      `---\nname: other-name\ndescription: Valid description\n---\n`,
+      `---\nname: other-name\ndescription: Valid description\n---\n\nBody text here.\n`,
     );
     writeSkill(
       dir,
       "bad-yaml",
-      `---\nname: bad-yaml\ndescription: Unquoted: colon breaks yaml\n---\n`,
+      `---\nname: bad-yaml\ndescription: Unquoted: colon breaks yaml\n---\n\nBody text here.\n`,
+    );
+    writeSkill(
+      dir,
+      "frontend/nested-depth2",
+      `---\nname: nested-depth2\ndescription: Nested depth 2 breaks Antigravity/Gemini direct mount.\n---\n\nBody text here.\n`,
     );
     writeSkill(
       dir,
       "a/b/c/too-deep",
-      `---\nname: too-deep\ndescription: Nested too deeply for skills CLI\n---\n`,
+      `---\nname: too-deep\ndescription: Nested too deeply for skills CLI\n---\n\nBody text here.\n`,
     );
 
     const result = validateRepo(dir);
-    assert.equal(result.skillCount, 3);
+    assert.equal(result.skillCount, 4);
     assert.ok(result.errors.some((e) => e.includes('must match parent directory "wrong-dir"')));
     assert.ok(result.errors.some((e) => e.includes("invalid YAML frontmatter")));
+    assert.ok(result.errors.some((e) => e.includes("nested 2 levels")));
     assert.ok(result.errors.some((e) => e.includes("nested 4 levels")));
   });
 });

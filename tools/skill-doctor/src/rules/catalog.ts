@@ -11,38 +11,7 @@ import {
   jaccardSimilarity,
   tokenizeContent,
 } from "../parsers/bm25.ts";
-import { getRuleDescriptor } from "./registry.ts";
-
-function makeDiag(
-  ruleId: string,
-  params: {
-    readonly severity?: "error" | "warning" | "info";
-    readonly mode: DoctorMode;
-    readonly skill: string;
-    readonly filePath: string;
-    readonly line?: number;
-    readonly subject?: string;
-    readonly message: string;
-    readonly hint?: string;
-  },
-): Diagnostic {
-  const desc = getRuleDescriptor(ruleId);
-  const def = params.mode === "repo" ? desc.defaultSeverity.repo : desc.defaultSeverity.catalog;
-  const severity = params.severity ?? (def === "disabled" ? "info" : def);
-  return {
-    ruleId: desc.id,
-    area: desc.area,
-    severity,
-    skill: params.skill,
-    filePath: params.filePath,
-    line: params.line,
-    subject: params.subject,
-    message: params.message,
-    hint: params.hint,
-    llmEvalCode: desc.llmEvalCode,
-    autofix: desc.autofix,
-  };
-}
+import { makeDiag } from "./diag.ts";
 
 const PROCEDURAL_STEP_LEAK_RE =
   /(?:\bstep\s*1\b[\s\S]{0,120}\bstep\s*2\b|\bfirst\b[\s\S]{0,80}\bthen\b[\s\S]{0,80}\bfinally\b|\b1\)\s+[^\n]+\b2\)\s+)/i;
@@ -74,6 +43,8 @@ export function runCatalogRules(params: {
 
     const existingExact = exactSeen.get(canonicalName);
     if (existingExact) {
+      const identicalBytes = existingExact.rawBytes.equals(skill.rawBytes);
+      const relation = identicalBytes ? "identical copy" : "divergent content";
       diagnostics.push(
         makeDiag("catalog/duplicate-name", {
           mode,
@@ -82,8 +53,11 @@ export function runCatalogRules(params: {
           filePath: skill.skillMdRelPath,
           line: skill.frontmatter.keyLines.get("name") ?? 2,
           subject: `dup:${canonicalName}`,
-          message: `Duplicate skill name "${canonicalName}" shadows "${existingExact.skillMdRelPath}" (${existingExact.rootLabel} vs ${skill.rootLabel})`,
-          hint: "Keep each skill name unique across discovered roots to avoid harness-dependent precedence bugs.",
+          message: `Duplicate skill name "${canonicalName}" (${relation}) shadows "${existingExact.skillMdRelPath}" (${existingExact.rootLabel} vs ${skill.rootLabel})`,
+          hint: identicalBytes
+            ? "Remove or symlink the redundant physical copy so only one canonical root owns this skill."
+            : "Reconcile the divergent copies and keep each skill name unique across discovered roots.",
+          llmEvalCode: [],
         }),
       );
     } else {
@@ -102,6 +76,7 @@ export function runCatalogRules(params: {
           line: skill.frontmatter.keyLines.get("name") ?? 2,
           subject: `near-dup:${normalized}`,
           message: `Near-duplicate skill name "${canonicalName}" collides closely with "${existingNorm.name}"`,
+          llmEvalCode: [],
         }),
       );
     } else if (!existingNorm) {
@@ -120,6 +95,7 @@ export function runCatalogRules(params: {
         subject: "aces-50-skills",
         message: `Catalog exposes ${catalogMetrics.modelInvokedSkills} model-invoked skills (> ${HARNESS_LIMITS.acesModelInvokedSkillWarningCount} ACES routing degradation inflection point)`,
         hint: "Reduce active model-invoked skills via local harness settings (Claude skillOverrides, Antigravity .agents/skills.json exclude, Codex [skills].config).",
+        llmEvalCode: ["CATALOG_BUDGET_OVERFLOW"],
       }),
     );
   }
@@ -140,10 +116,11 @@ export function runCatalogRules(params: {
         filePath: "<catalog>",
         subject: `budget:${hb.harness}`,
         message: `${label} catalog budget exceeded: ${hb.used.toLocaleString("en-US")} / ${hb.budget.toLocaleString("en-US")} ${hb.unit} (${hb.utilizationPct}%) — ${hb.note}`,
-        hint: `Largest descriptions: ${catalogMetrics.largestEntries
+        hint: `Largest active descriptions: ${catalogMetrics.largestEntries
           .slice(0, 3)
           .map((e) => `${e.skill} (${e.descriptionChars} chars)`)
           .join(", ")}.`,
+        llmEvalCode: ["CATALOG_BUDGET_OVERFLOW"],
       }),
     );
   }
@@ -161,7 +138,6 @@ export function runCatalogRules(params: {
     const desc = typeof fm["description"] === "string" ? fm["description"].trim() : "";
     if (!desc) continue;
 
-    // Negative trigger unknown-skill-reference check (google/skill-reach pattern)
     if (skills.length >= 2) {
       const negRefs = extractNegativeTriggerSkillRefs(desc);
       for (const targetSlug of negRefs) {
@@ -176,6 +152,7 @@ export function runCatalogRules(params: {
               subject: `unknown-ref:${targetSlug}`,
               message: `Negative trigger references unknown catalog skill "${targetSlug}" ("use ${targetSlug} instead")`,
               hint: "Verify the referenced skill name exists or update the handoff target.",
+              llmEvalCode: [],
             }),
           );
         }
@@ -209,6 +186,7 @@ export function runCatalogRules(params: {
             subject: `jaccard:${pairKey}`,
             message: `High lexical trigger overlap with "${b.skill.name}" (Jaccard ${score.toFixed(2)} > ${CATALOG_THRESHOLDS.jaccardWarnThreshold}; shared terms: ${shared.slice(0, 6).join(", ")})`,
             hint: "Sharpen distinct trigger branches or add explicit boundary cues between the two skills.",
+            llmEvalCode: [],
           }),
         );
       }
@@ -235,9 +213,10 @@ export function runCatalogRules(params: {
         skill: owner.name,
         filePath: owner.skillMdRelPath,
         line: owner.frontmatter.keyLines.get("description") ?? 2,
-        subject: `bm25:${hit.skill}:${hit.competitor}`,
+        subject: `bm25:${hit.skill}<->${hit.competitor}`,
         message: `BM25 self-retrieval collision with "${hit.competitor}" (${hit.inverted ? "top-1 inverted" : `low margin ${hit.relativeMargin}`}; self=${hit.selfScore}, competitor=${hit.competitorScore})`,
         hint: "Front-load distinctive leading words unique to this skill's domain.",
+        llmEvalCode: [],
       }),
     );
   }
@@ -258,6 +237,7 @@ export function runCatalogRules(params: {
           message:
             "`description` appears to summarize procedural workflow steps/pipelines, which can cause agents to skip loading SKILL.md",
           hint: "Keep `description` focused on what the skill does and when to trigger it; move steps into SKILL.md.",
+          llmEvalCode: [],
         }),
       );
     }
@@ -270,13 +250,14 @@ export function runCatalogRules(params: {
           filePath: skill.skillMdRelPath,
           line: descLine,
           subject: "unbounded-attractor",
-          message: "`description` uses vague catch-all attractor wording that causes over-triggering",
-          hint: "Name the concrete task types, artifacts, or failure modes that trigger this skill.",
+          message: "`description` uses overly generic catch-all attractor wording that risks over-triggering",
+          hint: "Replace generic phrases with concrete file types, tools, or task conditions.",
+          llmEvalCode: [],
         }),
       );
     }
 
-    if (mode === "repo" && desc.length >= 20 && !TRIGGER_CUE_RE.test(desc)) {
+    if (!TRIGGER_CUE_RE.test(desc)) {
       diagnostics.push(
         makeDiag("catalog/description-routing-smell", {
           mode,
@@ -285,7 +266,9 @@ export function runCatalogRules(params: {
           filePath: skill.skillMdRelPath,
           line: descLine,
           subject: "missing-trigger-cue",
-          message: '`description` lacks an explicit trigger cue (e.g. "Use when ...")',
+          message: "`description` lacks an explicit trigger condition (e.g. 'Use when ...')",
+          hint: "Add concrete 'Use when ...' scenarios to improve discovery accuracy.",
+          llmEvalCode: [],
         }),
       );
     }

@@ -1,6 +1,7 @@
 import { dirname } from "node:path";
-import { fileURLToPath, pathToFileURL } from "node:url";
+import { fileURLToPath } from "node:url";
 import { runDoctor } from "../tools/skill-doctor/src/engine.ts";
+import { isMainModule } from "../tools/skill-doctor/src/fs-utils.ts";
 
 /**
  * Compatibility entrypoint delegating 100% to skill-doctor (--mode repo --scope full).
@@ -24,9 +25,7 @@ export function validateRepo(rootDir) {
   return { skillCount: result.skillCount, errors, warnings, score: result.score };
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-
-if (isMain) {
+if (isMainModule(import.meta.url, process.argv[1])) {
   const repoRoot = dirname(dirname(fileURLToPath(import.meta.url)));
   const { skillCount, errors, warnings, score } = validateRepo(repoRoot);
 

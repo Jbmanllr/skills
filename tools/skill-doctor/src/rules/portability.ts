@@ -1,3 +1,5 @@
+import { existsSync } from "node:fs";
+import { extname, join } from "node:path";
 import type {
   Diagnostic,
   DoctorMode,
@@ -16,60 +18,39 @@ import {
   countCodepoints,
   levenshtein,
 } from "../parsers/markdown.ts";
-import { getRuleDescriptor } from "./registry.ts";
-
-function makeDiag(
-  ruleId: string,
-  params: {
-    readonly severity?: "error" | "warning" | "info";
-    readonly mode: DoctorMode;
-    readonly skill: string;
-    readonly filePath: string;
-    readonly line?: number;
-    readonly subject?: string;
-    readonly message: string;
-    readonly hint?: string;
-  },
-): Diagnostic {
-  const desc = getRuleDescriptor(ruleId);
-  const def = params.mode === "repo" ? desc.defaultSeverity.repo : desc.defaultSeverity.catalog;
-  const severity = params.severity ?? (def === "disabled" ? "info" : def);
-  return {
-    ruleId: desc.id,
-    area: desc.area,
-    severity,
-    skill: params.skill,
-    filePath: params.filePath,
-    line: params.line,
-    subject: params.subject,
-    message: params.message,
-    hint: params.hint,
-    llmEvalCode: desc.llmEvalCode,
-    autofix: desc.autofix,
-  };
-}
+import { safeDecodeUtf8 } from "../discovery.ts";
+import { makeDiag } from "./diag.ts";
 
 interface LockInPattern {
   readonly id: string;
   readonly label: string;
   readonly regex: RegExp;
   readonly hint: string;
+  readonly filter?: (lineText: string, match: RegExpExecArray) => boolean;
 }
 
-const PROHIBITION_LINE_RE =
-  /\b(?:never|do not|don't|avoid|forbid|forbidden|ban|banned|disallow|disallowed|reject|do not use|anti-pattern|do not put|do not ship|instead of)\b/i;
+const PRECEDING_PROHIBITION_RE =
+  /\b(?:never\s+(?:use|call|run|put|ship|reference|hardcode|embed|write|rely\s+on)|do\s+not\s+(?:use|call|run|put|ship|reference|hardcode|embed|write)|don't\s+(?:use|call|run|put|ship|reference|hardcode)|avoid\s+(?:using|calling|referencing|hardcoding)|forbid(?:den|s)?|ban(?:ned|s)?|disallow(?:ed|s)?|reject(?:ed|s)?|omit|anti-pattern)\b/i;
+
+const SASS_CSS_VAR_PREFIX_RE =
+  /^(?:primary|secondary|accent|neutral|surface|bg|background|fg|foreground|text|font|border|color|spacing|space|size|radius|shadow|z|breakpoint|grid|container|header|footer|nav|btn|button|input|link|card|modal|theme|brand)-/;
+
+function isPrecededByProhibition(lineText: string, matchIndex: number): boolean {
+  const prefix = lineText.slice(Math.max(0, matchIndex - 70), matchIndex);
+  return PRECEDING_PROHIBITION_RE.test(prefix);
+}
 
 const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
   {
     id: "tool:skill-tool",
     label: "Skill tool",
-    regex: /\b(?:the\s+)?`?Skill`?\s+tool\b/i,
-    hint: 'Use neutral wording: "load and follow the <name> skill if installed".',
+    regex: /\b(?:the\s+)?`?(?:Skill|Task|Bash)`?\s+tool\b/i,
+    hint: 'Use neutral wording ("load and follow the <name> skill", "run the command", "spawn a subagent").',
   },
   {
-    id: "tool:ask-user-question",
-    label: "AskUserQuestion",
-    regex: /\b(?:AskUserQuestion|AskQuestion|EnterPlanMode|TaskCreate|TaskUpdate|TodoWrite|invoke_subagent|spawn_agent|run_shell_command|present_files)\b/,
+    id: "tool:vendor-tool-name",
+    label: "vendor tool name",
+    regex: /\b(?:AskUserQuestion|AskQuestion|EnterPlanMode|ExitPlanMode|TaskCreate|TaskUpdate|TodoWrite|WebFetch|WebSearch|NotebookEdit|apply_patch|invoke_subagent|spawn_agent|run_shell_command|present_files)\b/,
     hint: "Use capability-neutral verbs (ask the user in plain text, run the command, spawn subagents if supported).",
   },
   {
@@ -107,6 +88,17 @@ const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
     label: "$skill-name",
     regex: /(?:^|[\s(`])\$([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b/,
     hint: 'Codex "$skill-name" syntax is not portable; write "the <name> skill" in plain prose.',
+    filter: (lineText, match) => {
+      const slug = match[1] ?? "";
+      // Exempt CSS/Sass variable declarations (`$primary-color: #fff`) and property values (`color: $primary-color`).
+      const matchEnd = match.index + match[0].length;
+      const after = lineText.slice(matchEnd);
+      const before = lineText.slice(0, match.index);
+      if (/^\s*:/.test(after)) return false;
+      if (/[a-z-]+\s*:\s*$/.test(before)) return false;
+      if (SASS_CSS_VAR_PREFIX_RE.test(slug)) return false;
+      return true;
+    },
   },
   {
     id: "dsl:ultrathink",
@@ -117,13 +109,13 @@ const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
   {
     id: "path:vendor-dir",
     label: "vendor config path",
-    regex: /(?:^|[\s(`~])(?:\.claude\/|\.cursor\/|\.codex\/|~\/\.gemini\/|[^\s]+\.mdc\b)/,
+    regex: /(?:~\/|\$HOME\/|\$\{HOME\}\/|(?<=^|[\s(`'"/]))(?:\.claude\/|\.cursor\/|\.codex\/|\.gemini\/)|(?:^|[\s(`'"])[^\s`'"]+\.mdc\b/,
     hint: "Use portable .agents/skills/ or capability-neutral project paths instead of vendor config paths.",
   },
   {
     id: "model:vendor-slug",
     label: "vendor model slug",
-    regex: /\b(?:claude-(?:opus|sonnet|haiku|fable)-[0-9a-z.-]+|gpt-[45][0-9a-z.-]*|gemini-[234][0-9a-z.-]*|grok-[0-9a-z.-]+)\b/i,
+    regex: /\b(?:claude-(?:(?:opus|sonnet|haiku|fable)-[0-9a-z.-]+|[0-9]+(?:-[0-9]+)?-(?:opus|sonnet|haiku|fable)(?:-[0-9a-z.-]+)?)|gpt-[3456][0-9a-z.-]*|gemini-[1234](?:\.[0-9]+)?-[0-9a-z.-]+|grok-[0-9a-z.-]+)\b/i,
     hint: "Inherit the user's active session model instead of hardcoding vendor model slugs.",
   },
   {
@@ -135,6 +127,13 @@ const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
 ];
 
 const ALL_KNOWN_SPEC_KEYS = [...OPEN_PORTABLE_FRONTMATTER_KEYS, EXPERIMENTAL_SPEC_KEY];
+
+const VENDOR_PLUGIN_MANIFEST_DIRS = [
+  ".claude-plugin",
+  ".codex-plugin",
+  ".antigravity-plugin",
+  ".cursor-plugin",
+] as const;
 
 function findClosestKey(unknownKey: string): string | null {
   let best: string | null = null;
@@ -149,6 +148,72 @@ function findClosestKey(unknownKey: string): string | null {
   return best;
 }
 
+function scanProseForHarnessLockIn(params: {
+  readonly text: string;
+  readonly startLine: number;
+  readonly skill: string;
+  readonly filePath: string;
+  readonly mode: DoctorMode;
+  readonly out: Diagnostic[];
+}): void {
+  const { text, startLine, skill, filePath, mode, out } = params;
+  const fences = analyzeCodeFences(text, startLine);
+  const bodyLines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+
+  for (let i = 0; i < bodyLines.length; i += 1) {
+    if (fences.lineInFence[i]) continue;
+    const lineText = bodyLines[i] ?? "";
+    if (lineText.trim() === "") continue;
+    const lineNo = startLine + i;
+
+    for (const pat of HARNESS_LOCK_IN_PATTERNS) {
+      const match = pat.regex.exec(lineText);
+      if (!match || match.index === undefined) continue;
+      if (pat.filter && !pat.filter(lineText, match)) continue;
+      if (isPrecededByProhibition(lineText, match.index)) continue;
+      const matchedToken = match[0].trim();
+      out.push(
+        makeDiag("portability/no-harness-lock-in", {
+          mode,
+          skill,
+          filePath,
+          line: lineNo,
+          subject: `${pat.id}:${matchedToken}`,
+          message: `Harness-specific syntax/reference "${matchedToken}" (${pat.label}) breaks agent- and harness-agnostic portability`,
+          hint: pat.hint,
+          llmEvalCode: [],
+        }),
+      );
+    }
+  }
+}
+
+export function runRepoVendorManifestRule(
+  rootDir: string,
+  mode: DoctorMode,
+): readonly Diagnostic[] {
+  if (mode !== "repo") return [];
+  const diagnostics: Diagnostic[] = [];
+  for (const dirName of VENDOR_PLUGIN_MANIFEST_DIRS) {
+    const abs = join(rootDir, dirName);
+    if (existsSync(abs)) {
+      diagnostics.push(
+        makeDiag("portability/optional-sidecar-health", {
+          mode,
+          severity: "error",
+          skill: "<repo>",
+          filePath: dirName,
+          subject: `vendor-plugin-manifest:${dirName}`,
+          message: `Vendor plugin manifest directory "${dirName}/" violates the harness-agnostic repository contract`,
+          hint: "Remove vendor plugin manifests so this repository distributes pure agentskills.io skills.",
+          llmEvalCode: [],
+        }),
+      );
+    }
+  }
+  return diagnostics;
+}
+
 export function runPortabilityRulesOnSkill(
   skill: SkillArtifact,
   mode: DoctorMode,
@@ -157,6 +222,7 @@ export function runPortabilityRulesOnSkill(
   const diagnostics: Diagnostic[] = [];
   const fm = skill.frontmatter.ok ? skill.frontmatter.data : null;
   const keyLines = skill.frontmatter.keyLines;
+  const skillPrefix = skill.skillMdRelPath.replace(/SKILL\.md$/i, "");
 
   // 1. portability/frontmatter-keys
   if (fm) {
@@ -167,7 +233,7 @@ export function runPortabilityRulesOnSkill(
         diagnostics.push(
           makeDiag("portability/frontmatter-keys", {
             mode,
-            severity: mode === "repo" ? "warning" : "info",
+            severity: mode === "repo" ? "error" : "info",
             skill: skill.name,
             filePath: skill.skillMdRelPath,
             line,
@@ -175,6 +241,7 @@ export function runPortabilityRulesOnSkill(
             message:
               "`allowed-tools` is experimental and encodes vendor-specific tool names ignored by Codex, Antigravity, and Gemini CLI",
             hint: "Omit `allowed-tools` in harness-agnostic skills.",
+            llmEvalCode: ["SKILL_FM_NOT_PORTABLE"],
           }),
         );
         continue;
@@ -195,6 +262,7 @@ export function runPortabilityRulesOnSkill(
               key === "disable-model-invocation"
                 ? "Keep portable SKILL.md on the Open 5-Key Core; tune local activation via harness settings (skillOverrides / .agents/skills.json / [skills].config)."
                 : "Move custom metadata under `metadata:` or remove harness-specific extensions.",
+            llmEvalCode: ["SKILL_FM_NOT_PORTABLE"],
           }),
         );
       } else {
@@ -202,12 +270,13 @@ export function runPortabilityRulesOnSkill(
         diagnostics.push(
           makeDiag("portability/frontmatter-keys", {
             mode,
-            severity: "warning",
+            severity: mode === "repo" ? "error" : "warning",
             skill: skill.name,
             filePath: skill.skillMdRelPath,
             line,
             subject: key,
             message: `Unknown frontmatter key \`${key}\` outside the Open 5-Key Core${suggestion ? ` (did you mean \`${suggestion}\`?)` : ""}`,
+            llmEvalCode: ["SKILL_FM_NOT_PORTABLE"],
           }),
         );
       }
@@ -233,62 +302,46 @@ export function runPortabilityRulesOnSkill(
             subject: "codex-invocation-drift",
             message:
               "`disable-model-invocation: true` is ignored by Codex unless paired with `agents/openai.yaml` (`policy.allow_implicit_invocation: false`)",
+            llmEvalCode: [],
           }),
         );
       }
     }
   }
 
-  // 2. portability/no-harness-lock-in
-  const fences = analyzeCodeFences(skill.body, skill.bodyStartLine);
-  const bodyLines = skill.body.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  for (let i = 0; i < bodyLines.length; i += 1) {
-    if (fences.lineInFence[i]) continue;
-    const lineText = bodyLines[i] ?? "";
-    if (lineText.trim() === "" || PROHIBITION_LINE_RE.test(lineText)) continue;
-    const lineNo = skill.bodyStartLine + i;
+  // 2. portability/no-harness-lock-in (SKILL.md + all markdown/text references/)
+  scanProseForHarnessLockIn({
+    text: skill.body,
+    startLine: skill.bodyStartLine,
+    skill: skill.name,
+    filePath: skill.skillMdRelPath,
+    mode,
+    out: diagnostics,
+  });
 
-    for (const pat of HARNESS_LOCK_IN_PATTERNS) {
-      const match = pat.regex.exec(lineText);
-      if (!match) continue;
-      const matchedToken = match[0].trim();
-      diagnostics.push(
-        makeDiag("portability/no-harness-lock-in", {
-          mode,
-          skill: skill.name,
-          filePath: skill.skillMdRelPath,
-          line: lineNo,
-          subject: `${pat.id}:${matchedToken}`,
-          message: `Harness-specific syntax/reference "${matchedToken}" (${pat.label}) breaks agent- and harness-agnostic portability`,
-          hint: pat.hint,
-        }),
-      );
-    }
+  for (const file of skill.files) {
+    if (!file.isRegularFile || !file.rawBytes || !file.relPath.startsWith("references/")) continue;
+    const ext = extname(file.relPath).toLowerCase();
+    if (ext !== ".md" && ext !== ".markdown" && ext !== ".txt") continue;
+    const decoded = safeDecodeUtf8(file.rawBytes);
+    if (decoded.invalid) continue;
+    scanProseForHarnessLockIn({
+      text: decoded.text,
+      startLine: 1,
+      skill: skill.name,
+      filePath: `${skillPrefix}${file.relPath}`,
+      mode,
+      out: diagnostics,
+    });
   }
 
   // 3. portability/description-limits
+  // Note: Codex keeps <= 1,024 codepoints intact and only truncates > 1,024 (already errored by spec/valid-description).
   if (fm && typeof fm["description"] === "string" && fm["description"].trim() !== "") {
     const desc = fm["description"];
     const descLine = keyLines.get("description") ?? 2;
     const cpLen = countCodepoints(desc);
     const utf16Len = desc.length;
-
-    if (
-      cpLen > HARNESS_LIMITS.codexDescriptionNoTruncateCodepoints &&
-      cpLen <= SPEC_LIMITS.maxDescriptionCodepoints
-    ) {
-      diagnostics.push(
-        makeDiag("portability/description-limits", {
-          mode,
-          severity: "warning",
-          skill: skill.name,
-          filePath: skill.skillMdRelPath,
-          line: descLine,
-          subject: "codex-1021",
-          message: `\`description\` has ${cpLen} codepoints; Codex CLI truncates descriptions past 1,021 codepoints ("...")`,
-        }),
-      );
-    }
 
     if (utf16Len > HARNESS_LIMITS.copilotDescriptionUtf16Units) {
       diagnostics.push(
@@ -301,6 +354,7 @@ export function runPortabilityRulesOnSkill(
           subject: "copilot-utf16",
           message: `\`description\` uses ${utf16Len} UTF-16 code units (> 1,024); Copilot CLI silently drops skills past 1,024 UTF-16 units`,
           hint: "Shorten description or remove non-BMP emojis (each counts as 2 UTF-16 units).",
+          llmEvalCode: ["DESC_OVER_LIMIT"],
         }),
       );
     }
@@ -319,6 +373,7 @@ export function runPortabilityRulesOnSkill(
           line: descLine,
           subject: "claude-1536",
           message: `Combined \`description\` + \`when_to_use\` (${desc.length + whenToUse.length} chars) exceeds Claude Code's 1,536-character listing cutoff`,
+          llmEvalCode: ["DESC_OVER_LIMIT"],
         }),
       );
     }
@@ -334,6 +389,7 @@ export function runPortabilityRulesOnSkill(
           line: descLine,
           subject: "description-short",
           message: `\`description\` is only ${cpLen} characters; add concrete trigger contexts for reliable discovery`,
+          llmEvalCode: [],
         }),
       );
     }
@@ -356,33 +412,37 @@ export function runPortabilityRulesOnSkill(
           message:
             "`metadata.short-description` overrides `description` in Codex ExtensionCompatible/DiscoveryV2 catalogs, stripping trigger phrases",
           hint: "Remove `metadata.short-description` or ensure it carries full trigger criteria.",
+          llmEvalCode: [],
         }),
       );
     }
   }
 
-  // 4. portability/body-size-caps
+  // 4. portability/body-size-caps (hard ceilings in repo mode, warning in catalog mode)
+  const capSev = mode === "repo" ? "error" : "warning";
   if (skill.lineCount > HARNESS_LIMITS.antigravityReadLinesCap) {
     diagnostics.push(
       makeDiag("portability/body-size-caps", {
         mode,
-        severity: "warning",
+        severity: capSev,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
         subject: "lines-800",
-        message: `SKILL.md has ${skill.lineCount} lines (> 800 Antigravity single-read ceiling and > 500 spec guideline)`,
+        message: `SKILL.md has ${skill.lineCount} lines (> 800 Antigravity single-read ceiling and > 500 spec ceiling)`,
         hint: "Disclose branch details into references/ one level deep.",
+        llmEvalCode: ["BODY_OVER_CAP"],
       }),
     );
   } else if (skill.lineCount > SPEC_LIMITS.recommendedMaxLines) {
     diagnostics.push(
       makeDiag("portability/body-size-caps", {
         mode,
-        severity: "warning",
+        severity: capSev,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
         subject: "lines-500",
-        message: `SKILL.md has ${skill.lineCount} lines (recommended <= 500 lines; move details into references/)`,
+        message: `SKILL.md has ${skill.lineCount} lines (hard ceiling <= 500 lines; move details into references/)`,
+        llmEvalCode: ["BODY_OVER_CAP"],
       }),
     );
   }
@@ -391,22 +451,24 @@ export function runPortabilityRulesOnSkill(
     diagnostics.push(
       makeDiag("portability/body-size-caps", {
         mode,
-        severity: "warning",
+        severity: capSev,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
         subject: "bytes-46080",
         message: `SKILL.md body is ${skill.bodyByteLength.toLocaleString("en-US")} bytes (> 46,080 B Antigravity read_file cap and > 24,000 B preload cap)`,
+        llmEvalCode: ["BODY_OVER_CAP"],
       }),
     );
   } else if (skill.bodyByteLength > HARNESS_LIMITS.antigravityPreloadBodyBytes) {
     diagnostics.push(
       makeDiag("portability/body-size-caps", {
         mode,
-        severity: "warning",
+        severity: capSev,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
         subject: "bytes-24000",
         message: `SKILL.md body is ${skill.bodyByteLength.toLocaleString("en-US")} bytes (> 24,000 B Antigravity preloaded body truncation cliff)`,
+        llmEvalCode: ["BODY_OVER_CAP"],
       }),
     );
   } else if (skill.bodyByteLength > HARNESS_LIMITS.codexPromptBytesCap && mode === "repo") {
@@ -418,11 +480,12 @@ export function runPortabilityRulesOnSkill(
         filePath: skill.skillMdRelPath,
         subject: "bytes-8000",
         message: `SKILL.md body is ${skill.bodyByteLength.toLocaleString("en-US")} bytes (> 8,000 B Codex plugin/executor prompt truncation cap)`,
+        llmEvalCode: [],
       }),
     );
   }
 
-  // 5. portability/discovery-depth
+  // 5. portability/discovery-depth (flat depth 1 enforced in repo mode)
   if (skill.depth === 0) {
     diagnostics.push(
       makeDiag("portability/discovery-depth", {
@@ -432,6 +495,7 @@ export function runPortabilityRulesOnSkill(
         filePath: skill.skillMdRelPath,
         subject: "depth-0",
         message: "Place each skill in its own directory (skills/<skill-name>/SKILL.md), not at the skills root",
+        llmEvalCode: ["SCAN_DEPTH_EXCEEDED"],
       }),
     );
   } else if (skill.depth > SPEC_LIMITS.maxRepoDiscoveryDepth) {
@@ -443,18 +507,20 @@ export function runPortabilityRulesOnSkill(
         filePath: skill.skillMdRelPath,
         subject: `depth-${skill.depth}`,
         message: `Skill is nested ${skill.depth} levels under root (max ${SPEC_LIMITS.maxRepoDiscoveryDepth} for npx skills CLI discovery)`,
+        llmEvalCode: ["SCAN_DEPTH_EXCEEDED"],
       }),
     );
   } else if (skill.depth > SPEC_LIMITS.flatDiscoveryDepth) {
     diagnostics.push(
       makeDiag("portability/discovery-depth", {
         mode,
-        severity: "warning",
+        severity: mode === "repo" ? "error" : "warning",
         skill: skill.name,
         filePath: skill.skillMdRelPath,
         subject: `depth-${skill.depth}`,
         message: `Skill is nested ${skill.depth} levels deep; Antigravity and Gemini CLI scan strictly depth 1 (skills/<name>/SKILL.md) when mounted directly`,
         hint: "Use flat skills/<name>/SKILL.md and group categories in skills.sh.json.",
+        llmEvalCode: ["SCAN_DEPTH_EXCEEDED"],
       }),
     );
   }
@@ -462,16 +528,17 @@ export function runPortabilityRulesOnSkill(
   // 6. portability/optional-sidecar-health
   if (skill.openaiYaml) {
     const sidecar = skill.openaiYaml;
-    const sidecarFilePath = `${skill.skillMdRelPath.replace(/SKILL\.md$/i, "")}agents/openai.yaml`;
+    const sidecarFilePath = `${skillPrefix}agents/openai.yaml`;
     if (mode === "repo") {
       diagnostics.push(
         makeDiag("portability/optional-sidecar-health", {
           mode,
-          severity: "warning",
+          severity: "error",
           skill: skill.name,
           filePath: sidecarFilePath,
           subject: "vendor-sidecar-in-repo",
-          message: "Codex-specific `agents/openai.yaml` sidecar present in harness-agnostic repo",
+          message: "Codex-specific `agents/openai.yaml` sidecar is disallowed in harness-agnostic repositories",
+          llmEvalCode: [],
         }),
       );
     }
@@ -485,9 +552,42 @@ export function runPortabilityRulesOnSkill(
           filePath: sidecarFilePath,
           subject: "openai-yaml-fail-open",
           message: `Invalid YAML in agents/openai.yaml (${sidecar.parsed.errors[0] ?? "parse error"}): Codex fails open and silently reverts allow_implicit_invocation to true`,
+          llmEvalCode: [],
         }),
       );
     } else {
+      const policy = sidecar.parsed.data["policy"];
+      if (policy !== undefined) {
+        if (policy === null || typeof policy !== "object" || Array.isArray(policy)) {
+          diagnostics.push(
+            makeDiag("portability/optional-sidecar-health", {
+              mode,
+              severity: "error",
+              skill: skill.name,
+              filePath: sidecarFilePath,
+              subject: "openai-yaml-policy-type",
+              message: "agents/openai.yaml `policy` must be a mapping",
+              llmEvalCode: [],
+            }),
+          );
+        } else {
+          const allowImplicit = (policy as Record<string, unknown>)["allow_implicit_invocation"];
+          if (allowImplicit !== undefined && typeof allowImplicit !== "boolean") {
+            diagnostics.push(
+              makeDiag("portability/optional-sidecar-health", {
+                mode,
+                severity: "error",
+                skill: skill.name,
+                filePath: sidecarFilePath,
+                subject: "openai-yaml-policy-allow-implicit-type",
+                message: `agents/openai.yaml policy.allow_implicit_invocation must be a boolean (got ${typeof allowImplicit}); Codex fails open on type errors`,
+                llmEvalCode: [],
+              }),
+            );
+          }
+        }
+      }
+
       const iface = sidecar.parsed.data["interface"];
       if (iface && typeof iface === "object" && !Array.isArray(iface)) {
         const rec = iface as Record<string, unknown>;
@@ -501,6 +601,7 @@ export function runPortabilityRulesOnSkill(
               filePath: sidecarFilePath,
               subject: "openai-yaml-short-description",
               message: `agents/openai.yaml interface.short_description is ${shortDesc.length} chars (Codex guideline: 25–64 chars)`,
+              llmEvalCode: [],
             }),
           );
         }
@@ -514,26 +615,26 @@ export function runPortabilityRulesOnSkill(
               filePath: sidecarFilePath,
               subject: "openai-yaml-brand-color",
               message: `agents/openai.yaml interface.brand_color "${brandColor}" must be strict 7-char #RRGGBB hex`,
+              llmEvalCode: [],
             }),
           );
         }
         for (const iconField of ["icon_small", "icon_large"] as const) {
           const iconPath = rec[iconField];
-          if (
-            typeof iconPath === "string" &&
-            !iconPath.startsWith("./assets/") &&
-            !iconPath.startsWith("assets/")
-          ) {
-            diagnostics.push(
-              makeDiag("portability/optional-sidecar-health", {
-                mode,
-                severity: "warning",
-                skill: skill.name,
-                filePath: sidecarFilePath,
-                subject: `openai-yaml-${iconField}`,
-                message: `agents/openai.yaml interface.${iconField} ("${iconPath}") should stay relative under ./assets/`,
-              }),
-            );
+          if (typeof iconPath === "string" && iconPath.trim() !== "") {
+            if (!iconPath.startsWith("./assets/") || iconPath.includes("..")) {
+              diagnostics.push(
+                makeDiag("portability/optional-sidecar-health", {
+                  mode,
+                  severity: "warning",
+                  skill: skill.name,
+                  filePath: sidecarFilePath,
+                  subject: `openai-yaml-${iconField}`,
+                  message: `agents/openai.yaml interface.${iconField} ("${iconPath}") must stay inside ./assets/`,
+                  llmEvalCode: [],
+                }),
+              );
+            }
           }
         }
       }

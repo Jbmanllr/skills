@@ -1,5 +1,6 @@
-import { chmodSync, readFileSync, statSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { execFileSync } from "node:child_process";
+import { chmodSync, lstatSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { isAbsolute, join, relative, sep } from "node:path";
 import type {
   Diagnostic,
   DoctorMode,
@@ -7,8 +8,9 @@ import type {
   FixChange,
   FixSummary,
   SkillArtifact,
+  SkillFileRecord,
 } from "./types.ts";
-import { existsCaseSensitive } from "./discovery.ts";
+import { buildSkillArtifact, existsCaseSensitive, safeDecodeUtf8 } from "./discovery.ts";
 import { getRuleDescriptor } from "./rules/registry.ts";
 
 interface SeverityTuple {
@@ -41,14 +43,33 @@ function fixWindowsResourcePathsInText(skillDir: string, text: string): string {
   });
 }
 
+function isRegularFileStrictlyInside(dirPath: string, filePath: string): boolean {
+  try {
+    const lst = lstatSync(filePath);
+    if (!lst.isFile() || lst.isSymbolicLink()) return false;
+    const realDir = realpathSync(dirPath);
+    const realFile = realpathSync(filePath);
+    const rel = relative(realDir, realFile);
+    return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+  } catch {
+    return false;
+  }
+}
+
 export interface MonotonicFixContext {
-  readonly skills: readonly SkillArtifact[];
+  readonly allSkills: readonly SkillArtifact[];
+  readonly targetSkillKeys: ReadonlySet<string>;
   readonly initialDiagnostics: readonly Diagnostic[];
+  readonly repoRoot: string;
   readonly mode: DoctorMode;
   readonly target: DoctorTarget;
   readonly unsafeFix: boolean;
   readonly dryRun: boolean;
-  readonly evaluateSkill: (skillAbsPath: string) => readonly Diagnostic[];
+  readonly gitIndexModes: ReadonlyMap<string, string>;
+  readonly evaluateAll: (
+    candidateSkills: readonly SkillArtifact[],
+    candidateGitModes: ReadonlyMap<string, string>,
+  ) => readonly Diagnostic[];
 }
 
 export function runMonotonicAutofix(ctx: MonotonicFixContext): FixSummary {
@@ -58,89 +79,139 @@ export function runMonotonicAutofix(ctx: MonotonicFixContext): FixSummary {
   let skippedNonMonotonic = 0;
   let blockedSecurity = 0;
 
-  // Count security findings to prove explicit never-autofix accounting.
   for (const d of ctx.initialDiagnostics) {
     if (d.area === "security") {
       blockedSecurity += 1;
     }
   }
 
-  for (const skill of ctx.skills) {
-    const skillDiags = ctx.initialDiagnostics.filter((d) => d.skill === skill.name);
-    const hasFixableSkillMd = skillDiags.some(
-      (d) =>
-        d.filePath === skill.skillMdRelPath &&
-        (d.ruleId === "spec/utf8-bom" ||
-          (d.ruleId === "spec/strict-yaml" && d.subject === "crlf") ||
-          (d.ruleId === "structure/hygiene-and-placeholders" &&
-            d.subject?.startsWith("win-path:"))),
+  const workingSkills: SkillArtifact[] = [...ctx.allSkills];
+  const workingGitModes = new Map<string, string>(ctx.gitIndexModes);
+
+  for (let skillIdx = 0; skillIdx < workingSkills.length; skillIdx += 1) {
+    let skill = workingSkills[skillIdx];
+    if (!skill || !ctx.targetSkillKeys.has(skill.skillKey)) continue;
+
+    // Hard boundary: NEVER mutate symlinked skill directories or symlinked SKILL.md files.
+    if (skill.dirIsSymlink || skill.skillMdIsSymlink) continue;
+    if (!isRegularFileStrictlyInside(skill.skillDir, skill.skillMdAbsPath)) continue;
+
+    // 1. SKILL.md safe fixes (never run UTF-8 text transforms on invalid UTF-8 bytes!).
+    const skillDiags = ctx.evaluateAll(workingSkills, workingGitModes).filter(
+      (d) => d.skill === skill!.name,
     );
+    const hasFixableSkillMd =
+      !skill.invalidUtf8 &&
+      !skill.skillMdTooLarge &&
+      skill.skillMdReadError === null &&
+      skillDiags.some(
+        (d) =>
+          d.filePath === skill!.skillMdRelPath &&
+          (d.ruleId === "spec/utf8-bom" ||
+            (d.ruleId === "spec/strict-yaml" && d.subject === "crlf") ||
+            (d.ruleId === "structure/hygiene-and-placeholders" &&
+              d.subject?.startsWith("win-path:"))),
+      );
 
     if (hasFixableSkillMd) {
-      const originalBytes = readFileSync(skill.skillMdAbsPath);
-      const beforeTuple = countTuple(ctx.evaluateSkill(skill.skillMdAbsPath));
-      let currentBytes = originalBytes;
+      let currentBytes = readFileSync(skill.skillMdAbsPath);
+      if (!safeDecodeUtf8(currentBytes).invalid) {
+        let beforeTuple = countTuple(ctx.evaluateAll(workingSkills, workingGitModes));
 
-      // Pass loop (max 10 passes, strictly monotonic).
-      for (let pass = 0; pass < 10; pass += 1) {
-        let candidateBytes = currentBytes;
-        const appliedRules: string[] = [];
+        // Pass loop (max 10 passes, evaluated 100% IN MEMORY before any disk write!).
+        for (let pass = 0; pass < 10; pass += 1) {
+          let candidateBytes = currentBytes;
+          const appliedRules: string[] = [];
 
-        // 1. Safe BOM strip
-        if (
-          candidateBytes.length >= 3 &&
-          candidateBytes[0] === 0xef &&
-          candidateBytes[1] === 0xbb &&
-          candidateBytes[2] === 0xbf
-        ) {
-          candidateBytes = candidateBytes.subarray(3);
-          appliedRules.push("spec/utf8-bom");
-        }
+          if (
+            candidateBytes.length >= 3 &&
+            candidateBytes[0] === 0xef &&
+            candidateBytes[1] === 0xbb &&
+            candidateBytes[2] === 0xbf
+          ) {
+            candidateBytes = candidateBytes.subarray(3);
+            appliedRules.push("spec/utf8-bom");
+          }
 
-        const asText = candidateBytes.toString("utf8");
-        let nextText = asText;
+          const decoded = safeDecodeUtf8(candidateBytes);
+          if (decoded.invalid) break;
+          let nextText = decoded.text;
 
-        // 2. Safe CRLF -> LF
-        if (nextText.includes("\r\n")) {
-          nextText = nextText.replaceAll("\r\n", "\n");
-          appliedRules.push("spec/strict-yaml");
-        }
+          if (nextText.includes("\r\n")) {
+            nextText = nextText.replaceAll("\r\n", "\n");
+            appliedRules.push("spec/strict-yaml");
+          }
 
-        // 3. Safe Windows resource backslashes -> POSIX slash (when target exists)
-        const fixedWin = fixWindowsResourcePathsInText(skill.skillDir, nextText);
-        if (fixedWin !== nextText) {
-          nextText = fixedWin;
-          appliedRules.push("structure/hygiene-and-placeholders");
-        }
+          const fixedWin = fixWindowsResourcePathsInText(skill.skillDir, nextText);
+          if (fixedWin !== nextText) {
+            nextText = fixedWin;
+            appliedRules.push("structure/hygiene-and-placeholders");
+          }
 
-        candidateBytes = Buffer.from(nextText, "utf8");
-        if (candidateBytes.equals(currentBytes) || appliedRules.length === 0) break;
+          candidateBytes = Buffer.from(nextText, "utf8");
+          if (candidateBytes.equals(currentBytes) || appliedRules.length === 0) break;
 
-        // Hard guard: verify none of the rules are never-autofix.
-        const allSafe = appliedRules.every((r) => getRuleDescriptor(r).autofix === "safe");
-        if (!allSafe) break;
+          const allSafe = appliedRules.every((r) => getRuleDescriptor(r).autofix === "safe");
+          if (!allSafe) break;
 
-        attempted += 1;
+          attempted += 1;
 
-        if (ctx.dryRun) {
-          changes.push({
-            skill: skill.name,
-            filePath: skill.skillMdRelPath,
-            ruleId: appliedRules.join(","),
-            autofixClass: "safe",
-            applied: false,
-            reason: "dry-run preview",
-            beforePreview: originalBytes.toString("utf8").slice(0, 120),
-            afterPreview: candidateBytes.toString("utf8").slice(0, 120),
+          // Build candidate artifact strictly in memory and evaluate globally (including catalog rules).
+          const updatedFiles: SkillFileRecord[] = skill.files.map((f) =>
+            f.relPath === skill!.actualSkillMdFilename
+              ? { ...f, sizeBytes: candidateBytes.length, rawBytes: candidateBytes }
+              : f,
+          );
+          const candidateSkill = buildSkillArtifact({
+            skillMdAbsPath: skill.skillMdAbsPath,
+            actualFilename: skill.actualSkillMdFilename,
+            rootPath: skill.rootPath,
+            rootLabel: skill.rootLabel,
+            repoRootForRelPath: ctx.repoRoot,
+            depth: skill.depth,
+            dirIsSymlink: skill.dirIsSymlink,
+            skillMdIsSymlink: skill.skillMdIsSymlink,
+            overrideRawBytes: candidateBytes,
+            overrideFiles: updatedFiles,
           });
-          break;
-        }
+          const candidateList = workingSkills.map((s, idx) =>
+            idx === skillIdx ? candidateSkill : s,
+          );
+          const afterTuple = countTuple(ctx.evaluateAll(candidateList, workingGitModes));
 
-        // Two-phase monotonic check: write candidate, evaluate, revert if not strictly better.
-        writeFileSync(skill.skillMdAbsPath, candidateBytes);
-        const afterTuple = countTuple(ctx.evaluateSkill(skill.skillMdAbsPath));
-        if (strictlyImproves(beforeTuple, afterTuple)) {
+          if (!strictlyImproves(beforeTuple, afterTuple)) {
+            skippedNonMonotonic += 1;
+            changes.push({
+              skill: skill.name,
+              filePath: skill.skillMdRelPath,
+              ruleId: appliedRules.join(","),
+              autofixClass: "safe",
+              applied: false,
+              reason: "skipped: in-memory candidate did not strictly reduce global (errors, warnings)",
+            });
+            break;
+          }
+
+          if (ctx.dryRun) {
+            changes.push({
+              skill: skill.name,
+              filePath: skill.skillMdRelPath,
+              ruleId: appliedRules.join(","),
+              autofixClass: "safe",
+              applied: false,
+              reason: `dry-run preview: (${beforeTuple.errors}E,${beforeTuple.warnings}W) -> (${afterTuple.errors}E,${afterTuple.warnings}W)`,
+              beforePreview: currentBytes.toString("utf8").slice(0, 120),
+              afterPreview: candidateBytes.toString("utf8").slice(0, 120),
+            });
+            break;
+          }
+
+          // Write only AFTER in-memory verification proved strict global improvement.
+          writeFileSync(skill.skillMdAbsPath, candidateBytes);
           currentBytes = candidateBytes;
+          skill = candidateSkill;
+          workingSkills[skillIdx] = candidateSkill;
+          beforeTuple = afterTuple;
           applied += 1;
           changes.push({
             skill: skill.name,
@@ -150,33 +221,41 @@ export function runMonotonicAutofix(ctx: MonotonicFixContext): FixSummary {
             applied: true,
             reason: `reduced (${beforeTuple.errors}E,${beforeTuple.warnings}W) -> (${afterTuple.errors}E,${afterTuple.warnings}W)`,
           });
-        } else {
-          writeFileSync(skill.skillMdAbsPath, currentBytes);
-          skippedNonMonotonic += 1;
-          changes.push({
-            skill: skill.name,
-            filePath: skill.skillMdRelPath,
-            ruleId: appliedRules.join(","),
-            autofixClass: "safe",
-            applied: false,
-            reason: "reverted: candidate did not strictly reduce (errors, warnings)",
-          });
-          break;
         }
       }
     }
 
-    // Script fixes: safe CRLF -> LF, optional unsafe chmod +x.
-    for (const file of skill.files) {
-      if (!file.isRegularFile || !file.relPath.startsWith("scripts/")) continue;
-      const filePath = `${skill.skillMdRelPath.replace(/SKILL\.md$/i, "")}${file.relPath}`;
+    // 2. Script fixes: safe CRLF -> LF, optional unsafe chmod +x (all verified in memory first!).
+    for (let fileIdx = 0; fileIdx < skill.files.length; fileIdx += 1) {
+      const file = skill.files[fileIdx];
+      if (!file || !file.isRegularFile || file.isSymlink || !file.relPath.startsWith("scripts/")) {
+        continue;
+      }
       const scriptAbs = join(skill.skillDir, file.relPath);
+      if (!isRegularFileStrictlyInside(skill.skillDir, scriptAbs)) continue;
+
+      const filePath = `${skill.skillMdRelPath.replace(/SKILL\.md$/i, "")}${file.relPath}`;
       const rawBytes = readFileSync(scriptAbs);
-      const text = rawBytes.toString("utf8");
+      const decoded = safeDecodeUtf8(rawBytes);
+      if (decoded.invalid) continue; // Never launder invalid UTF-8 script bytes.
+      const text = decoded.text;
 
       if (text.includes("\r\n")) {
         attempted += 1;
-        if (ctx.dryRun) {
+        const lfBytes = Buffer.from(text.replaceAll("\r\n", "\n"), "utf8");
+        const beforeTuple = countTuple(ctx.evaluateAll(workingSkills, workingGitModes));
+        const updatedFiles = skill.files.map((f, idx) =>
+          idx === fileIdx ? { ...f, sizeBytes: lfBytes.length, rawBytes: lfBytes } : f,
+        );
+        const candidateSkill: SkillArtifact = { ...skill, files: updatedFiles };
+        const candidateList = workingSkills.map((s, idx) =>
+          idx === skillIdx ? candidateSkill : s,
+        );
+        const afterTuple = countTuple(ctx.evaluateAll(candidateList, workingGitModes));
+
+        if (!strictlyImproves(beforeTuple, afterTuple)) {
+          skippedNonMonotonic += 1;
+        } else if (ctx.dryRun) {
           changes.push({
             skill: skill.name,
             filePath,
@@ -186,60 +265,84 @@ export function runMonotonicAutofix(ctx: MonotonicFixContext): FixSummary {
             reason: "dry-run preview (CRLF -> LF)",
           });
         } else {
-          const beforeTuple = countTuple(ctx.evaluateSkill(skill.skillMdAbsPath));
-          const lfBytes = Buffer.from(text.replaceAll("\r\n", "\n"), "utf8");
           writeFileSync(scriptAbs, lfBytes);
-          const afterTuple = countTuple(ctx.evaluateSkill(skill.skillMdAbsPath));
-          if (strictlyImproves(beforeTuple, afterTuple)) {
-            applied += 1;
-            changes.push({
-              skill: skill.name,
-              filePath,
-              ruleId: "scripts/executable-hygiene",
-              autofixClass: "safe",
-              applied: true,
-              reason: "normalized script CRLF -> LF",
-            });
-          } else {
-            writeFileSync(scriptAbs, rawBytes);
-            skippedNonMonotonic += 1;
-          }
+          skill = candidateSkill;
+          workingSkills[skillIdx] = candidateSkill;
+          applied += 1;
+          changes.push({
+            skill: skill.name,
+            filePath,
+            ruleId: "scripts/executable-hygiene",
+            autofixClass: "safe",
+            applied: true,
+            reason: "normalized script CRLF -> LF",
+          });
         }
       }
 
       if (ctx.unsafeFix) {
-        const currentText = readFileSync(scriptAbs, "utf8");
+        const currentRaw = skill.files[fileIdx]?.rawBytes ?? readFileSync(scriptAbs);
+        const currentDecoded = safeDecodeUtf8(currentRaw);
+        if (currentDecoded.invalid) continue;
         const st = statSync(scriptAbs);
-        if (currentText.startsWith("#!") && (st.mode & 0o111) === 0) {
+        const repoRelPosix =
+          sep === "\\"
+            ? relative(ctx.repoRoot, scriptAbs).replaceAll("\\", "/")
+            : relative(ctx.repoRoot, scriptAbs);
+        const gitMode = workingGitModes.get(repoRelPosix);
+        const isExecNow = gitMode !== undefined ? gitMode === "100755" : (st.mode & 0o111) !== 0;
+
+        if (currentDecoded.text.startsWith("#!") && !isExecNow) {
           attempted += 1;
-          if (ctx.dryRun) {
+          const beforeTuple = countTuple(ctx.evaluateAll(workingSkills, workingGitModes));
+          const updatedFiles = skill.files.map((f, idx) =>
+            idx === fileIdx ? { ...f, execBit: true } : f,
+          );
+          const candidateSkill: SkillArtifact = { ...skill, files: updatedFiles };
+          const candidateList = workingSkills.map((s, idx) =>
+            idx === skillIdx ? candidateSkill : s,
+          );
+          const candidateGitModes = new Map<string, string>(workingGitModes);
+          if (gitMode !== undefined) {
+            candidateGitModes.set(repoRelPosix, "100755");
+          }
+          const afterTuple = countTuple(ctx.evaluateAll(candidateList, candidateGitModes));
+
+          if (!strictlyImproves(beforeTuple, afterTuple)) {
+            skippedNonMonotonic += 1;
+          } else if (ctx.dryRun) {
             changes.push({
               skill: skill.name,
               filePath,
               ruleId: "scripts/executable-hygiene",
               autofixClass: "unsafe",
               applied: false,
-              reason: "dry-run preview (chmod +x)",
+              reason: gitMode !== undefined ? "dry-run preview (chmod +x & git update-index)" : "dry-run preview (chmod +x)",
             });
           } else {
-            const beforeTuple = countTuple(ctx.evaluateSkill(skill.skillMdAbsPath));
-            const prevMode = st.mode;
-            chmodSync(scriptAbs, prevMode | 0o755);
-            const afterTuple = countTuple(ctx.evaluateSkill(skill.skillMdAbsPath));
-            if (strictlyImproves(beforeTuple, afterTuple)) {
-              applied += 1;
-              changes.push({
-                skill: skill.name,
-                filePath,
-                ruleId: "scripts/executable-hygiene",
-                autofixClass: "unsafe",
-                applied: true,
-                reason: "set executable bit (0o755)",
-              });
-            } else {
-              chmodSync(scriptAbs, prevMode);
-              skippedNonMonotonic += 1;
+            chmodSync(scriptAbs, st.mode | 0o755);
+            if (gitMode !== undefined) {
+              try {
+                execFileSync("git", ["update-index", "--chmod=+x", repoRelPosix], {
+                  cwd: ctx.repoRoot,
+                  stdio: ["ignore", "ignore", "ignore"],
+                });
+                workingGitModes.set(repoRelPosix, "100755");
+              } catch {
+                // Keep filesystem chmod if git index update fails outside a working repo.
+              }
             }
+            skill = candidateSkill;
+            workingSkills[skillIdx] = candidateSkill;
+            applied += 1;
+            changes.push({
+              skill: skill.name,
+              filePath,
+              ruleId: "scripts/executable-hygiene",
+              autofixClass: "unsafe",
+              applied: true,
+              reason: gitMode !== undefined ? "set executable bit (0o755 + git index 100755)" : "set executable bit (0o755)",
+            });
           }
         }
       }

@@ -11,10 +11,12 @@ interface FrontmatterSplit {
   readonly error?: string;
 }
 
+const CLOSING_DELIM_RE = /^---[ \t]*$/;
+
 export function splitFrontmatter(text: string): FrontmatterSplit {
   const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const lines = normalized.split("\n");
-  if (lines.length === 0 || lines[0]?.trim() !== "---") {
+  if (lines.length === 0 || !CLOSING_DELIM_RE.test(lines[0] ?? "")) {
     return {
       ok: false,
       yamlText: "",
@@ -27,7 +29,8 @@ export function splitFrontmatter(text: string): FrontmatterSplit {
 
   let closingIdx = -1;
   for (let i = 1; i < lines.length; i += 1) {
-    if (lines[i]?.trim() === "---") {
+    // Closing delimiter MUST start at column 0 so indented `---` inside a YAML block scalar never truncates frontmatter.
+    if (CLOSING_DELIM_RE.test(lines[i] ?? "")) {
       closingIdx = i;
       break;
     }
@@ -98,6 +101,10 @@ function walkYamlNode(node: unknown, depth: number, stats: WalkStats): void {
     stats.errors.push(`YAML anchor '&${node.anchor}' is forbidden in strict YAML`);
   }
 
+  if (typeof node === "object" && "tag" in node && typeof node.tag === "string" && node.tag.length > 0) {
+    stats.errors.push(`Custom YAML tag '${node.tag}' is forbidden in strict YAML`);
+  }
+
   if (isMap(node)) {
     for (const item of node.items) {
       if (!isPair(item)) continue;
@@ -162,6 +169,9 @@ export function parseStrictYamlDocument(
   for (const err of doc.errors) {
     errors.push(err.message.split("\n")[0] ?? err.message);
   }
+  for (const warn of doc.warnings) {
+    errors.push(warn.message.split("\n")[0] ?? warn.message);
+  }
 
   const stats: WalkStats = { nodes: 0, errors };
   walkYamlNode(doc.contents, 0, stats);
@@ -219,9 +229,9 @@ export function extractAndParseFrontmatter(skillMdText: string): StrictYamlResul
     return {
       ok: false,
       data: null,
-      rawScalarMap: new Map(),
-      keyLines: new Map(),
-      errors: [split.error ?? "Missing YAML frontmatter block"],
+      rawScalarMap: new Map<string, string>(),
+      keyLines: new Map<string, number>(),
+      errors: [split.error ?? "Invalid YAML frontmatter"],
       frontmatterEndLine: split.frontmatterEndLine,
       body: split.body,
       bodyStartLine: split.bodyStartLine,

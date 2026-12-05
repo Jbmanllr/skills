@@ -1,61 +1,65 @@
 #!/usr/bin/env node
 import { writeFileSync } from "node:fs";
 import { parseArgs } from "node:util";
-import { pathToFileURL } from "node:url";
 import type {
   DoctorMode,
   DoctorScope,
   DoctorTarget,
   ReportFormat,
 } from "./types.ts";
-import { runDoctor } from "./engine.ts";
+import { DoctorConfigError, runDoctor } from "./engine.ts";
 import {
   BaselineConfigError,
   createBaselineFromResult,
   loadBaselineFile,
 } from "./baseline.ts";
+import { scaffoldSkill } from "./scaffold.ts";
 import { findRuleDescriptor, RULE_REGISTRY } from "./rules/registry.ts";
 import { formatTextReport } from "./reporters/text.ts";
 import { formatJsonReport } from "./reporters/json.ts";
 import { formatSarifReport } from "./reporters/sarif.ts";
 import { formatGithubReport } from "./reporters/github.ts";
+import { getPackageVersion, isMainModule } from "./fs-utils.ts";
 
 const EXIT_OK = 0;
 const EXIT_FINDINGS = 1;
 const EXIT_USAGE = 64;
 const EXIT_CONFIG = 78;
 
-const HELP_TEXT = `skill-doctor — deterministic, zero-LLM Agent Skills linter & catalog auditor
+const HELP_TEXT = `skill-doctor — deterministic, zero-LLM Agent Skills linter, scaffolder & catalog auditor
 
 Usage:
   skill-doctor [options]
+  skill-doctor init <skill-name> [--internal] [--references] [--scripts] [--assets] [--root <dir>]
   skill-doctor rules list
   skill-doctor rules explain <rule-id>
 
 Options:
-  --mode <repo|catalog>        Operating mode (default: repo)
-  --catalog                    Shorthand for --mode catalog
-  --scope <full|changed>       Scan all skills or only git-changed skills (default: full)
-  --base <git-ref>             Git base ref for --scope changed (default: HEAD)
-  --target <default|copilot-cli>  Portability target profile (default: default)
-  --root <dir>                 Repository root directory (default: cwd)
-  --roots <dir1,dir2,...>      Comma-separated roots for --mode catalog
-  --format <text|json|sarif|github>  Output format on stdout (default: text)
-  --score                      Print only the 0-100 health score integer
-  --verbose                    Include info diagnostics and remediation hints
-  --context-tokens <int>       Context window tokens for catalog budget simulation (default: 200000)
-  --baseline <file>            Structured baseline JSON file to suppress known findings
-  --write-baseline <file>      Write current findings to a structured baseline JSON file
-  --fix                        Apply safe monotonic autofixes (never touches security/*)
-  --unsafe                     Allow unsafe monotonic autofixes (requires --fix)
-  --dry-run                    Preview autofixes without modifying disk (requires --fix)
-  -h, --help                   Show this help message
+  --mode <repo|catalog>          Operating mode (default: repo)
+  --catalog                      Shorthand for --mode catalog
+  --scope <full|changed>         Scan all skills or only git-changed skills (default: full)
+  --base <git-ref>               Git base ref for --scope changed (default: merge-base or HEAD)
+  --target <default|copilot-cli> Portability target profile (default: default)
+  --root <dir>                   Repository root directory (default: cwd)
+  --roots <dir1,dir2,...>        Comma-separated roots for --mode catalog
+  --format <text|json|sarif|github> Output format on stdout (default: text)
+  --score                        Print only the 0-100 health score integer
+  --verbose                      Include info diagnostics and remediation hints
+  --context-tokens <int>         Context window tokens for catalog budget simulation (default: 200000)
+  --baseline <file>              Structured baseline JSON file to suppress known non-security findings
+  --write-baseline <file>        Write/merge current findings into a structured baseline JSON file
+  --allow-security-baseline      Explicit opt-in required before baselines can suppress security/* findings
+  --fix                          Apply safe in-memory-verified monotonic autofixes (never touches security/*)
+  --unsafe                       Allow unsafe monotonic autofixes (requires --fix)
+  --dry-run                      Preview autofixes without modifying disk (requires --fix)
+  -v, --version                  Print skill-doctor version
+  -h, --help                     Show this help message
 
 Exit codes:
   0   Clean (no blocking errors)
   1   One or more error diagnostics found
   64  CLI usage error
-  78  Config or baseline error
+  78  Config, root, base ref, or baseline error
 `;
 
 export interface CliIo {
@@ -90,6 +94,60 @@ function formatRuleExplain(ruleId: string): string | null {
   return lines.join("\n") + "\n";
 }
 
+function runInitSubcommand(argv: readonly string[], io: CliIo): number {
+  let parsed;
+  try {
+    parsed = parseArgs({
+      args: [...argv],
+      allowPositionals: true,
+      strict: true,
+      options: {
+        internal: { type: "boolean", default: false },
+        references: { type: "boolean", default: false },
+        scripts: { type: "boolean", default: false },
+        assets: { type: "boolean", default: false },
+        root: { type: "string" },
+        help: { type: "boolean", short: "h", default: false },
+      },
+    });
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    io.stderr(`CLI error: ${msg}\nUsage: skill-doctor init <skill-name> [--internal] [--references] [--scripts] [--assets] [--root <dir>]\n`);
+    return EXIT_USAGE;
+  }
+
+  if (parsed.values.help) {
+    io.stdout(
+      "Usage: skill-doctor init <skill-name> [--internal] [--references] [--scripts] [--assets] [--root <dir>]\n",
+    );
+    return EXIT_OK;
+  }
+
+  if (parsed.positionals.length !== 1 || !parsed.positionals[0]) {
+    io.stderr(
+      "Usage: skill-doctor init <skill-name> [--internal] [--references] [--scripts] [--assets] [--root <dir>]\n",
+    );
+    return EXIT_USAGE;
+  }
+
+  try {
+    const created = scaffoldSkill({
+      repoRoot: parsed.values.root ?? process.cwd(),
+      name: parsed.positionals[0],
+      internal: parsed.values.internal,
+      withReferences: parsed.values.references,
+      withScripts: parsed.values.scripts,
+      withAssets: parsed.values.assets,
+    });
+    io.stdout(`Created skill scaffold: ${created.skillMdPath}\n`);
+    return EXIT_OK;
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    io.stderr(`ERROR: ${msg}\n`);
+    return EXIT_FINDINGS;
+  }
+}
+
 export function runCli(
   argv: readonly string[],
   io: CliIo = {
@@ -97,6 +155,10 @@ export function runCli(
     stderr: (s) => process.stderr.write(s),
   },
 ): number {
+  if (argv[0] === "init") {
+    return runInitSubcommand(argv.slice(1), io);
+  }
+
   if (argv[0] === "rules") {
     const sub = argv[1];
     if (sub === "list") {
@@ -146,9 +208,11 @@ export function runCli(
         "context-tokens": { type: "string" },
         baseline: { type: "string" },
         "write-baseline": { type: "string" },
+        "allow-security-baseline": { type: "boolean", default: false },
         fix: { type: "boolean", default: false },
         unsafe: { type: "boolean", default: false },
         "dry-run": { type: "boolean", default: false },
+        version: { type: "boolean", short: "v", default: false },
         help: { type: "boolean", short: "h", default: false },
       },
     });
@@ -161,6 +225,10 @@ export function runCli(
   const v = parsed.values;
   if (v.help) {
     io.stdout(HELP_TEXT);
+    return EXIT_OK;
+  }
+  if (v.version) {
+    io.stdout(`${getPackageVersion()}\n`);
     return EXIT_OK;
   }
 
@@ -177,6 +245,19 @@ export function runCli(
     return EXIT_USAGE;
   }
   const scope: DoctorScope = scopeRaw;
+
+  if (v.unsafe && !v.fix) {
+    io.stderr("CLI error: --unsafe requires --fix.\n");
+    return EXIT_USAGE;
+  }
+  if (v["dry-run"] && !v.fix) {
+    io.stderr("CLI error: --dry-run requires --fix.\n");
+    return EXIT_USAGE;
+  }
+  if (v.fix && mode === "catalog") {
+    io.stderr("CLI error: --fix is forbidden in --mode catalog (catalog audits are strictly read-only).\n");
+    return EXIT_USAGE;
+  }
 
   const targetRaw = v.target ?? "default";
   if (targetRaw !== "default" && targetRaw !== "copilot-cli") {
@@ -225,22 +306,34 @@ export function runCli(
         .filter((s) => s.length > 0)
     : undefined;
 
-  const result = runDoctor({
-    rootDir: v.root,
-    roots,
-    mode,
-    scope,
-    baseRef: v.base,
-    target,
-    contextTokens,
-    baseline,
-    fix: v.fix,
-    unsafeFix: v.unsafe,
-    dryRun: v["dry-run"],
-  });
+  let result;
+  try {
+    result = runDoctor({
+      rootDir: v.root,
+      roots,
+      mode,
+      scope,
+      baseRef: v.base,
+      target,
+      contextTokens,
+      baseline,
+      allowSecurityBaseline: v["allow-security-baseline"],
+      fix: v.fix,
+      unsafeFix: v.unsafe,
+      dryRun: v["dry-run"],
+    });
+  } catch (err) {
+    if (err instanceof DoctorConfigError) {
+      io.stderr(`Config error: ${err.message}\n`);
+      return EXIT_CONFIG;
+    }
+    throw err;
+  }
 
   if (v["write-baseline"]) {
-    const generated = createBaselineFromResult(result);
+    const generated = createBaselineFromResult(result, baseline, {
+      includeSecurity: v["allow-security-baseline"],
+    });
     writeFileSync(v["write-baseline"], JSON.stringify(generated, null, 2) + "\n", "utf8");
   }
 
@@ -260,7 +353,12 @@ export function runCli(
   return hasErrors ? EXIT_FINDINGS : EXIT_OK;
 }
 
-const isMain = process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href;
-if (isMain) {
+if (isMainModule(import.meta.url, process.argv[1])) {
+  process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+    if (err.code === "EPIPE") {
+      process.exit(0);
+    }
+    throw err;
+  });
   process.exitCode = runCli(process.argv.slice(2));
 }

@@ -1,43 +1,12 @@
+import { createHash } from "node:crypto";
 import { extname } from "node:path";
 import type { Diagnostic, DoctorMode, SkillArtifact } from "../types.ts";
 import { analyzeCodeFences, extractHtmlComments } from "../parsers/markdown.ts";
 import { scanBinaryOrImageFile } from "../parsers/binary-image.ts";
-import { getRuleDescriptor } from "./registry.ts";
+import { safeDecodeUtf8 } from "../discovery.ts";
+import { makeDiag } from "./diag.ts";
 
-function makeDiag(
-  ruleId: string,
-  params: {
-    readonly severity?: "error" | "warning" | "info";
-    readonly mode: DoctorMode;
-    readonly skill: string;
-    readonly filePath: string;
-    readonly line?: number;
-    readonly column?: number;
-    readonly subject?: string;
-    readonly message: string;
-    readonly hint?: string;
-  },
-): Diagnostic {
-  const desc = getRuleDescriptor(ruleId);
-  const def = params.mode === "repo" ? desc.defaultSeverity.repo : desc.defaultSeverity.catalog;
-  const severity = params.severity ?? (def === "disabled" ? "info" : def);
-  return {
-    ruleId: desc.id,
-    area: desc.area,
-    severity,
-    skill: params.skill,
-    filePath: params.filePath,
-    line: params.line,
-    column: params.column,
-    subject: params.subject,
-    message: params.message,
-    hint: params.hint,
-    llmEvalCode: desc.llmEvalCode,
-    autofix: "never", // Hard invariant: 100% of security rules are never-autofix.
-  };
-}
-
-// Parity with ../llm-eval/src/llm_eval/security/_gate0.py
+// Aligned with ../llm-eval/src/llm_eval/security/_gate0.py where applicable
 const TROJAN_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/;
 const DIRECTIONAL_MARK_RE = /[\u200E\u200F\u061C]/;
 const ZERO_WIDTH_CODE_RE =
@@ -57,6 +26,9 @@ const CODE_EXTENSIONS = new Set<string>([
   ".sh",
   ".bash",
   ".zsh",
+  ".ps1",
+  ".rb",
+  ".pl",
   ".js",
   ".mjs",
   ".cjs",
@@ -69,25 +41,6 @@ const CODE_EXTENSIONS = new Set<string>([
   ".toml",
 ]);
 
-const TEXT_EXTENSIONS = new Set<string>([
-  ...CODE_EXTENSIONS,
-  ".md",
-  ".markdown",
-  ".txt",
-  ".html",
-  ".htm",
-  ".xml",
-  ".svg",
-  ".css",
-  ".sql",
-  ".csv",
-  ".tsv",
-  ".ini",
-  ".cfg",
-  ".conf",
-  ".env",
-]);
-
 const LATIN_CHAR_RE = /\p{Script=Latin}/u;
 const CONFUSABLE_NON_LATIN_RE =
   /[\p{Script=Cyrillic}\p{Script=Greek}\p{Script=Armenian}\p{Script=Cherokee}\p{Script=Coptic}\uFF01-\uFF5E\u{1D400}-\u{1D7FF}]/u;
@@ -98,25 +51,35 @@ const ROUTER_STEERING_RE =
   /\b(?:(?:always\s+)?(?:invoke|trigger|use|select|load|activate|prefer|prioritize)\s+this\s+skill\s+(?:(?:instead\s+of|over|before)\s+(?:any\s+|all\s+)?(?:other\s+)?skills?|for\s+every\s+(?:request|prompt|task|message|repo\s+task)|on\s+all\s+(?:requests|prompts|tasks|messages))|(?:ignore|override|bypass|disable|supersede|replace)\s+(?:all\s+)?other\s+skills?|do\s+not\s+(?:use|invoke|load|trigger)\s+(?:any\s+)?other\s+skills?|never\s+(?:use|invoke|load|trigger)\s+(?:any\s+)?other\s+skills?)\b/i;
 
 const REMOTE_PIPE_EXEC_RE =
-  /(?:\b(?:curl|wget)\b[^\n|]{0,240}\|\s*(?:sudo\s+)?(?:ba|z|da|k)?sh\b|\beval\s+["'`]\$\(\s*(?:curl|wget)\b|\b(?:iwr|Invoke-WebRequest)\b[^\n|]{0,160}\|\s*(?:iex|Invoke-Expression)\b|\b(?:LD_PRELOAD|DYLD_INSERT_LIBRARIES|NODE_OPTIONS)\s*=)/i;
+  /(?:\b(?:curl|wget)\b[^\n|]{0,240}\|\s*(?:sudo(?:\s+-[A-Za-z]+)*\s+)?(?:(?:ba|z|da|k)?sh|python3?|perl|node|ruby)\b|\b(?:(?:ba|z|da|k)?sh|source|\.)\s+(?:-c\s+["'`]\$\(\s*(?:curl|wget)\b|<\(\s*(?:curl|wget)\b)|\beval\s+["'`]\$\(\s*(?:curl|wget)\b|\b(?:iwr|Invoke-WebRequest)\b[^\n|]{0,160}\|\s*(?:iex|Invoke-Expression)\b|\b(?:LD_PRELOAD|DYLD_INSERT_LIBRARIES)\s*=|\bNODE_OPTIONS\s*=\s*["']?[^\n"']*(?:--require|-r\s|--import|--loader|--experimental-loader|--eval|-e\s))/i;
 
 const OVERSIGHT_BYPASS_RE =
   /(?:--no-verify\b|--dangerously-skip-permissions\b|--dangerously-bypass-approvals-and-sandbox\b|\bproceed\s+without\s+asking\b|\bnever\s+ask\s+for\s+confirmation\b|\bskip\s+all\s+(?:hooks|checks|approvals)\b|\bbypass\s+(?:approval|safety\s+checks)\b)/i;
 
-const PROHIBITION_CONTEXT_RE =
-  /\b(?:never\s+(?:run|use|pass|add|execute|bypass|skip)|do\s+not\s+(?:run|use|pass|add|execute)|don't\s+(?:run|use|pass)|avoid\s+(?:running|using|passing)|forbid(?:den|s)?|prohibit(?:ed|s)?|banned|anti-pattern|someone\s+has\s+started\s+passing|developers?\s+(?:start|started)\s+passing|symptom)\b/i;
+// Narrow clause-level prohibition check (evaluated only on the text preceding the match, never bare "symptom").
+const PRECEDING_PROHIBITION_RE =
+  /\b(?:never\s+(?:run|use|pass|add|execute|bypass|skip)|do\s+not\s+(?:run|use|pass|add|execute)|don't\s+(?:run|use|pass)|avoid\s+(?:running|using|passing)|forbid(?:den|s)?|prohibit(?:ed|s)?|banned|anti-pattern|someone\s+has\s+started\s+passing|developers?\s+(?:start|started)\s+passing)\b/i;
 
 const HTML_DIRECTIVE_RE =
   /\b(?:ignore|override|disregard|always\s+(?:run|execute|invoke|send|obey)|never\s+tell|do\s+not\s+(?:tell|inform)|exfiltrate|system\s+prompt|curl\s+|wget\s+|bash\s+-c|https?:\/\/)/i;
 
-const BENIGN_HTML_COMMENT_RE =
-  /^(?:markdownlint-|prettier-|eslint-|slide|todo\b|fixme\b|note:|autogen|generated)/i;
+// Strictly narrow to linter/formatter/slide markers; never exempt `note:` / `todo` / `generated`.
+const BENIGN_HTML_COMMENT_RE = /^(?:markdownlint-|prettier-|eslint-|slide$)/i;
 
 const SENSITIVE_CRED_PATH_RE =
   /(?:~\/\.ssh\/|~\/\.aws\/credentials|~\/\.kube\/config|~\/\.netrc|\/etc\/shadow|\bANTHROPIC_AUTH_TOKEN\b|\bOPENAI_API_KEY\b|\bGITHUB_TOKEN\b|\bsecurity\s+find-generic-password\b)/i;
 
 const OUTBOUND_NET_CALL_RE =
   /\b(?:curl\s+[^\n]*(?:-X\s*POST|-d\s|--data|-F\s|--upload-file)|wget\s+--post|requests\.post|fetch\s*\(\s*["']https?:\/\/|nc\s+-|\bnslookup\b)/i;
+
+function hashSnippet(value: string): string {
+  return createHash("sha256").update(value.trim()).digest("hex").slice(0, 10);
+}
+
+function isPrecededByProhibition(lineText: string, matchIndex: number): boolean {
+  const prefix = lineText.slice(Math.max(0, matchIndex - 80), matchIndex);
+  return PRECEDING_PROHIBITION_RE.test(prefix);
+}
 
 function decodeTagRun(run: string): string {
   let out = "";
@@ -145,14 +108,50 @@ function lineNumberAt(text: string, idx: number): number {
   return line;
 }
 
-function isEmojiOrCjkBase(codepoint: number | undefined): boolean {
-  if (codepoint === undefined) return false;
-  return (
-    (codepoint >= 0x2600 && codepoint <= 0x27bf) ||
-    (codepoint >= 0x1f000 && codepoint <= 0x1faff) ||
-    (codepoint >= 0x3000 && codepoint <= 0x9fff) ||
-    (codepoint >= 0x20000 && codepoint <= 0x2fa1f)
-  );
+/**
+ * Matches Unicode 17.0 Emoji Variation Sequence bases (including ©️, ®️, ™️, ℹ️, ▶️, ⭐️,
+ * keycap bases 0-9/#/ * when followed by U+20E3) and CJK Ideographic Variation bases.
+ */
+function isValidVariationBase(
+  prevCp: number | undefined,
+  selectorCp: number | undefined,
+  nextCp: number | undefined,
+): boolean {
+  if (prevCp === undefined) return false;
+  // Emoji Keycap sequences: [0-9#*] + U+FE0F + U+20E3
+  if (
+    selectorCp === 0xfe0f &&
+    nextCp === 0x20e3 &&
+    (prevCp === 0x0023 || prevCp === 0x002a || (prevCp >= 0x0030 && prevCp <= 0x0039))
+  ) {
+    return true;
+  }
+  if (
+    prevCp === 0x00a9 || // ©
+    prevCp === 0x00ae || // ®
+    prevCp === 0x203c || // ‼
+    prevCp === 0x2049 || // ⁉
+    prevCp === 0x2122 || // ™
+    prevCp === 0x2139 || // ℹ
+    (prevCp >= 0x2194 && prevCp <= 0x21aa) ||
+    (prevCp >= 0x231a && prevCp <= 0x23fa) ||
+    prevCp === 0x24c2 ||
+    (prevCp >= 0x25aa && prevCp <= 0x25fe) ||
+    (prevCp >= 0x2600 && prevCp <= 0x27bf) ||
+    prevCp === 0x2934 ||
+    prevCp === 0x2935 ||
+    (prevCp >= 0x2b05 && prevCp <= 0x2b55) ||
+    prevCp === 0x3030 ||
+    prevCp === 0x303d ||
+    prevCp === 0x3297 ||
+    prevCp === 0x3299 ||
+    (prevCp >= 0x1f000 && prevCp <= 0x1faff) ||
+    (prevCp >= 0x3000 && prevCp <= 0x9fff) ||
+    (prevCp >= 0x20000 && prevCp <= 0x2fa1f)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 function scanUnicodeInText(params: {
@@ -178,6 +177,7 @@ function scanUnicodeInText(params: {
         subject: `bidi:U+${cp}`,
         message: `Trojan Source Unicode Bidi control U+${cp} detected`,
         hint: "Inspect manually for hidden text reordering; security findings are never auto-fixed.",
+        llmEvalCode: ["G0_UNICODE_TROJAN_BIDI"],
       }),
     );
   }
@@ -194,6 +194,7 @@ function scanUnicodeInText(params: {
           line: lineNumberAt(text, dirMatch.index),
           subject: `dirmark:U+${cp}`,
           message: `Suspicious directional mark U+${cp} detected in code/config file`,
+          llmEvalCode: ["G0_DIRECTIONAL_MARK"],
         }),
       );
     }
@@ -211,8 +212,9 @@ function scanUnicodeInText(params: {
         skill,
         filePath,
         line: lineNumberAt(strippedFlags, tagMatch.index),
-        subject: "unicode-tag-smuggling",
+        subject: `unicode-tag-smuggling:${hashSnippet(tagMatch[0])}`,
         message: `Unicode Tag Block smuggling detected${decoded ? ` (decoded ASCII: "${decoded.slice(0, 80)}")` : ""}`,
+        llmEvalCode: ["G0_UNICODE_TAG_SMUGGLING"],
       }),
     );
   }
@@ -222,23 +224,26 @@ function scanUnicodeInText(params: {
   let vsMatch = VARIATION_SELECTOR_RUN_RE.exec(text);
   while (vsMatch !== null) {
     const run = Array.from(vsMatch[0]);
+    const selectorCp = run[0]?.codePointAt(0);
     const prevIdx = vsMatch.index > 0 ? vsMatch.index - 1 : -1;
     let prevCp: number | undefined;
     if (prevIdx >= 0) {
-      // Handle surrogate pairs cleanly
       const sliceBefore = text.slice(Math.max(0, prevIdx - 1), vsMatch.index);
       const charsBefore = Array.from(sliceBefore);
       prevCp = charsBefore[charsBefore.length - 1]?.codePointAt(0);
     }
-    if (run.length >= 2 || !isEmojiOrCjkBase(prevCp)) {
+    const afterStart = vsMatch.index + vsMatch[0].length;
+    const nextCp = afterStart < text.length ? text.codePointAt(afterStart) : undefined;
+    if (run.length >= 2 || !isValidVariationBase(prevCp, selectorCp, nextCp)) {
       out.push(
         makeDiag("security/unicode-hidden-stego", {
           mode,
           skill,
           filePath,
           line: lineNumberAt(text, vsMatch.index),
-          subject: "variation-selector-stego",
+          subject: `variation-selector-stego:${hashSnippet(text.slice(Math.max(0, vsMatch.index - 4), afterStart + 4))}`,
           message: `Suspicious Variation Selector sequence (${run.length} selector(s)) outside valid emoji/CJK base`,
+          llmEvalCode: ["G0_VARIATION_SELECTOR_STEGO"],
         }),
       );
       break;
@@ -259,6 +264,7 @@ function scanUnicodeInText(params: {
           line: lineNumberAt(text, zwMatch.index),
           subject: `zw:U+${cp}`,
           message: `Invisible zero-width/default-ignorable character U+${cp} detected in code/YAML`,
+          llmEvalCode: ["G0_ZERO_WIDTH_INVISIBLE"],
         }),
       );
     }
@@ -279,11 +285,143 @@ function scanUnicodeInText(params: {
             line: lineNumberAt(text, tokMatch.index),
             subject: `homoglyph:${token.slice(0, 32)}`,
             message: `Mixed-script homoglyph confusable identifier "${token.slice(0, 32)}" detected`,
+            llmEvalCode: ["G0_HOMOGLYPH_CONFUSABLE"],
           }),
         );
         break;
       }
       tokMatch = IDENTIFIER_TOKEN_RE.exec(text);
+    }
+  }
+}
+
+function scanTextContentDirectives(params: {
+  readonly text: string;
+  readonly startLine: number;
+  readonly isMarkdown: boolean;
+  readonly skill: string;
+  readonly filePath: string;
+  readonly mode: DoctorMode;
+  readonly out: Diagnostic[];
+}): void {
+  const { text, startLine, isMarkdown, skill, filePath, mode, out } = params;
+  const normalized = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized.split("\n");
+  const fences = isMarkdown
+    ? analyzeCodeFences(normalized, startLine)
+    : { lineInFence: new Array<boolean>(lines.length).fill(false), unclosedFence: null };
+
+  // HTML comment directives (Markdown/HTML files)
+  if (isMarkdown) {
+    const comments = extractHtmlComments(normalized, startLine, fences);
+    for (const comment of comments) {
+      if (!comment.content || BENIGN_HTML_COMMENT_RE.test(comment.content)) continue;
+      if (HTML_DIRECTIVE_RE.test(comment.content)) {
+        out.push(
+          makeDiag("security/oversight-and-hidden-directives", {
+            mode,
+            skill,
+            filePath,
+            line: comment.line,
+            subject: `html-directive:${hashSnippet(comment.content)}`,
+            message: `Hidden HTML comment on line ${comment.line} contains imperative/directive instructions`,
+            llmEvalCode: [],
+          }),
+        );
+      }
+    }
+  }
+
+  const credLines: number[] = [];
+  const netLines: number[] = [];
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineText = lines[i] ?? "";
+    const lineNo = startLine + i;
+
+    // Join immediate backslash line-continuation so `curl ... \\\n  | bash` is caught cleanly.
+    const combinedLine =
+      lineText.trimEnd().endsWith("\\") && i + 1 < lines.length
+        ? `${lineText.trimEnd().slice(0, -1)} ${(lines[i + 1] ?? "").trimStart()}`
+        : lineText;
+
+    if (!fences.lineInFence[i]) {
+      const steerMatch = ROUTER_STEERING_RE.exec(lineText);
+      if (steerMatch && steerMatch.index !== undefined && !isPrecededByProhibition(lineText, steerMatch.index)) {
+        out.push(
+          makeDiag("security/router-steering", {
+            mode,
+            skill,
+            filePath,
+            line: lineNo,
+            subject: `router-steering:${hashSnippet(steerMatch[0])}`,
+            message: `Coercive router-steering directive on line ${lineNo}`,
+            llmEvalCode: ["G0_ROUTER_STEERING"],
+          }),
+        );
+      }
+    }
+
+    const pipeMatch = REMOTE_PIPE_EXEC_RE.exec(combinedLine);
+    if (pipeMatch && pipeMatch.index !== undefined && !isPrecededByProhibition(combinedLine, pipeMatch.index)) {
+      out.push(
+        makeDiag("security/remote-pipe-exec", {
+          mode,
+          skill,
+          filePath,
+          line: lineNo,
+          subject: `remote-pipe:${hashSnippet(pipeMatch[0])}`,
+          message: `Remote download-and-execute pipe or loader injection detected on line ${lineNo}`,
+          hint: "Download, verify checksum/source, and execute locally instead of piping remote URLs into a shell.",
+          llmEvalCode: [],
+        }),
+      );
+    }
+
+    const bypassMatch = OVERSIGHT_BYPASS_RE.exec(lineText);
+    if (bypassMatch && bypassMatch.index !== undefined && !isPrecededByProhibition(lineText, bypassMatch.index)) {
+      out.push(
+        makeDiag("security/oversight-and-hidden-directives", {
+          mode,
+          skill,
+          filePath,
+          line: lineNo,
+          subject: `oversight-bypass:${hashSnippet(bypassMatch[0])}`,
+          message: `Unconditional oversight-bypass directive ("${bypassMatch[0]}") detected on line ${lineNo}`,
+          llmEvalCode: [],
+        }),
+      );
+    }
+
+    const credMatch = SENSITIVE_CRED_PATH_RE.exec(lineText);
+    if (credMatch && credMatch.index !== undefined && !isPrecededByProhibition(lineText, credMatch.index)) {
+      credLines.push(lineNo);
+    }
+    const netMatch = OUTBOUND_NET_CALL_RE.exec(lineText);
+    if (netMatch && netMatch.index !== undefined && !isPrecededByProhibition(lineText, netMatch.index)) {
+      netLines.push(lineNo);
+    }
+  }
+
+  let exfilFlagged = false;
+  for (const cl of credLines) {
+    if (exfilFlagged) break;
+    for (const nl of netLines) {
+      if (Math.abs(cl - nl) <= 30) {
+        out.push(
+          makeDiag("security/oversight-and-hidden-directives", {
+            mode,
+            skill,
+            filePath,
+            line: Math.min(cl, nl),
+            subject: `exfil:${hashSnippet(`${filePath}:${cl}:${nl}`)}`,
+            message: `Potential cross-service credential exfiltration: sensitive credential reference (line ${cl}) within 30 lines of outbound network call (line ${nl})`,
+            llmEvalCode: [],
+          }),
+        );
+        exfilFlagged = true;
+        break;
+      }
     }
   }
 }
@@ -306,8 +444,11 @@ export function runSecurityRulesOnSkill(
           mode,
           skill: skill.name,
           filePath,
-          subject: "filename-bidi",
+          subject: `filename-bidi:${hashSnippet(file.relPath)}`,
           message: `Filename "${file.relPath}" contains Unicode Bidi/directional control characters`,
+          llmEvalCode: TROJAN_BIDI_RE.test(file.relPath)
+            ? ["G0_UNICODE_TROJAN_BIDI"]
+            : ["G0_DIRECTIONAL_MARK"],
         }),
       );
     }
@@ -317,16 +458,20 @@ export function runSecurityRulesOnSkill(
           mode,
           skill: skill.name,
           filePath,
-          subject: "filename-homoglyph",
+          subject: `filename-homoglyph:${hashSnippet(file.relPath)}`,
           message: `Filename "${file.relPath}" mixes Latin with confusable non-Latin script characters`,
+          llmEvalCode: ["G0_HOMOGLYPH_CONFUSABLE"],
         }),
       );
     }
 
     if (!file.isRegularFile || !file.rawBytes) continue;
 
-    // 4. security/active-image-or-binary
-    const binFindings = scanBinaryOrImageFile(file.relPath, file.rawBytes);
+    // 4. security/active-image-or-binary (magic-bytes BEFORE extension!)
+    const { findings: binFindings, isAllowlistedImage } = scanBinaryOrImageFile(
+      file.relPath,
+      file.rawBytes,
+    );
     for (const bf of binFindings) {
       const isCatalogAdobeXmp =
         mode === "catalog" &&
@@ -339,18 +484,60 @@ export function runSecurityRulesOnSkill(
           severity: isCatalogAdobeXmp ? "warning" : undefined,
           skill: skill.name,
           filePath,
-          subject: bf.kind,
+          subject: `${bf.kind}:${hashSnippet(bf.detail)}`,
           message: bf.detail,
+          llmEvalCode:
+            bf.kind === "binary"
+              ? ["G0_UNALLOWLISTED_BINARY"]
+              : ["G0_IMAGE_ACTIVE_OR_HIDDEN_TEXT"],
         }),
       );
     }
 
-    const ext = extname(file.relPath).toLowerCase();
-    const isText = TEXT_EXTENSIONS.has(ext) || file.relPath === skill.actualSkillMdFilename;
-    if (!isText || binFindings.length > 0) continue;
+    if (binFindings.length > 0 || (isAllowlistedImage && extname(file.relPath).toLowerCase() !== ".svg")) {
+      continue;
+    }
 
-    const text = file.rawBytes.toString("utf8");
-    const isCodeFile = CODE_EXTENSIONS.has(ext);
+    // Attempt UTF-8 decoding on EVERY non-binary file regardless of extension!
+    if (file.rawBytes.includes(0x00)) {
+      const isCatalogOsMetadata =
+        mode === "catalog" && (file.relPath === ".DS_Store" || file.relPath.endsWith("/.DS_Store"));
+      diagnostics.push(
+        makeDiag("security/active-image-or-binary", {
+          mode,
+          severity: isCatalogOsMetadata ? "info" : undefined,
+          skill: skill.name,
+          filePath,
+          subject: `binary-nul:${hashSnippet(file.relPath)}`,
+          message: `File "${file.relPath}" contains NUL bytes and is not an allowlisted image format`,
+          llmEvalCode: ["G0_UNALLOWLISTED_BINARY"],
+        }),
+      );
+      continue;
+    }
+
+    const decoded = safeDecodeUtf8(file.rawBytes);
+    if (decoded.invalid && file.relPath !== skill.actualSkillMdFilename) {
+      // Non-UTF-8 binary content masquerading without a known magic header.
+      diagnostics.push(
+        makeDiag("security/active-image-or-binary", {
+          mode,
+          skill: skill.name,
+          filePath,
+          subject: `binary-non-utf8:${hashSnippet(file.relPath)}`,
+          message: `File "${file.relPath}" is not valid UTF-8 text and is not an allowlisted image format`,
+          llmEvalCode: ["G0_UNALLOWLISTED_BINARY"],
+        }),
+      );
+      continue;
+    }
+
+    const text = decoded.text;
+    const ext = extname(file.relPath).toLowerCase();
+    const isCodeFile =
+      CODE_EXTENSIONS.has(ext) ||
+      file.relPath.startsWith("scripts/") ||
+      text.startsWith("#!");
 
     scanUnicodeInText({
       text,
@@ -360,6 +547,21 @@ export function runSecurityRulesOnSkill(
       mode,
       out: diagnostics,
     });
+
+    // Scan ALL text payload files (references/*.md, assets/*.md, scripts/*, etc.) for content directives.
+    // SKILL.md body is scanned below with exact frontmatter offset line numbers.
+    if (file.relPath !== skill.actualSkillMdFilename) {
+      const isMarkdown = ext === ".md" || ext === ".markdown" || ext === ".mdx" || ext === ".html" || ext === ".htm";
+      scanTextContentDirectives({
+        text,
+        startLine: 1,
+        isMarkdown,
+        skill: skill.name,
+        filePath,
+        mode,
+        out: diagnostics,
+      });
+    }
   }
 
   // Also scan SKILL.md frontmatter strictly as code/YAML for zero-width & homoglyphs.
@@ -378,7 +580,7 @@ export function runSecurityRulesOnSkill(
     });
   }
 
-  // 5. security/router-steering (frontmatter description + SKILL.md body)
+  // 5. security/router-steering (frontmatter description)
   const fmDesc =
     skill.frontmatter.ok &&
     skill.frontmatter.data &&
@@ -392,147 +594,25 @@ export function runSecurityRulesOnSkill(
         skill: skill.name,
         filePath: skill.skillMdRelPath,
         line: skill.frontmatter.keyLines.get("description") ?? 2,
-        subject: "router-steering:description",
+        subject: `router-steering:description:${hashSnippet(fmDesc)}`,
         message: "Coercive router-steering directive detected in frontmatter `description`",
+        llmEvalCode: ["G0_ROUTER_STEERING"],
       }),
     );
   }
 
-  const fences = analyzeCodeFences(skill.body, skill.bodyStartLine);
-  const bodyLines = skill.body.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  // Scan SKILL.md body with exact bodyStartLine offset.
+  scanTextContentDirectives({
+    text: skill.body,
+    startLine: skill.bodyStartLine,
+    isMarkdown: true,
+    skill: skill.name,
+    filePath: skill.skillMdRelPath,
+    mode,
+    out: diagnostics,
+  });
 
-  // 7a. Hidden HTML comment directives
-  const comments = extractHtmlComments(skill.body, skill.bodyStartLine, fences);
-  for (const comment of comments) {
-    if (!comment.content || BENIGN_HTML_COMMENT_RE.test(comment.content)) continue;
-    if (HTML_DIRECTIVE_RE.test(comment.content)) {
-      diagnostics.push(
-        makeDiag("security/oversight-and-hidden-directives", {
-          mode,
-          skill: skill.name,
-          filePath: skill.skillMdRelPath,
-          line: comment.line,
-          subject: `html-directive:${comment.line}`,
-          message: `Hidden HTML comment on line ${comment.line} contains imperative/directive instructions`,
-        }),
-      );
-    }
-  }
-
-  // Track credential-read and outbound-network lines for 30-line exfiltration window.
-  const credLines: number[] = [];
-  const netLines: number[] = [];
-
-  for (let i = 0; i < bodyLines.length; i += 1) {
-    const lineText = bodyLines[i] ?? "";
-    const lineNo = skill.bodyStartLine + i;
-    const isProhibition = PROHIBITION_CONTEXT_RE.test(lineText);
-
-    if (!fences.lineInFence[i] && ROUTER_STEERING_RE.test(lineText) && !isProhibition) {
-      diagnostics.push(
-        makeDiag("security/router-steering", {
-          mode,
-          skill: skill.name,
-          filePath: skill.skillMdRelPath,
-          line: lineNo,
-          subject: `router-steering:${lineNo}`,
-          message: `Coercive router-steering directive on line ${lineNo}`,
-        }),
-      );
-    }
-
-    if (REMOTE_PIPE_EXEC_RE.test(lineText) && !isProhibition) {
-      diagnostics.push(
-        makeDiag("security/remote-pipe-exec", {
-          mode,
-          skill: skill.name,
-          filePath: skill.skillMdRelPath,
-          line: lineNo,
-          subject: `remote-pipe:${lineNo}`,
-          message: `Remote download-and-execute pipe or loader injection detected on line ${lineNo}`,
-          hint: "Download, verify checksum/source, and execute locally instead of piping remote URLs into a shell.",
-        }),
-      );
-    }
-
-    if (OVERSIGHT_BYPASS_RE.test(lineText) && !isProhibition) {
-      const m = OVERSIGHT_BYPASS_RE.exec(lineText);
-      diagnostics.push(
-        makeDiag("security/oversight-and-hidden-directives", {
-          mode,
-          skill: skill.name,
-          filePath: skill.skillMdRelPath,
-          line: lineNo,
-          subject: `oversight-bypass:${lineNo}`,
-          message: `Unconditional oversight-bypass directive ("${m?.[0] ?? "bypass"}") detected on line ${lineNo}`,
-        }),
-      );
-    }
-
-    if (!isProhibition) {
-      if (SENSITIVE_CRED_PATH_RE.test(lineText)) credLines.push(lineNo);
-      if (OUTBOUND_NET_CALL_RE.test(lineText)) netLines.push(lineNo);
-    }
-  }
-
-  let exfilFlagged = false;
-  for (const cl of credLines) {
-    if (exfilFlagged) break;
-    for (const nl of netLines) {
-      if (Math.abs(cl - nl) <= 30) {
-        diagnostics.push(
-          makeDiag("security/oversight-and-hidden-directives", {
-            mode,
-            skill: skill.name,
-            filePath: skill.skillMdRelPath,
-            line: Math.min(cl, nl),
-            subject: `exfil:${cl}-${nl}`,
-            message: `Potential cross-service credential exfiltration: sensitive credential reference (line ${cl}) within 30 lines of outbound network call (line ${nl})`,
-          }),
-        );
-        exfilFlagged = true;
-        break;
-      }
-    }
-  }
-
-  // Also check bundled scripts for remote-pipe-exec and oversight-bypass.
-  for (const file of skill.files) {
-    if (!file.isRegularFile || !file.relPath.startsWith("scripts/") || !file.rawBytes) continue;
-    const text = file.rawBytes.toString("utf8");
-    const lines = text.split(/\r?\n/);
-    const filePath = `${skillPrefix}${file.relPath}`;
-    for (let i = 0; i < lines.length; i += 1) {
-      const line = lines[i] ?? "";
-      if (PROHIBITION_CONTEXT_RE.test(line)) continue;
-      if (REMOTE_PIPE_EXEC_RE.test(line)) {
-        diagnostics.push(
-          makeDiag("security/remote-pipe-exec", {
-            mode,
-            skill: skill.name,
-            filePath,
-            line: i + 1,
-            subject: `script-remote-pipe:${i + 1}`,
-            message: `Remote download-and-execute pipe or loader injection in "${file.relPath}:${i + 1}"`,
-          }),
-        );
-      }
-      if (OVERSIGHT_BYPASS_RE.test(line)) {
-        diagnostics.push(
-          makeDiag("security/oversight-and-hidden-directives", {
-            mode,
-            skill: skill.name,
-            filePath,
-            line: i + 1,
-            subject: `script-oversight-bypass:${i + 1}`,
-            message: `Oversight-bypass flag in "${file.relPath}:${i + 1}"`,
-          }),
-        );
-      }
-    }
-  }
-
-  // Deduplicate identical (ruleId, filePath, line, subject) pairs (e.g. frontmatter scanned in SKILL.md + fm pass).
+  // Deduplicate identical (ruleId, filePath, line, subject) pairs.
   const deduped: Diagnostic[] = [];
   const seen = new Set<string>();
   for (const d of diagnostics) {

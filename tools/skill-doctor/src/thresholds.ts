@@ -27,8 +27,11 @@ export const SPEC_LIMITS = {
 } as const;
 
 export const HARNESS_LIMITS = {
-  /** Codex CLI (codex-rs/ext/skills/src/render.rs:27): 1,021 + "..." */
-  codexDescriptionNoTruncateCodepoints: 1_021,
+  /**
+   * Codex CLI (codex-rs/ext/skills/src/render.rs:27,1228-1246): keeps <= 1,024 codepoints intact;
+   * truncates to 1,021 + "..." only beyond 1,024 codepoints.
+   */
+  codexDescriptionMaxCodepoints: 1_024,
   /** Copilot CLI v1.0.105: silent drop beyond 1,024 UTF-16 code units. */
   copilotDescriptionUtf16Units: 1_024,
   /** Claude Code (code.claude.com/docs/en/skills.md): description + when_to_use. */
@@ -54,9 +57,11 @@ export const HARNESS_LIMITS = {
   antigravityAggregateBudgetTokens: 20_000,
   /** NVIDIA ACES empirical routing degradation inflection point. */
   acesModelInvokedSkillWarningCount: 50,
-  /** Max file size read in full for non-SKILL.md Gate 0 scanning (2 MiB). */
+  /** Max file size read in full for Gate 0 scanning (2 MiB). */
   maxGate0ReadBytes: 2 * 1024 * 1024,
-  /** Bounded zlib inflate ceiling for PNG zTXt chunks (parity with llm-eval _gate0.py). */
+  /** Max SKILL.md read cap before reporting an explicit oversize error (2 MiB). */
+  maxSkillMdReadBytes: 2 * 1024 * 1024,
+  /** Bounded zlib inflate ceiling for PNG zTXt chunks (aligned with llm-eval _gate0.py). */
   maxInflatedPngTextBytes: 262_144,
 } as const;
 

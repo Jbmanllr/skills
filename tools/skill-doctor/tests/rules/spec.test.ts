@@ -32,7 +32,7 @@ test("spec: accepts an empty skills repo with score 100 and 0 diagnostics", () =
   });
 });
 
-test("spec: accepts a clean 5-key skill with valid skills.sh.json", () => {
+test("spec: accepts a clean 5-key skill with quoted metadata.internal and valid skills.sh.json", () => {
   withTempRepo((dir) => {
     writeSkill(
       dir,
@@ -45,7 +45,7 @@ test("spec: accepts a clean 5-key skill with valid skills.sh.json", () => {
         "compatibility: Requires git",
         "metadata:",
         '  version: "1.0.0"',
-        "  internal: true",
+        '  internal: "true"',
         "---",
         "",
         "# Commit Helper",
@@ -71,7 +71,7 @@ test("spec: accepts a clean 5-key skill with valid skills.sh.json", () => {
   });
 });
 
-test("spec/utf8-bom: flags UTF-8 BOM at start of SKILL.md", () => {
+test("spec/utf8-bom: flags UTF-8 BOM without producing a spurious YAML parse error", () => {
   withTempRepo((dir) => {
     const raw = Buffer.concat([
       Buffer.from([0xef, 0xbb, 0xbf]),
@@ -82,10 +82,15 @@ test("spec/utf8-bom: flags UTF-8 BOM at start of SKILL.md", () => {
     ]);
     writeSkill(dir, "bom-skill", raw);
     const result = runDoctor({ rootDir: dir, mode: "repo" });
-    const finding = result.diagnostics.find((d) => d.ruleId === "spec/utf8-bom");
-    assert.ok(finding, "expected spec/utf8-bom error");
-    assert.equal(finding.severity, "error");
-    assert.ok(finding.llmEvalCode.includes("BOM_OR_STRICT_YAML"));
+    const bomFinding = result.diagnostics.find((d) => d.ruleId === "spec/utf8-bom");
+    assert.ok(bomFinding, "expected spec/utf8-bom error");
+    assert.equal(bomFinding.severity, "error");
+    assert.ok(bomFinding.llmEvalCode.includes("BOM_OR_STRICT_YAML"));
+    assert.deepEqual(
+      result.diagnostics.filter((d) => d.ruleId === "spec/strict-yaml"),
+      [],
+      "BOM decoding must not strip the opening '-' of '---' and emit a fake YAML error",
+    );
   });
 });
 
@@ -130,7 +135,7 @@ test("spec/file-integrity: rejects NUL bytes, wrong filename casing, and symlink
   });
 });
 
-test("spec/strict-yaml: rejects duplicate keys, YAML anchors/aliases, tabs, merge keys, and warns on CRLF", () => {
+test("spec/strict-yaml: rejects duplicate keys, anchors/aliases, custom tags, tabs, and allows indented '---' inside block scalars", () => {
   withTempRepo((dir) => {
     writeSkill(
       dir,
@@ -144,6 +149,11 @@ test("spec/strict-yaml: rejects duplicate keys, YAML anchors/aliases, tabs, merg
     );
     writeSkill(
       dir,
+      "custom-tag",
+      '---\nname: custom-tag\ndescription: !custom "Tagged scalar fails PyYAML"\n---\n\nBody text.\n',
+    );
+    writeSkill(
+      dir,
       "tab-indent",
       '---\nname: tab-indent\ndescription: "Tabs break strict YAML. Use when testing."\nmetadata:\n\tversion: "1.0"\n---\n\nBody text.\n',
     );
@@ -152,26 +162,53 @@ test("spec/strict-yaml: rejects duplicate keys, YAML anchors/aliases, tabs, merg
       "crlf-skill",
       '---\r\nname: crlf-skill\r\ndescription: "Check CRLF line endings. Use when testing."\r\n---\r\n\r\nBody text here.\r\n',
     );
+    writeSkill(
+      dir,
+      "indented-dashes",
+      [
+        "---",
+        "name: indented-dashes",
+        "description: >-",
+        "  Handle YAML files safely.",
+        "  ---",
+        "  Use when validating block scalars.",
+        "---",
+        "",
+        "Body text here.",
+        "",
+      ].join("\n"),
+    );
 
     const result = runDoctor({ rootDir: dir, mode: "repo" });
     const yamlFindings = result.diagnostics.filter((d) => d.ruleId === "spec/strict-yaml");
     assert.ok(yamlFindings.some((d) => d.skill === "dup-key" && d.severity === "error"));
     assert.ok(yamlFindings.some((d) => d.skill === "anchor-bomb" && d.severity === "error"));
+    assert.ok(yamlFindings.some((d) => d.skill === "custom-tag" && d.severity === "error"));
     assert.ok(yamlFindings.some((d) => d.skill === "tab-indent" && d.severity === "error"));
     assert.ok(
       yamlFindings.some(
         (d) => d.skill === "crlf-skill" && d.severity === "warning" && d.message.includes("CRLF"),
       ),
     );
+    assert.deepEqual(
+      result.diagnostics.filter((d) => d.skill === "indented-dashes" && d.severity === "error"),
+      [],
+      "indented '---' inside a YAML block scalar must not truncate frontmatter",
+    );
   });
 });
 
-test("spec/valid-name: rejects raw numeric/boolean scalars, dir mismatch, invalid chars, and reserved names", () => {
+test("spec/valid-name: rejects raw numeric/boolean scalars, YAML 1.1 unquoted 'on'/'yes', dir mismatch, and reserved names", () => {
   withTempRepo((dir) => {
     writeSkill(
       dir,
       "1e3",
       '---\nname: 1e3\ndescription: "Raw scalar scientific notation trap. Use when testing."\n---\n\nBody text.\n',
+    );
+    writeSkill(
+      dir,
+      "on",
+      '---\nname: on\ndescription: "YAML 1.1 boolean trap for PyYAML. Use when testing."\n---\n\nBody text.\n',
     );
     writeSkill(
       dir,
@@ -187,6 +224,7 @@ test("spec/valid-name: rejects raw numeric/boolean scalars, dir mismatch, invali
     const result = runDoctor({ rootDir: dir, mode: "repo" });
     const nameFindings = result.diagnostics.filter((d) => d.ruleId === "spec/valid-name");
     assert.ok(nameFindings.some((d) => d.skill === "1e3"));
+    assert.ok(nameFindings.some((d) => d.skill === "on" && d.subject === "yaml11-bool-name"));
     assert.ok(nameFindings.some((d) => d.skill === "wrong-dir" && d.message.includes("parent directory")));
     assert.ok(nameFindings.some((d) => d.skill === "skill-doctor" && d.message.includes("reserved")));
   });
@@ -214,7 +252,7 @@ test("spec/valid-description: rejects empty, >1024 codepoints (with |HERE| excer
   });
 });
 
-test("spec/fields-and-config: rejects nested metadata objects, quoted metadata.internal string, >500 compatibility, and unknown skills.sh.json slugs", () => {
+test("spec/fields-and-config: enforces string-only metadata (including quoted metadata.internal) and full skills.sh.json schema + paths discovery", () => {
   withTempRepo((dir) => {
     writeSkill(
       dir,
@@ -222,10 +260,11 @@ test("spec/fields-and-config: rejects nested metadata objects, quoted metadata.i
       [
         "---",
         "name: nested-meta",
-        'description: "Nested metadata test. Use when checking flat maps."',
+        'description: "Metadata type test. Use when checking strict string maps."',
         "compatibility: " + "x".repeat(505),
         "metadata:",
-        '  internal: "true"',
+        "  internal: true",
+        "  version: 3",
         "  credits:",
         "    author: someone",
         "---",
@@ -236,7 +275,11 @@ test("spec/fields-and-config: rejects nested metadata objects, quoted metadata.i
     );
     writeFileSync(
       join(dir, "skills.sh.json"),
-      JSON.stringify({ groupings: [{ title: "Core", skills: ["ghost-skill"] }] }),
+      JSON.stringify({
+        notGrouped: "middle",
+        paths: [3],
+        groupings: [{ title: "Core", skills: ["ghost-skill"] }],
+      }),
       "utf8",
     );
 
@@ -244,7 +287,30 @@ test("spec/fields-and-config: rejects nested metadata objects, quoted metadata.i
     const fieldFindings = result.diagnostics.filter((d) => d.ruleId === "spec/fields-and-config");
     assert.ok(fieldFindings.some((d) => d.message.includes("compatibility")));
     assert.ok(fieldFindings.some((d) => d.message.includes("metadata.credits")));
+    assert.ok(fieldFindings.some((d) => d.message.includes("metadata.version")));
     assert.ok(fieldFindings.some((d) => d.message.includes("metadata.internal")));
+    assert.ok(fieldFindings.some((d) => d.message.includes("notGrouped")));
+    assert.ok(fieldFindings.some((d) => d.message.includes("paths[0]")));
     assert.ok(fieldFindings.some((d) => d.message.includes('unknown skill "ghost-skill"')));
+  });
+
+  // Also prove valid skills.sh.json `paths` roots are discovered automatically in default repo mode!
+  withTempRepo((dir) => {
+    const extraSkillDir = join(dir, "extra-skills", "extra-one");
+    mkdirSync(extraSkillDir, { recursive: true });
+    writeFileSync(
+      join(extraSkillDir, "SKILL.md"),
+      '---\nname: extra-one\ndescription: "Extra container skill. Use when testing skills.sh.json paths."\n---\n\nRun checks cleanly.\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(dir, "skills.sh.json"),
+      JSON.stringify({ paths: ["./extra-skills"], groupings: [{ title: "Extra", skills: ["extra-one"] }] }),
+      "utf8",
+    );
+
+    const res = runDoctor({ rootDir: dir, mode: "repo" });
+    assert.equal(res.skillCount, 1);
+    assert.deepEqual(res.diagnostics.filter((d) => d.severity === "error"), []);
   });
 });

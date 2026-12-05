@@ -1,40 +1,9 @@
 import { execFileSync } from "node:child_process";
-import { extname, relative, sep } from "node:path";
+import { basename, extname, relative, sep } from "node:path";
 import type { Diagnostic, DoctorMode, SkillArtifact } from "../types.ts";
-import { getRuleDescriptor } from "./registry.ts";
+import { makeDiag } from "./diag.ts";
 
-function makeDiag(
-  ruleId: string,
-  params: {
-    readonly severity?: "error" | "warning" | "info";
-    readonly mode: DoctorMode;
-    readonly skill: string;
-    readonly filePath: string;
-    readonly line?: number;
-    readonly subject?: string;
-    readonly message: string;
-    readonly hint?: string;
-  },
-): Diagnostic {
-  const desc = getRuleDescriptor(ruleId);
-  const def = params.mode === "repo" ? desc.defaultSeverity.repo : desc.defaultSeverity.catalog;
-  const severity = params.severity ?? (def === "disabled" ? "info" : def);
-  return {
-    ruleId: desc.id,
-    area: desc.area,
-    severity,
-    skill: params.skill,
-    filePath: params.filePath,
-    line: params.line,
-    subject: params.subject,
-    message: params.message,
-    hint: params.hint,
-    llmEvalCode: desc.llmEvalCode,
-    autofix: desc.autofix,
-  };
-}
-
-const SCRIPT_EXTENSIONS = new Set<string>([
+const EXPLICIT_SCRIPT_EXTENSIONS = new Set<string>([
   ".sh",
   ".bash",
   ".zsh",
@@ -44,7 +13,6 @@ const SCRIPT_EXTENSIONS = new Set<string>([
   ".cjs",
   ".ts",
   ".rb",
-  "",
 ]);
 
 const DATA_EXTENSIONS = new Set<string>([
@@ -69,8 +37,11 @@ const AUTO_INSTALL_RE =
 
 const PY_TTY_RE = /\b(?:input|getpass\.getpass)\s*\(/;
 const NODE_TTY_RE = /\b(?:readline\.createInterface|prompts\s*\(|inquirer\.prompt)/;
-const SH_READ_RE = /(?:^|[;&|]\s*)read\b([^\n;&|]*)/;
-const TTY_GUARD_RE = /\b(?:isatty|isTTY|--yes|--non-interactive|CI=1|\[ -t 0 \]|test -t 0)\b/;
+// Allow leading whitespace so indented `read` inside `if`/`while` blocks is inspected.
+const SH_READ_RE = /(?:^\s*|[;&|]\s*)read\b([^\n;&|]*)/;
+// Avoid broken `\b` before non-word `--` and `[` tokens!
+const TTY_GUARD_RE =
+  /(?:\bisatty\b|\bisTTY\b|\bCI=1\b|(?:^|[\s"'(=])--(?:yes|non-interactive)\b|\[\s*-t\s+0\s*\]|\btest\s+-t\s+0\b)/;
 
 export function readGitIndexModes(repoRoot: string): ReadonlyMap<string, string> {
   const modes = new Map<string, string>();
@@ -106,14 +77,25 @@ export function runScriptRulesOnSkill(params: {
 
   for (const file of skill.files) {
     if (!file.isRegularFile || !file.relPath.startsWith("scripts/")) continue;
-    const ext = extname(file.relPath).toLowerCase();
-    if (DATA_EXTENSIONS.has(ext) || !SCRIPT_EXTENSIONS.has(ext)) continue;
     if (!file.rawBytes) continue;
+    const base = basename(file.relPath);
+    if (base.startsWith(".")) continue; // Dotfiles like .prettierignore are config, not scripts.
+    const ext = extname(file.relPath).toLowerCase();
+    if (DATA_EXTENSIONS.has(ext)) continue;
 
     const text = file.rawBytes.toString("utf8");
-    const filePath = `${skillPrefix}${file.relPath}`;
     const firstLine = text.split(/\r?\n/, 1)[0] ?? "";
     const hasShebang = firstLine.startsWith("#!");
+
+    // Extensionless files (e.g. VERSION, LICENSE, Makefile) are only treated as scripts
+    // when they carry a shebang or have an executable bit set.
+    if (ext === "") {
+      if (!hasShebang && !file.execBit) continue;
+    } else if (!EXPLICIT_SCRIPT_EXTENSIONS.has(ext)) {
+      continue;
+    }
+
+    const filePath = `${skillPrefix}${file.relPath}`;
 
     // 1. scripts/executable-hygiene
     if (text.includes("\r\n")) {
@@ -127,6 +109,7 @@ export function runScriptRulesOnSkill(params: {
           subject: "script-crlf",
           message: `Script "${file.relPath}" uses CRLF (\\r\\n) line endings, breaking POSIX shebang execution`,
           hint: "Convert to LF (safe-fixable via --fix).",
+          llmEvalCode: [],
         }),
       );
     }
@@ -141,6 +124,7 @@ export function runScriptRulesOnSkill(params: {
           line: 1,
           subject: "missing-shebang",
           message: `Shell script "${file.relPath}" is missing a portable shebang (e.g. #!/usr/bin/env sh)`,
+          llmEvalCode: [],
         }),
       );
     }
@@ -151,7 +135,13 @@ export function runScriptRulesOnSkill(params: {
           ? relative(repoRoot, file.absPath).replaceAll("\\", "/")
           : relative(repoRoot, file.absPath);
       const gitMode = gitIndexModes.get(repoRelPosix);
-      const isExecutable = gitMode !== undefined ? gitMode === "100755" : file.execBit;
+      // On Windows NTFS, untracked files have no POSIX +x bit; enforce Git index 100755 when tracked.
+      const isExecutable =
+        gitMode !== undefined
+          ? gitMode === "100755"
+          : process.platform === "win32"
+            ? true
+            : file.execBit;
       if (!isExecutable) {
         diagnostics.push(
           makeDiag("scripts/executable-hygiene", {
@@ -163,6 +153,7 @@ export function runScriptRulesOnSkill(params: {
             subject: "missing-exec-bit",
             message: `Script "${file.relPath}" has a shebang but lacks the executable bit (${gitMode ? `Git index ${gitMode}` : "filesystem mode"})`,
             hint: "Run `chmod +x` (or `git update-index --chmod=+x`), or apply `--fix --unsafe`.",
+            llmEvalCode: [],
           }),
         );
       }
@@ -178,6 +169,7 @@ export function runScriptRulesOnSkill(params: {
           subject: "runtime-auto-install",
           message: `Script "${file.relPath}" runs package manager auto-install at runtime, which breaks offline/sandboxed harnesses`,
           hint: "Prefer zero-dependency Node 22 or POSIX sh scripts.",
+          llmEvalCode: [],
         }),
       );
     }
@@ -200,6 +192,7 @@ export function runScriptRulesOnSkill(params: {
             subject: `tty:${i + 1}`,
             message: `Interactive Python stdin prompt in "${file.relPath}:${i + 1}" can hang headless agent runs`,
             hint: "Guard with sys.stdin.isatty() or accept non-interactive CLI flags.",
+            llmEvalCode: [],
           }),
         );
         break;
@@ -215,6 +208,7 @@ export function runScriptRulesOnSkill(params: {
             subject: `tty:${i + 1}`,
             message: `Interactive Node stdin prompt in "${file.relPath}:${i + 1}" can hang headless agent runs`,
             hint: "Guard with process.stdin.isTTY or accept CLI arguments.",
+            llmEvalCode: [],
           }),
         );
         break;
@@ -236,6 +230,7 @@ export function runScriptRulesOnSkill(params: {
                 subject: `tty:${i + 1}`,
                 message: `Unguarded interactive shell \`read\` in "${file.relPath}:${i + 1}" can hang headless agent runs`,
                 hint: "Use CLI flags, file redirection, or a TTY/timeout guard (`-t`).",
+                llmEvalCode: [],
               }),
             );
             break;

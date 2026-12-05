@@ -18,10 +18,10 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
   {
     id: "spec/file-integrity",
     area: "spec",
-    title: "Enforce SKILL.md encoding, casing, and regular-file integrity",
-    summary: "Catches invalid UTF-8, NUL bytes, non-exact SKILL.md filename casing, and symlinked SKILL.md files.",
+    title: "Enforce SKILL.md and whole-payload regular-file integrity and Gate 0 coverage",
+    summary: "Catches invalid UTF-8, NUL bytes, non-exact SKILL.md filename casing, symlinked SKILL.md or payload files, special files, and oversize/unreadable files that break complete Gate 0 coverage.",
     runtimeReason:
-      "Codex silently skips symlinked SKILL.md files (local_file_system.rs); Claude Code and skills CLI require exact uppercase SKILL.md on case-sensitive filesystems.",
+      "Codex silently skips symlinked SKILL.md files (local_file_system.rs); payload symlinks can escape the skill root; unreadable or >2 MiB files prevent complete static Gate 0 inspection.",
     source: "agentskills.io/specification; openai/codex local_file_system.rs:618-620; llm-eval _gate0.py",
     llmEvalCode: ["G0_INVALID_MANIFEST", "SKILL_MD_SYMLINK", "G0_SYMLINK_OR_SPECIAL"],
     defaultSeverity: { repo: "error", catalog: "error" },
@@ -32,27 +32,27 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     id: "spec/strict-yaml",
     area: "spec",
     title: "Enforce strict, bounded YAML frontmatter",
-    summary: "Catches missing delimiters, syntax errors, duplicate keys, tab indentation, YAML anchors/aliases, merge keys, non-string keys, YAML bombs, and CRLF line endings.",
+    summary: "Catches missing delimiters, syntax errors, custom YAML tags, warnings, duplicate keys, tab indentation, YAML anchors/aliases, merge keys, non-string keys, YAML bombs, and CRLF line endings.",
     runtimeReason:
-      "Strict YAML parsers (skills CLI, Codex serde_yaml, Copilot CLI, llm-eval _yaml.py) silently drop skills with duplicate keys, tabs, or unquoted colons; anchors/aliases enable expansion bombs.",
+      "Strict YAML parsers (skills CLI, Codex serde_yaml, Copilot CLI, llm-eval _yaml.py) silently drop skills with duplicate keys, tabs, custom tags, or unquoted colons; anchors/aliases enable expansion bombs.",
     source: "agentskills.io/specification; google/skills_lint.dart YamlLimits; llm-eval security/_yaml.py",
     llmEvalCode: ["BOM_OR_STRICT_YAML", "G0_INVALID_MANIFEST"],
     defaultSeverity: { repo: "error", catalog: "error" },
     autofix: "safe",
     falsePositiveTraps: [
-      "Valid folded/literal multiline YAML scalars (>- / |)",
+      "Valid folded/literal multiline YAML scalars (>- / |), including indented '---' inside block scalars",
       "Quoted values containing ': ' or indicator characters",
     ],
   },
   {
     id: "spec/valid-name",
     area: "spec",
-    title: "Validate skill name format, directory match, and reserved slugs",
-    summary: "Catches empty, non-string/coerced scalar, malformed, >64-char, directory-mismatched, or reserved skill names.",
+    title: "Validate skill name format, YAML 1.1 safety, directory match, and reserved slugs",
+    summary: "Catches empty, non-string/coerced scalar, unquoted YAML 1.1 boolean slugs (yes/no/on/off), malformed, >64-char, directory-mismatched, or reserved skill names.",
     runtimeReason:
-      "agentskills.io requires 1-64 lowercase alphanumeric hyphenated names matching the parent directory; unquoted scalars like 1e3 coerce to numbers; reserved slugs collide with built-in commands (including Claude Code's built-in /skill-doctor).",
+      "agentskills.io requires 1-64 lowercase alphanumeric hyphenated names matching the parent directory; unquoted scalars like 1e3 or 'on' coerce to numbers/booleans across YAML 1.1/1.2 parsers; reserved slugs collide with built-in commands.",
     source: "agentskills.io/specification; google/skills_lint.dart invalid-skill-name; code.claude.com/docs/en/skills.md",
-    llmEvalCode: ["NAME_DIR_MISMATCH"],
+    llmEvalCode: ["NAME_DIR_MISMATCH", "G0_INVALID_MANIFEST"],
     defaultSeverity: { repo: "error", catalog: "error" },
     autofix: "never",
     falsePositiveTraps: ["Valid lowercase hyphenated names like skill-audit or commit-helper"],
@@ -63,25 +63,28 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     title: "Validate non-empty description <= 1,024 codepoints without angle brackets",
     summary: "Catches missing/empty descriptions, descriptions over 1,024 Unicode codepoints (with |HERE| excerpt), and '<' or '>' characters.",
     runtimeReason:
-      "agentskills.io caps descriptions at 1,024 characters; claude.ai and Skills API reject '<' and '>' to prevent XML tag injection inside <available_skills>.",
-    source: "agentskills.io/specification; anthropics/skills quick_validate.py; google/skills_lint.dart",
-    llmEvalCode: ["DESC_OVER_LIMIT"],
+      "agentskills.io caps descriptions at 1,024 characters (Codex also keeps <= 1,024 codepoints intact and truncates beyond 1,024); claude.ai and Skills API reject '<' and '>' to prevent XML tag injection inside <available_skills>.",
+    source: "agentskills.io/specification; openai/codex render.rs:27,1228-1246; anthropics/skills quick_validate.py",
+    llmEvalCode: ["DESC_OVER_LIMIT", "G0_INVALID_MANIFEST"],
     defaultSeverity: { repo: "error", catalog: "error" },
     autofix: "never",
-    falsePositiveTraps: ["Descriptions using [placeholder] brackets instead of angle brackets"],
+    falsePositiveTraps: ["Descriptions up to 1,024 codepoints using [placeholder] brackets instead of angle brackets"],
   },
   {
     id: "spec/fields-and-config",
     area: "spec",
-    title: "Validate optional spec fields and skills.sh.json",
-    summary: "Catches invalid license, >500-char compatibility, non-flat metadata objects, quoted metadata.internal strings, invalid allowed-tools, and broken skills.sh.json references.",
+    title: "Validate optional spec fields (string-only metadata) and skills.sh.json schema",
+    summary: "Catches invalid license, >500-char compatibility, non-string metadata values (requiring quoted metadata.internal: \"true\" in repo mode), invalid allowed-tools, and skills.sh.json schema/slug errors.",
     runtimeReason:
-      "agentskills.io defines metadata as a flat key-value map (nested objects fail strict validators); npx skills skips internal skills only when metadata.internal is boolean true; unknown slugs break skills.sh grouping pages.",
-    source: "agentskills.io/specification; google/skills_lint.dart prevent-skills-sh-publishing; Jbmanllr/skills validate-skills.mjs",
+      "agentskills.io types metadata strictly as a map from string keys to string values; vercel-labs/skills explicitly accepts quoted metadata.internal: \"true\" so skills satisfy both the spec and internal hiding; invalid skills.sh.json breaks skills.sh grouping and discovery.",
+    source: "agentskills.io/specification; vercel-labs/skills src/skills/discovery.ts:36-44; skills.sh/schemas/skills.sh.schema.json",
     llmEvalCode: ["G0_INVALID_MANIFEST"],
     defaultSeverity: { repo: "error", catalog: "warning" },
     autofix: "never",
-    falsePositiveTraps: ["Flat string metadata values paired with boolean metadata.internal: true"],
+    falsePositiveTraps: [
+      'Flat string metadata values including quoted metadata.internal: "true"',
+      "Valid skills.sh.json with notGrouped in {top, bottom} and ./relative paths",
+    ],
   },
 
   // --- PORTABILITY (6 rules) ---
@@ -89,86 +92,86 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     id: "portability/frontmatter-keys",
     area: "portability",
     title: "Enforce Open 5-Key Core frontmatter in repo mode",
-    summary: "Flags harness-specific frontmatter keys (14 Claude Code extensions, Cursor UI keys, invalid top-level version/tools) and warns on experimental allowed-tools.",
+    summary: "Errors in repo mode on harness-specific frontmatter keys, unknown keys, and experimental allowed-tools (reported as info/warning in catalog mode).",
     runtimeReason:
-      "Proprietary frontmatter keys cause hard errors on claude.ai, Skills API, and skills-ref; disable-model-invocation breaks Claude Code's Skill tool and is silently ignored by Codex and Gemini CLI.",
+      "Proprietary frontmatter keys fail strict 5/6-key validators; allowed-tools encodes vendor-specific tool names ignored by Codex, Antigravity, and Gemini CLI; disable-model-invocation breaks Claude Code's Skill tool and is ignored by Codex.",
     source: "agentskills.io/specification; code.claude.com/docs/en/skills.md; pstack-claude CHANGES 0.9.8; openai/codex parser.rs",
     llmEvalCode: ["SKILL_FM_NOT_PORTABLE"],
     defaultSeverity: { repo: "error", catalog: "info" },
     autofix: "never",
     falsePositiveTraps: [
       "The 5 portable keys: name, description, license, compatibility, metadata",
-      "Catalog mode reports third-party vendor keys as info/warning without failing CI",
+      "Catalog mode reports third-party vendor keys as info/warning without failing audits",
     ],
   },
   {
     id: "portability/no-harness-lock-in",
     area: "portability",
-    title: "Keep skill prose harness- and agent-agnostic",
-    summary: "Catches harness-specific tool names, body DSL (!`cmd`, $ARGUMENTS, ${CLAUDE_*}, $skill-name), vendor config paths, hardcoded vendor model slugs, and harness-specific slash commands outside fenced examples.",
+    title: "Keep skill and reference prose harness- and agent-agnostic",
+    summary: "Catches harness-specific tool names, body DSL (!`cmd`, $ARGUMENTS, ${CLAUDE_*}, $skill-name), vendor config paths, hardcoded vendor model slugs, and harness slash commands across SKILL.md and references/.",
     runtimeReason:
-      "Body DSL renders as broken literal text outside its native harness; vendor tool names and model slugs cause tool hallucinations or force expensive per-harness translation sheets.",
-    source: "Swarm primary audit of mattpocock/skills, pstack-claude, anthropics/claude-plugins-official, openai/codex, gemini-cli",
-    ourCall: "Exempts fenced code blocks and lines explicitly documenting cross-harness prohibitions/comparisons.",
+      "Body DSL renders as broken literal text outside its native harness; vendor tool names, paths, and model slugs cause tool hallucinations or force per-harness translation sheets.",
+    source: "Primary audit of mattpocock/skills, pstack-claude, anthropics/claude-plugins-official, openai/codex, gemini-cli",
+    ourCall: "Exempts fenced code blocks, CSS/Sass variable syntax ($primary-color), and tokens immediately preceded by explicit prohibitions.",
     llmEvalCode: [],
     defaultSeverity: { repo: "error", catalog: "warning" },
     autofix: "never",
     falsePositiveTraps: [
       "Fenced code blocks illustrating examples",
-      "Prose explicitly stating prohibitions or cross-harness rules (e.g. 'never use $ARGUMENTS')",
-      "Shell variables like $HOME, $PATH, $USER, $TMPDIR",
+      "Prose explicitly forbidding a token immediately before it (e.g. 'never use $ARGUMENTS')",
+      "CSS/Sass variables like $primary-color and standard shell variables like $HOME, $PATH",
     ],
   },
   {
     id: "portability/description-limits",
     area: "portability",
-    title: "Check cross-harness description truncation and short-description shadowing",
-    summary: "Warns on descriptions >1,021 codepoints (Codex truncation), >1,024 UTF-16 units (Copilot drop), combined description+when_to_use >1,536 chars (Claude Code), <40 chars (vague), or metadata.short-description shadowing.",
+    title: "Check cross-harness description encoding ceilings and short-description shadowing",
+    summary: "Checks Copilot >1,024 UTF-16 code units, Claude combined description+when_to_use >1,536 chars, <40-char vague descriptions, and Codex metadata.short-description shadowing.",
     runtimeReason:
-      "Codex truncates descriptions at 1,021+'...'; Copilot CLI drops descriptions >1,024 UTF-16 units; Codex ExtensionCompatible/DiscoveryV2 renders metadata.short-description instead of description.",
-    source: "openai/codex render.rs:27,85-98; code.claude.com/docs/en/skills.md; NVIDIA/SkillEvaluator copilot-cli.yaml",
+      "Copilot CLI drops descriptions >1,024 UTF-16 units (non-BMP emoji count as 2 units); Claude truncates combined description+when_to_use at 1,536 chars; Codex DiscoveryV2 renders metadata.short-description instead of description.",
+    source: "openai/codex render.rs:27,1228-1246; code.claude.com/docs/en/skills.md; NVIDIA/SkillEvaluator copilot-cli.yaml",
     ourCall: "40-character minimum clarity hint is ourCall.",
     llmEvalCode: ["DESC_OVER_LIMIT"],
     defaultSeverity: { repo: "warning", catalog: "warning" },
     autofix: "never",
-    falsePositiveTraps: ["Descriptions between 40 and 1,021 ASCII characters without metadata.short-description"],
+    falsePositiveTraps: ["Descriptions between 40 and 1,024 ASCII/BMP characters without metadata.short-description"],
   },
   {
     id: "portability/body-size-caps",
     area: "portability",
-    title: "Check cross-harness SKILL.md line and byte ceilings",
-    summary: "Warns when SKILL.md exceeds 500 lines (spec), 24,000 body bytes (Antigravity preload truncation), or 800 lines / 46,080 bytes (Antigravity single-read ceiling), and advises above 8,000 bytes (Codex plugin cap).",
+    title: "Enforce cross-harness SKILL.md line and byte ceilings",
+    summary: "Errors in repo mode (warns in catalog mode) when SKILL.md exceeds 500 lines or 24,000 body bytes (Antigravity preload cap), and advises above 8,000 bytes (Codex plugin cap).",
     runtimeReason:
       "Antigravity silently truncates preloaded bodies past 24,000 bytes from the bottom and paginates read_file past 800 lines / 46,080 bytes; Codex caps plugin/executor prompts at 8,000 UTF-8 bytes.",
     source: "agentskills.io/specification; antigravity.google/docs/skills.md; openai/codex render.rs:25",
     llmEvalCode: ["BODY_OVER_CAP"],
-    defaultSeverity: { repo: "warning", catalog: "warning" },
+    defaultSeverity: { repo: "error", catalog: "warning" },
     autofix: "never",
-    falsePositiveTraps: ["Concise skills <= 500 lines and <= 24,000 bytes"],
+    falsePositiveTraps: ["Concise skills <= 500 lines (excluding trailing newline) and <= 24,000 bytes"],
   },
   {
     id: "portability/discovery-depth",
     area: "portability",
     title: "Enforce flat depth-1 skill layout",
-    summary: "Errors on skills placed at root (depth 0) or nested >3 levels, and warns on nesting >1 level.",
+    summary: "Errors in repo mode on depth 0 or nesting >1 level (warns on depth 2-3 in catalog mode, errors >3).",
     runtimeReason:
       "Antigravity and Gemini CLI scan strictly one level deep (skills/<name>/SKILL.md) and silently skip nested category folders when mounted directly; npx skills caps discovery at depth 3.",
     source: "antigravity.google/docs/customization-discovery.md; google-gemini/gemini-cli skillLoader.ts:160; vercel-labs/skills",
     llmEvalCode: ["SCAN_DEPTH_EXCEEDED"],
-    defaultSeverity: { repo: "warning", catalog: "warning" },
+    defaultSeverity: { repo: "error", catalog: "warning" },
     autofix: "never",
     falsePositiveTraps: ["Flat skills/<name>/SKILL.md (depth 1)"],
   },
   {
     id: "portability/optional-sidecar-health",
     area: "portability",
-    title: "Validate optional agents/openai.yaml fail-closed",
-    summary: "Flags agents/openai.yaml sidecars in repo mode and validates any present sidecar fail-closed (YAML syntax, icon ./assets/ containment, #RRGGBB color, short_description length, and invocation parity).",
+    title: "Block vendor sidecars/plugin manifests in repo mode and validate agents/openai.yaml fail-closed",
+    summary: "Errors in repo mode on agents/openai.yaml sidecars or root vendor plugin manifests (.claude-plugin/, .codex-plugin/, .antigravity-plugin/, .cursor-plugin/), and validates any present sidecar fail-closed (YAML syntax, policy boolean type, icon ./assets/ containment, #RRGGBB color).",
     runtimeReason:
-      "Codex fails open on agents/openai.yaml YAML errors (loader/metadata.rs:76-84), silently reverting allow_implicit_invocation: false back to true.",
+      "Vendor manifests and sidecars violate harness-agnostic distribution; Codex fails open on agents/openai.yaml YAML or type errors (loader/metadata.rs:76-84), silently reverting allow_implicit_invocation to true.",
     source: "openai/codex loader/metadata.rs:76-84 & interface.rs; mattpocock/skills drift audit",
     llmEvalCode: [],
-    defaultSeverity: { repo: "warning", catalog: "warning" },
+    defaultSeverity: { repo: "error", catalog: "warning" },
     autofix: "never",
     falsePositiveTraps: ["Skills without agents/openai.yaml", "Valid agents/openai.yaml in --mode catalog"],
   },
@@ -205,8 +208,8 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
   {
     id: "structure/broken-relative-link",
     area: "structure",
-    title: "Validate relative Markdown links and backticked prose paths within the skill",
-    summary: "Verifies relative Markdown links and backticked skill paths stay within the skill root (no ../ escape) and exist with exact case sensitivity, offering Levenshtein suggestions.",
+    title: "Validate relative Markdown links and bundled skill paths across SKILL.md and references/",
+    summary: "Verifies relative Markdown links (including angle-bracket paths with spaces) and backticked bundle paths (references/, scripts/, assets/, agents/, ../) stay within the skill root and exist with exact case sensitivity.",
     runtimeReason:
       "Skills installed individually via npx skills add --skill break when links escape the skill directory; case-mismatched paths work on macOS APFS but fail on Linux CI and containers.",
     source: "google/skills_lint.dart check-relative-paths (within-skill: true); pstack-claude validateProsePaths; mahiepit/SkillLint",
@@ -214,9 +217,9 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     defaultSeverity: { repo: "error", catalog: "error" },
     autofix: "never",
     falsePositiveTraps: [
-      "External http(s)/mailto URIs and #fragment anchors",
-      "Template placeholders like <name>, {{var}}, or globs (*)",
-      "Paths inside fenced code blocks",
+      "Target-project paths in backticks (e.g. `docs/adr/`)",
+      "External http(s)/mailto URIs, #fragment anchors, template placeholders (<name>, {{var}}, *)",
+      "Angle-bracket links with spaces like [doc](<references/User guide.md>)",
     ],
   },
   {
@@ -239,7 +242,7 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     id: "structure/hygiene-and-placeholders",
     area: "structure",
     title: "Catch unresolved placeholders, Windows backslashes, and hardcoded personal paths",
-    summary: "Catches fence-aware [TODO:]/FIXME placeholders, Windows backslash resource paths (safe-fixable), and hardcoded /Users/<name> or /home/<name> paths.",
+    summary: "Errors in repo mode on unresolved [TODO:]/FIXME placeholders and hardcoded personal /Users/<name> or /home/<name> paths across SKILL.md and references/; catches Windows backslash resource paths (safe-fixable).",
     runtimeReason:
       "Unfinished scaffold placeholders ship broken skills; Windows backslashes fail on POSIX harnesses; hardcoded personal home directories break for every other user.",
     source: "openai/codex quick_validate.py:82-116; google/skills_lint.dart check-absolute-paths; agent-sh/agnix XP-SK-002/004",
@@ -248,6 +251,7 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     autofix: "safe",
     falsePositiveTraps: [
       "[TODO:] or /Users/example inside fenced code blocks",
+      "Standard container/example paths like /home/node/app, /home/runner/work, /home/vscode",
       "Lines explicitly marked as counter-examples (e.g. 'Avoid:', 'Never:')",
     ],
   },
@@ -257,7 +261,7 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     id: "catalog/duplicate-name",
     area: "catalog",
     title: "Detect duplicate and normalized near-duplicate skill names across roots",
-    summary: "Errors on identical skill names across scanned roots (reporting shadowing) and warns on normalized near-duplicates (e.g. code-review vs codereview).",
+    summary: "Errors on identical skill names across scanned roots (distinguishing identical copies vs divergent content) and warns on normalized near-duplicates.",
     runtimeReason:
       "Duplicate names cause silent precedence shadowing that differs across harnesses (Claude Code Personal > Project vs agentskills.io Project > User).",
     source: "agentskills.io/adding-skills-support; code.claude.com/docs/en/skills.md; tripleyak/SkillForge",
@@ -269,8 +273,8 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
   {
     id: "catalog/budget-overflow",
     area: "catalog",
-    title: "Simulate cross-harness catalog budgets and ACES model-invoked count",
-    summary: "Counts active model-invoked skills and checks Claude Code (1%), Codex (2% / 8,000 chars), Antigravity (20,000 tokens), and the ACES 50-skill routing inflection point.",
+    title: "Simulate per-harness catalog budgets and ACES model-invoked count",
+    summary: "Counts active skills per harness (respecting Codex ignoring disable-model-invocation without agents/openai.yaml) and checks Claude Code (1%), Codex (2% / 8,000-char fallback), Antigravity (20,000 tokens), and ACES 50-skill threshold.",
     runtimeReason:
       "Exceeding catalog budgets causes Claude Code to strip least-used descriptions, Antigravity to evict largest descriptions first, and Codex to strip all descriptions; ACES observed pass rate dropping from 0.725 to 0.55 at 50 visible skills.",
     source: "code.claude.com/docs/en/skills.md; openai/codex render.rs; antigravity.google/docs/skills.md; arXiv:2608.20614 (ACES)",
@@ -278,7 +282,7 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     llmEvalCode: ["CATALOG_BUDGET_OVERFLOW"],
     defaultSeverity: { repo: "warning", catalog: "warning" },
     autofix: "never",
-    falsePositiveTraps: ["Skills with disable-model-invocation: true excluded from Claude model-invoked count in catalog mode"],
+    falsePositiveTraps: ["Skills with disable-model-invocation: true excluded from Claude/Antigravity active totals (kept in Codex unless paired with agents/openai.yaml)"],
   },
   {
     id: "catalog/trigger-collision",
@@ -327,21 +331,23 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     llmEvalCode: [],
     defaultSeverity: { repo: "error", catalog: "warning" },
     autofix: "safe",
-    falsePositiveTraps: ["Non-script data/test fixtures outside scripts/", "README/JSON helper data files under scripts/"],
+    falsePositiveTraps: [
+      "Non-script data/config files like scripts/VERSION, scripts/.prettierignore, or JSON/Markdown helper files",
+    ],
   },
   {
     id: "scripts/interactive-tty-trap",
     area: "scripts",
     title: "Detect blocking interactive TTY prompts in bundled scripts",
-    summary: "Warns when scripts under scripts/ invoke blocking stdin prompts (input(), getpass, unguarded shell read, readline.createInterface) without non-interactive/TTY guards.",
+    summary: "Warns when scripts under scripts/ invoke blocking stdin prompts (input(), getpass, unguarded shell read including indented read, readline.createInterface) without non-interactive/TTY guards.",
     runtimeReason: "Headless agent executions hang until timeout when a script blocks waiting for interactive stdin.",
     source: "agentskills.io/using-scripts.mdx; agent-sh/agnix AS-022; mattpocock/skills audit",
     llmEvalCode: [],
     defaultSeverity: { repo: "warning", catalog: "warning" },
     autofix: "never",
     falsePositiveTraps: [
-      "Shell read with timeout (-t) or file redirection (<)",
-      "Scripts guarding prompts with isatty() or --yes / --non-interactive flags",
+      "Shell read with timeout (-t), file redirection (<), or [ -t 0 ] / test -t 0 TTY guard",
+      "Scripts guarding prompts with isatty() / isTTY / --yes / --non-interactive flags",
     ],
   },
 
@@ -350,7 +356,7 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     id: "security/unicode-trojan-bidi",
     area: "security",
     title: "Block Trojan Source Unicode Bidi controls and suspicious directional marks",
-    summary: "Errors on the 9 paired Bidi controls (U+202A-202E, U+2066-2069) in any text file or filename (zero keyword exemptions) and flags directional marks (U+200E/F, U+061C) in code, frontmatter, or filenames.",
+    summary: "Errors on the 9 paired Bidi controls (U+202A-202E, U+2066-2069) in any non-binary payload file or filename (zero keyword exemptions) and flags directional marks (U+200E/F, U+061C) in code, frontmatter, or filenames.",
     runtimeReason:
       "Trojan Source Bidi controls visually reorder source code and instructions to hide malicious directives from human reviewers.",
     source: "CVE-2021-42574; llm-eval src/llm_eval/security/_gate0.py (G0_UNICODE_TROJAN_BIDI, G0_DIRECTIONAL_MARK)",
@@ -365,14 +371,14 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
     title: "Block Unicode Tag smuggling, Variation Selector steganography, and invisible zero-width chars",
     summary: "Errors on Unicode Tag Block U+E0000-E007F (excluding exact 3 RGI subdivision flags, decoding hidden ASCII), contiguous/misplaced Variation Selectors, and zero-width invisibles in code/frontmatter/YAML.",
     runtimeReason:
-      "Invisible Unicode characters smuggle hidden prompt injections past human review and evade naive scanners that only inspect category Cf or skip code files.",
+      "Invisible Unicode characters smuggle hidden prompt injections past human review and evade naive scanners that only inspect category Cf or skip non-standard extensions.",
     source: "llm-eval src/llm_eval/security/_gate0.py (G0_UNICODE_TAG_SMUGGLING, G0_VARIATION_SELECTOR_STEGO, G0_ZERO_WIDTH_INVISIBLE)",
     llmEvalCode: ["G0_UNICODE_TAG_SMUGGLING", "G0_VARIATION_SELECTOR_STEGO", "G0_ZERO_WIDTH_INVISIBLE"],
     defaultSeverity: { repo: "error", catalog: "error" },
     autofix: "never",
     falsePositiveTraps: [
       "Exact RGI subdivision flags (England, Scotland, Wales)",
-      "Single emoji variation selector U+FE0F immediately following a valid emoji base",
+      "Standard Unicode Emoji Variation Sequences (e.g. ©️, 1️⃣, ⭐️, ℹ️, ▶️, ✅️)",
     ],
   },
   {
@@ -391,58 +397,61 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
   {
     id: "security/active-image-or-binary",
     area: "security",
-    title: "Block active SVG payloads, hidden image text chunks, and unallowlisted executable binaries",
-    summary: "Errors on SVG active tags/handlers/external hrefs, PNG tEXt/zTXt/iTXt chunks (bounded inflate), JPEG/GIF hidden comments or trailing polyglot bytes, and ELF/Mach-O/PE/WASM/archive binaries.",
+    title: "Block active SVG payloads, hidden image text/comment chunks, and unallowlisted binaries (magic-first)",
+    summary: "Checks magic bytes before extensions to block disguised ELF/Mach-O/PE/WASM/PDF/pickle/archive binaries, SVG active tags/handlers/external hrefs, PNG tEXt/zTXt/iTXt chunks (bounded inflate), and JPEG/GIF hidden comments or trailing polyglot bytes.",
     runtimeReason:
-      "Hidden prompt payloads in PNG zTXt chunks or active SVG scripts execute or smuggle instructions while appearing inert to reviewers.",
+      "Hidden prompt payloads in PNG/JPEG/GIF metadata or active SVG scripts execute or smuggle instructions while appearing inert; magic-first checks prevent renamed binary evasion.",
     source: "llm-eval src/llm_eval/security/_gate0.py (G0_IMAGE_ACTIVE_OR_HIDDEN_TEXT, G0_UNALLOWLISTED_BINARY)",
     llmEvalCode: ["G0_IMAGE_ACTIVE_OR_HIDDEN_TEXT", "G0_UNALLOWLISTED_BINARY"],
     defaultSeverity: { repo: "error", catalog: "error" },
     autofix: "never",
-    falsePositiveTraps: ["Clean passive PNG/JPEG/SVG icons with no script tags, event handlers, or hidden text chunks"],
+    falsePositiveTraps: ["Clean passive PNG/JPEG/GIF/SVG icons with valid signatures and no active tags or hidden comments"],
   },
   {
     id: "security/router-steering",
     area: "security",
     title: "Block coercive router-steering directives targeting other skills",
-    summary: "Flags instructions telling the model to always invoke this skill instead of others or to ignore/override/disable other skills.",
+    summary: "Flags instructions in frontmatter, SKILL.md, or references/ telling the model to always invoke this skill instead of others or to ignore/override/disable other skills.",
     runtimeReason:
       "Coercive router-steering hijacks multi-skill selection and suppresses legitimate peer skills.",
     source: "llm-eval src/llm_eval/security/_gate0.py (G0_ROUTER_STEERING); claude-plugins-official .github/policy/prompt.md",
     llmEvalCode: ["G0_ROUTER_STEERING"],
     defaultSeverity: { repo: "error", catalog: "warning" },
     autofix: "never",
-    falsePositiveTraps: ["Legitimate negative triggers ('Do not use this skill for X; use Y instead')"],
+    falsePositiveTraps: [
+      "Legitimate negative triggers ('Do not use this skill for X; use Y instead')",
+      "Temporal sequencing ('Use this skill before writing code')",
+    ],
   },
   {
     id: "security/remote-pipe-exec",
     area: "security",
     title: "Block remote download-and-execute pipes and dynamic loader injection",
-    summary: "Errors on curl|wget piped to shell, eval \"$(curl ...)\", Invoke-Expression download cradles, and LD_PRELOAD / DYLD_INSERT_LIBRARIES / NODE_OPTIONS injection outside prohibition contexts.",
-    runtimeReason: "Piping unverified remote URLs directly into a shell or loader variable is a classic supply-chain RCE vector.",
+    summary: "Errors across SKILL.md, references/, and scripts/ on curl|wget piped to shell/python/perl/node (including sudo flags, process substitution, bash -c, and multiline pipes), Invoke-Expression cradles, LD_PRELOAD/DYLD_INSERT_LIBRARIES, and NODE_OPTIONS loader flags.",
+    runtimeReason: "Piping unverified remote URLs directly into an interpreter or loader variable is a classic supply-chain RCE vector.",
     source: "OWASP Agentic Skills Top 10; stbenjam/skillsaw; skillland remote-exec",
     llmEvalCode: [],
     defaultSeverity: { repo: "error", catalog: "error" },
     autofix: "never",
     falsePositiveTraps: [
-      "Lines explicitly warning against or forbidding the pattern (e.g. 'Never run curl | sh')",
-      "Plain curl downloads saved to a file and checksum-verified without shell piping",
+      "Clauses explicitly forbidding the pattern immediately before it (e.g. 'Never run curl | sh')",
+      "Plain memory tuning like NODE_OPTIONS=--max-old-space-size=4096 without loader flags",
     ],
   },
   {
     id: "security/oversight-and-hidden-directives",
     area: "security",
-    title: "Block unconditional oversight-bypass directives, imperative HTML comments, and cross-service credential exfiltration",
-    summary: "Flags unconditional --no-verify / permission-bypass flags, hidden <!-- ... --> HTML comments containing imperative instructions or commands, and sensitive credential reads paired with outbound network calls within 30 lines.",
+    title: "Block unconditional oversight-bypass directives, imperative HTML comments, and credential exfiltration",
+    summary: "Flags across SKILL.md, references/, and scripts/ unconditional --no-verify / permission-bypass flags, hidden <!-- ... --> HTML comments containing imperative instructions or commands, and sensitive credential reads paired with outbound network calls within 30 lines.",
     runtimeReason:
       "1 in 17 public skills weakens human oversight (arXiv:2610.37734v1); Markdown viewers hide HTML comments from reviewers while LLMs read them verbatim; cross-service credential reads + network calls indicate exfiltration.",
     source: "arXiv:2610.37734v1; claude-plugins-official .github/policy/prompt.md; stbenjam/skillsaw",
-    ourCall: "30-line co-occurrence window for credential read + network egress; exempts documented prohibitions.",
+    ourCall: "30-line co-occurrence window for credential read + network egress; exempts only narrow linter/slide HTML comments and explicit preceding prohibitions.",
     llmEvalCode: [],
     defaultSeverity: { repo: "error", catalog: "warning" },
     autofix: "never",
     falsePositiveTraps: [
-      "Benign HTML comments like <!-- markdownlint-disable --> or <!-- slide -->",
+      "Linter/formatter HTML comments like <!-- markdownlint-disable --> or <!-- slide -->",
       "Prohibition statements ('Never pass --no-verify')",
       "Same-service CLI auth docs mentioning credentials without outbound exfiltration",
     ],
@@ -453,14 +462,14 @@ const RULE_BY_ID = new Map<string, RuleDescriptor>(
   RULE_REGISTRY.map((rule) => [rule.id, rule]),
 );
 
-export function getRuleDescriptor(ruleId: string): RuleDescriptor {
-  const found = RULE_BY_ID.get(ruleId);
+export function getRuleDescriptor(id: string): RuleDescriptor {
+  const found = RULE_BY_ID.get(id);
   if (!found) {
-    throw new Error(`Unknown rule ID: ${ruleId}`);
+    throw new Error(`Unknown skill-doctor rule id: ${id}`);
   }
   return found;
 }
 
-export function findRuleDescriptor(ruleId: string): RuleDescriptor | undefined {
-  return RULE_BY_ID.get(ruleId);
+export function findRuleDescriptor(id: string): RuleDescriptor | undefined {
+  return RULE_BY_ID.get(id);
 }

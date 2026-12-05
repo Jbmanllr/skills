@@ -1,10 +1,8 @@
 ---
 name: author-skill
-description: "Create or revise a harness- and agent-agnostic Agent Skill using a four-gesture workflow: observe a real RED failure, draft a concise Open 5-Key SKILL.md, gate deterministically with skill-doctor, and spot-check behaviorally. Use when authoring a new skill or refactoring an existing skill for cross-harness portability."
+description: "Author or refactor strictly harness- and agent-agnostic Agent Skills conforming to the Open 5-Key Core and cross-harness portability limits. Use when creating a new skill, refactoring an existing skill to remove vendor lock-in, or preparing a skill for distribution."
 license: MIT
-compatibility: Requires Node.js >= 22.20.0
-metadata:
-  internal: true
+compatibility: Requires Node.js >= 22.20.0 (runs @jbmanllr/skill-doctor CLI via npx or a local repository script)
 ---
 
 # Author a Harness-Agnostic Skill
@@ -19,35 +17,37 @@ Start from an observed agent failure (missed step, repeated mistake, domain quir
 
 ## Step 2 — Scaffold and Draft (Open 5-Key Core + Neutral Prose)
 
-1. Load and follow the `writing-for-agents` skill if installed, and consult [references/portability-checklist.md](references/portability-checklist.md) for cross-harness ceilings and neutral wording rules.
-2. Scaffold at flat depth 1 (`skills/<name>/SKILL.md`):
+1. Load and follow the `writing-for-agents` skill if installed, and consult [references/portability-checklist.md](references/portability-checklist.md) for verified cross-harness ceilings and neutral wording rules.
+2. Scaffold at flat depth 1 (`skills/<name>/SKILL.md`) using `skill-doctor`:
    ```bash
-   npm run new-skill -- <skill-name> [--internal] [--references] [--scripts] [--assets]
+   npx --yes @jbmanllr/skill-doctor init <skill-name> [--internal] [--references] [--scripts] [--assets]
    ```
-3. Keep YAML frontmatter strictly within the **Open 5-Key Core**: `name`, `description`, `license`, `compatibility`, and flat `metadata` (plus boolean `metadata.internal: true` for WIP/internal skills). Omit harness-specific extensions and vendor sidecars.
-4. Write `description` as a pure discovery pointer (*what* the skill does and *when* to trigger it), never a step-by-step workflow summary; avoid `<` and `>` and keep `<= 1,021` codepoints / `<= 1,024` UTF-16 units.
+   *(Inside the authoring repository checkout, `npm run new-skill -- <skill-name>` invokes the same scaffolder.)*
+3. Keep YAML frontmatter strictly within the **Open 5-Key Core**: `name`, `description`, `license`, `compatibility`, and flat string-to-string `metadata` (use quoted `metadata.internal: "true"` to hide WIP or repo-internal skills from default `npx skills add` discovery). Omit `allowed-tools`, vendor frontmatter extensions, and vendor sidecars.
+4. Write `description` as a pure discovery pointer (*what* the skill does and *when* to trigger it), never a step-by-step workflow summary; avoid `<` and `>` and stay within `1,024` Unicode codepoints and `1,024` UTF-16 code units.
 5. Write the body in **capability-neutral verbs** (*read the file*, *ask the user in plain text*, *run the command*, *load the `<name>` skill if installed*). If the skill delegates to subagents, require a **fresh context window** and define a **sequential single-agent fallback**.
 6. Target `< 200` lines (hard ceilings `<= 500` lines and `<= 24 KB`). Push branch-only material into `references/` one level deep and deterministic helpers into `scripts/` (zero-dependency Node 22 or POSIX `sh` with `--help` and non-interactive execution).
 
-**Done when:** every `[TODO:]` placeholder is replaced, every bundled resource is linked from `SKILL.md`, and `README.md` (plus `skills.sh.json` if present) is updated for any public skill.
+**Done when:** every `[TODO:]` placeholder is replaced, every bundled resource is linked from `SKILL.md`, and the repository catalog index (`README.md`, plus `skills.sh.json` if present) is updated for any public skill.
 
 ## Step 3 — Deterministic Gate (< 1 s)
 
-Run the deterministic suite and resolve every error:
+Run `skill-doctor` on changed skills and resolve every blocking error:
 
 ```bash
-npm run doctor:changed -- --verbose
-npm run typecheck && npm test
+npx --yes @jbmanllr/skill-doctor --scope changed --verbose
 ```
 
-Never auto-fix `security/*` findings. Confirm `npm run docs:check` passes.
+*(Inside the authoring repository checkout, also run `npm run typecheck && npm test && npm run docs:check`.)*
 
-**Done when:** `skill-doctor` reports 0 errors and all tests pass.
+Never auto-fix `security/*` findings. Confirm every changed file (including `references/` and `scripts/`) passes with zero blocking errors.
 
-## Step 4 — Behavioral Spot-Check and Handoff
+**Done when:** `skill-doctor` reports 0 errors on the changed scope and repository checks pass.
+
+## Step 4 — Behavioral Spot-Check and Evaluation Handoff
 
 1. Test **3–5 realistic prompts** with and without the skill (including at least one near-miss prompt that should not trigger) and read the full transcripts.
 2. For complex or risky skills, run clean-room **Independent Forward-Testing**: if the host supports subagents, spawn a fresh-context subagent with only the realistic prompt, the skill, and minimal raw fixtures (never the expected answer); otherwise execute the same clean check sequentially in a fresh session. Verify observable outcomes and invariants rather than matching prose substrings.
-3. For shared, high-stakes, or side-effecting skills requiring formal multi-arm lift (`Absent` / `Available` / `Forced`), statistical inference, or isolated Docker Gate 1 / Gate 3 security scanning, hand off to a dedicated behavioral evaluation harness (such as `Jbmanllr/llm-eval`).
+3. For formal multi-arm behavioral evaluation (`Absent` / `Available` / `Forced`), statistical inference, sealed holdouts, or isolated Docker Gate 1 / Gate 3 security scanning, read [references/llm-eval-handoff.md](references/llm-eval-handoff.md) and hand off cleanly to `Jbmanllr/llm-eval` without placing evaluation suites inside the skill bundle.
 
-**Done when:** transcripts confirm the skill fixes the original RED failure without over-triggering on near-miss prompts.
+**Done when:** transcripts confirm the skill fixes the original RED failure without over-triggering on near-miss prompts, and high-stakes skills follow the behavioral evaluation handoff.

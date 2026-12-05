@@ -2,6 +2,8 @@ import type {
   CatalogMetrics,
   Diagnostic,
   DoctorMode,
+  DoctorTarget,
+  HarnessBudgetReport,
   SkillArtifact,
 } from "../types.ts";
 import { CATALOG_THRESHOLDS, HARNESS_LIMITS } from "../thresholds.ts";
@@ -21,12 +23,21 @@ const TRIGGER_CUE_RE =
 const UNBOUNDED_ATTRACTOR_RE =
   /\b(?:any\s+coding\s+task|anything\s+the\s+user\s+asks|all\s+programming\s+tasks|general[- ]purpose\s+coding|everything\s+in\s+the\s+repo)\b/i;
 
+const HARNESS_LABELS: Readonly<Record<HarnessBudgetReport["harness"], string>> = {
+  "claude-code": "Claude Code",
+  codex: "Codex CLI",
+  antigravity: "Antigravity",
+  "copilot-cli": "Copilot CLI",
+  zed: "Zed",
+};
+
 export function runCatalogRules(params: {
   readonly skills: readonly SkillArtifact[];
   readonly mode: DoctorMode;
+  readonly target?: DoctorTarget;
   readonly catalogMetrics: CatalogMetrics;
 }): readonly Diagnostic[] {
-  const { skills, mode, catalogMetrics } = params;
+  const { skills, mode, target = "default", catalogMetrics } = params;
   const diagnostics: Diagnostic[] = [];
 
   // 1. catalog/duplicate-name (exact duplicates + normalized near-duplicates)
@@ -93,7 +104,7 @@ export function runCatalogRules(params: {
         skill: "<catalog>",
         filePath: "<catalog>",
         subject: "aces-50-skills",
-        message: `Catalog exposes ${catalogMetrics.modelInvokedSkills} model-invoked skills (> ${HARNESS_LIMITS.acesModelInvokedSkillWarningCount} ACES routing degradation inflection point)`,
+        message: `Catalog exposes ${catalogMetrics.modelInvokedSkills} model-invoked skills (exceeds the >${HARNESS_LIMITS.acesModelInvokedSkillWarningCount} active-skill repository heuristic, informed by ACES App. B stress test, Skill Shadowing, and Lost in Implicit Routing)`,
         hint: "Reduce active model-invoked skills via local harness settings (Claude skillOverrides, Antigravity .agents/skills.json exclude, Codex [skills].config).",
         llmEvalCode: ["CATALOG_BUDGET_OVERFLOW"],
       }),
@@ -102,12 +113,10 @@ export function runCatalogRules(params: {
 
   for (const hb of catalogMetrics.harnessBudgets) {
     if (!hb.overBudget) continue;
-    const label =
-      hb.harness === "claude-code"
-        ? "Claude Code"
-        : hb.harness === "codex"
-          ? "Codex CLI"
-          : "Antigravity";
+    if (hb.harness === "copilot-cli" && target !== "copilot-cli" && mode !== "catalog") {
+      continue;
+    }
+    const label = HARNESS_LABELS[hb.harness];
     diagnostics.push(
       makeDiag("catalog/budget-overflow", {
         mode,

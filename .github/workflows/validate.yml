@@ -6,12 +6,17 @@ on:
     branches:
       - main
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 permissions: {}
 
 jobs:
   validate:
     name: Validate (${{ matrix.os }}, Node ${{ matrix.node }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
     permissions:
       contents: read
     strategy:
@@ -43,7 +48,7 @@ jobs:
           cache: npm
 
       - name: Install dependencies
-        run: npm ci
+        run: npm ci --ignore-scripts
 
       - name: Typecheck TypeScript sources
         run: npm run typecheck
@@ -69,12 +74,26 @@ jobs:
         run: node dist/cli.js --scope full --format github
 
       - name: Generate SARIF 2.1.0 report
-        if: always() && matrix.upload_sarif
-        continue-on-error: true
-        run: node dist/cli.js --scope full --format sarif > skill-doctor.sarif
+        id: sarif
+        if: matrix.upload_sarif && steps.doctor.outcome != 'skipped'
+        shell: bash
+        run: |
+          set +e
+          node dist/cli.js --scope full --format sarif > skill-doctor.sarif
+          status=$?
+          set -e
+          if [ "$status" -ne 0 ] && [ "$status" -ne 1 ]; then
+            rm -f skill-doctor.sarif
+            exit "$status"
+          fi
+          if test -s skill-doctor.sarif; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          else
+            rm -f skill-doctor.sarif
+          fi
 
       - name: Upload SARIF artifact for isolated Code Scanning job
-        if: always() && matrix.upload_sarif && hashFiles('skill-doctor.sarif') != ''
+        if: matrix.upload_sarif && steps.sarif.outputs.ready == 'true'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: skill-doctor-sarif
@@ -88,8 +107,9 @@ jobs:
   upload-sarif:
     name: Upload SARIF to GitHub Code Scanning
     needs: validate
-    if: always() && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork)
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || !github.event.pull_request.head.repo.fork) }}
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
       security-events: write
@@ -100,11 +120,30 @@ jobs:
           persist-credentials: false
 
       - name: Download SARIF artifact
+        id: download_sarif
+        continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: skill-doctor-sarif
 
+      - name: Verify SARIF artifact presence
+        id: check_sarif
+        shell: bash
+        env:
+          VALIDATE_RESULT: ${{ needs.validate.result }}
+        run: |
+          if test -s skill-doctor.sarif; then
+            echo "ready=true" >> "$GITHUB_OUTPUT"
+          elif [ "$VALIDATE_RESULT" = "success" ]; then
+            echo "::error::Expected non-empty skill-doctor.sarif artifact after passing validate job."
+            exit 1
+          else
+            echo "Skipping SARIF upload: validate job ($VALIDATE_RESULT) failed before SARIF generation."
+            echo "ready=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Upload SARIF to GitHub Code Scanning
+        if: steps.check_sarif.outputs.ready == 'true'
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
           sarif_file: skill-doctor.sarif
@@ -112,6 +151,7 @@ jobs:
   skills-discovery:
     name: Verify npx skills CLI discovery (isolated, zero permissions)
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions: {}
     steps:
       - name: Checkout
@@ -128,6 +168,7 @@ jobs:
         shell: bash
         env:
           DO_NOT_TRACK: "1"
+          NPM_CONFIG_IGNORE_SCRIPTS: "true"
         run: |
           set -euo pipefail
           PUBLIC_OUT="$(npx --yes skills@1.10.1 add . --list)"
@@ -137,14 +178,78 @@ jobs:
           echo "=== Internal-inclusive view ==="
           echo "$INTERNAL_OUT"
           PUBLIC_OUT="$PUBLIC_OUT" INTERNAL_OUT="$INTERNAL_OUT" node -e '
-            const expected = ["author-skill", "skill-audit"];
-            for (const [label, out] of [["public", process.env.PUBLIC_OUT], ["internal", process.env.INTERNAL_OUT]]) {
-              for (const slug of expected) {
-                if (!out || !out.includes(slug)) {
-                  console.error(`Missing expected skill "${slug}" in ${label} discovery output.`);
-                  process.exit(1);
+            const fs = require("node:fs");
+            const path = require("node:path");
+            const skillsDir = path.resolve("skills");
+            const publicSkills = [];
+            const internalSkills = [];
+
+            for (const entry of fs.readdirSync(skillsDir, { withFileTypes: true })) {
+              if (!entry.isDirectory()) continue;
+              const skillMd = path.join(skillsDir, entry.name, "SKILL.md");
+              if (!fs.existsSync(skillMd)) continue;
+              const raw = fs.readFileSync(skillMd, "utf8").replace(/^\uFEFF/, "");
+              const fmMatch = /^---\r?\n([\s\S]*?)\r?\n---(?:\r?\n|$)/.exec(raw);
+              if (!fmMatch) {
+                console.error(`Missing YAML frontmatter in ${skillMd}`);
+                process.exit(1);
+              }
+              const fm = fmMatch[1];
+              const nameMatch = /^[ \t]*name[ \t]*:[ \t]*["'\'']?([a-z0-9]+(?:-[a-z0-9]+)*)["'\'']?[ \t]*$/m.exec(fm);
+              const slug = nameMatch ? nameMatch[1] : entry.name;
+              let isInternal = /^metadata[ \t]*:[ \t]*\{[^}]*\binternal[ \t]*:[ \t]*(["'\'']?)(?:true|1)\1/im.test(fm);
+              if (!isInternal) {
+                let inMeta = false;
+                for (const line of fm.split(/\r?\n/)) {
+                  if (/^metadata[ \t]*:[ \t]*(?:#.*)?$/.test(line)) {
+                    inMeta = true;
+                    continue;
+                  }
+                  if (inMeta && /^[^\s#]/.test(line)) {
+                    inMeta = false;
+                  }
+                  if (inMeta && /^[ \t]+internal[ \t]*:[ \t]*(["'\'']?)(?:true|1)\1[ \t]*(?:#.*)?$/i.test(line)) {
+                    isInternal = true;
+                    break;
+                  }
                 }
               }
+              if (isInternal) internalSkills.push(slug);
+              else publicSkills.push(slug);
             }
-            console.log(`Verified ${expected.length} expected public skills in pinned skills@1.10.1 discovery.`);
+
+            if (publicSkills.length === 0) {
+              console.error("No public skills discovered under skills/*/SKILL.md.");
+              process.exit(1);
+            }
+
+            const hasSlug = (out, slug) => {
+              const escaped = slug.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+              return new RegExp(`(?:^|[^a-z0-9-])${escaped}(?:$|[^a-z0-9-])`).test(out || "");
+            };
+
+            const pubOut = process.env.PUBLIC_OUT || "";
+            const intOut = process.env.INTERNAL_OUT || "";
+
+            for (const slug of publicSkills) {
+              if (!hasSlug(pubOut, slug)) {
+                console.error(`Missing public skill "${slug}" in public discovery output.`);
+                process.exit(1);
+              }
+              if (!hasSlug(intOut, slug)) {
+                console.error(`Missing public skill "${slug}" in internal-inclusive discovery output.`);
+                process.exit(1);
+              }
+            }
+            for (const slug of internalSkills) {
+              if (hasSlug(pubOut, slug)) {
+                console.error(`Internal skill "${slug}" leaked into public discovery output.`);
+                process.exit(1);
+              }
+              if (!hasSlug(intOut, slug)) {
+                console.error(`Missing internal skill "${slug}" in internal-inclusive discovery output.`);
+                process.exit(1);
+              }
+            }
+            console.log(`Verified ${publicSkills.length} public and ${internalSkills.length} internal skill(s) in pinned skills@1.10.1 discovery.`);
           '

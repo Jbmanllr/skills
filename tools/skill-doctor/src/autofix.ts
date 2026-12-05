@@ -207,6 +207,7 @@ export function runMonotonicAutofix(ctx: MonotonicFixContext): FixSummary {
           }
 
           // Write only AFTER in-memory verification proved strict global improvement.
+          const prevTuple = beforeTuple;
           writeFileSync(skill.skillMdAbsPath, candidateBytes);
           currentBytes = candidateBytes;
           skill = candidateSkill;
@@ -219,7 +220,7 @@ export function runMonotonicAutofix(ctx: MonotonicFixContext): FixSummary {
             ruleId: appliedRules.join(","),
             autofixClass: "safe",
             applied: true,
-            reason: `reduced (${beforeTuple.errors}E,${beforeTuple.warnings}W) -> (${afterTuple.errors}E,${afterTuple.warnings}W)`,
+            reason: `reduced (${prevTuple.errors}E,${prevTuple.warnings}W) -> (${afterTuple.errors}E,${afterTuple.warnings}W)`,
           });
         }
       }
@@ -320,7 +321,13 @@ export function runMonotonicAutofix(ctx: MonotonicFixContext): FixSummary {
               reason: gitMode !== undefined ? "dry-run preview (chmod +x & git update-index)" : "dry-run preview (chmod +x)",
             });
           } else {
-            chmodSync(scriptAbs, st.mode | 0o755);
+            const execBits =
+              (st.mode & 0o400 ? 0o100 : 0) |
+              (st.mode & 0o040 ? 0o010 : 0) |
+              (st.mode & 0o004 ? 0o001 : 0);
+            const nextMode = (st.mode & 0o7777) | (execBits || 0o100);
+            const octalMode = `0o${(nextMode & 0o777).toString(8)}`;
+            chmodSync(scriptAbs, nextMode);
             if (gitMode !== undefined) {
               try {
                 execFileSync("git", ["update-index", "--chmod=+x", repoRelPosix], {
@@ -341,7 +348,10 @@ export function runMonotonicAutofix(ctx: MonotonicFixContext): FixSummary {
               ruleId: "scripts/executable-hygiene",
               autofixClass: "unsafe",
               applied: true,
-              reason: gitMode !== undefined ? "set executable bit (0o755 + git index 100755)" : "set executable bit (0o755)",
+              reason:
+                gitMode !== undefined
+                  ? `set executable bit (${octalMode} + git index 100755)`
+                  : `set executable bit (${octalMode})`,
             });
           }
         }

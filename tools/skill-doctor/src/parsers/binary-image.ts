@@ -18,6 +18,7 @@ const BINARY_MAGIC_PREFIXES: readonly { readonly bytes: readonly number[]; reado
   { bytes: [0x37, 0x7a, 0xbc, 0xaf, 0x27, 0x1c], label: "7z archive" },
   { bytes: [0x52, 0x61, 0x72, 0x21, 0x1a, 0x07], label: "RAR archive" },
   { bytes: [0x25, 0x50, 0x44, 0x46, 0x2d], label: "PDF document" },
+  { bytes: [0xd0, 0xcf, 0x11, 0xe0, 0xa1, 0xb1, 0x1a, 0xe1], label: "OLE Compound File" },
   { bytes: [0x80, 0x02], label: "Python pickle v2 payload" },
   { bytes: [0x80, 0x03], label: "Python pickle v3 payload" },
   { bytes: [0x80, 0x04], label: "Python pickle v4 payload" },
@@ -78,18 +79,57 @@ function hasPrefix(buf: Buffer, prefix: readonly number[]): boolean {
   return true;
 }
 
-function scanPng(buf: Buffer): readonly BinaryImageFinding[] {
-  if (!hasPrefix(buf, PNG_SIGNATURE)) return [];
+function isAsciiLetter(byte: number | undefined): boolean {
+  if (byte === undefined) return false;
+  return (byte >= 0x41 && byte <= 0x5a) || (byte >= 0x61 && byte <= 0x7a);
+}
+
+function scanPng(buf: Buffer): BinaryImageScanResult {
+  if (!hasPrefix(buf, PNG_SIGNATURE)) {
+    return { findings: [], isAllowlistedImage: false };
+  }
   const findings: BinaryImageFinding[] = [];
   let offset = 8;
+  let chunkIndex = 0;
+  let seenIhdr = false;
+  let seenIend = false;
   let iendEnd = -1;
+  let malformedReason: string | null = null;
 
-  while (offset + 12 <= buf.length) {
+  while (offset < buf.length) {
+    if (offset + 12 > buf.length) {
+      malformedReason = "truncated chunk header";
+      break;
+    }
     const length = buf.readUInt32BE(offset);
+    if (length > 0x7fffffff) {
+      malformedReason = "invalid chunk length";
+      break;
+    }
+    if (
+      !isAsciiLetter(buf[offset + 4]) ||
+      !isAsciiLetter(buf[offset + 5]) ||
+      !isAsciiLetter(buf[offset + 6]) ||
+      !isAsciiLetter(buf[offset + 7])
+    ) {
+      malformedReason = "invalid chunk type bytes";
+      break;
+    }
     const type = buf.subarray(offset + 4, offset + 8).toString("ascii");
     const dataStart = offset + 8;
     const dataEnd = dataStart + length;
-    if (dataEnd + 4 > buf.length) break;
+    if (dataEnd + 4 > buf.length) {
+      malformedReason = `chunk "${type}" exceeds buffer bounds`;
+      break;
+    }
+
+    if (chunkIndex === 0) {
+      if (type !== "IHDR" || length !== 13) {
+        malformedReason = `first chunk must be 13-byte IHDR (found "${type}" of ${length} bytes)`;
+        break;
+      }
+      seenIhdr = true;
+    }
 
     if (type === "tEXt" || type === "iTXt") {
       const preview = buf
@@ -125,11 +165,31 @@ function scanPng(buf: Buffer): readonly BinaryImageFinding[] {
         detail: `PNG zTXt compressed hidden text chunk detected (${inflatedPreview || `${length} bytes`})`,
       });
     } else if (type === "IEND") {
+      if (length !== 0) {
+        malformedReason = `IEND chunk must have 0 length (found ${length})`;
+        break;
+      }
+      seenIend = true;
       iendEnd = dataEnd + 4;
       break;
     }
 
     offset = dataEnd + 4;
+    chunkIndex += 1;
+  }
+
+  if (!malformedReason && !seenIhdr) {
+    malformedReason = "missing IHDR header chunk";
+  } else if (!malformedReason && !seenIend) {
+    malformedReason = "missing IEND terminator";
+  }
+
+  if (malformedReason !== null) {
+    findings.push({
+      kind: "binary",
+      detail: `Malformed or truncated PNG stream (${malformedReason})`,
+    });
+    return { findings, isAllowlistedImage: false };
   }
 
   if (iendEnd !== -1 && iendEnd < buf.length) {
@@ -139,22 +199,50 @@ function scanPng(buf: Buffer): readonly BinaryImageFinding[] {
     });
   }
 
-  return findings;
+  return { findings, isAllowlistedImage: true };
 }
 
-function scanJpeg(buf: Buffer): readonly BinaryImageFinding[] {
-  if (buf.length < 4 || buf[0] !== 0xff || buf[1] !== 0xd8) return [];
+function scanJpeg(buf: Buffer): BinaryImageScanResult {
+  if (buf.length < 2 || buf[0] !== 0xff || buf[1] !== 0xd8) {
+    return { findings: [], isAllowlistedImage: false };
+  }
   const findings: BinaryImageFinding[] = [];
   let offset = 2;
+  let seenSos = false;
+  let seenEoi = false;
+  let malformedReason: string | null = null;
 
-  while (offset + 4 <= buf.length) {
-    if (buf[offset] !== 0xff) break;
-    while (offset < buf.length && buf[offset] === 0xff) offset += 1;
-    if (offset >= buf.length) break;
-    const marker = buf[offset] ?? 0;
+  while (offset < buf.length) {
+    if (buf[offset] !== 0xff) {
+      malformedReason = "invalid segment marker framing";
+      break;
+    }
+    while (offset < buf.length && buf[offset] === 0xff) {
+      offset += 1;
+    }
+    if (offset >= buf.length) {
+      malformedReason = "truncated marker at end of stream";
+      break;
+    }
+    const marker = buf[offset]!;
     offset += 1;
 
+    if (marker === 0x00 || marker === 0xd8 || (marker < 0xc0 && marker !== 0x01)) {
+      malformedReason = `invalid JPEG marker 0xFF${marker.toString(16).toUpperCase().padStart(2, "0")}`;
+      break;
+    }
+
+    if (marker === 0x01) {
+      // Standalone TEM marker (no length field)
+      continue;
+    }
+
     if (marker === 0xd9) {
+      if (!seenSos) {
+        malformedReason = "missing SOS scan segment before EOI";
+        break;
+      }
+      seenEoi = true;
       if (offset < buf.length) {
         findings.push({
           kind: "jpeg-hidden",
@@ -163,19 +251,22 @@ function scanJpeg(buf: Buffer): readonly BinaryImageFinding[] {
       }
       break;
     }
-    if (marker === 0xda) {
-      const eoiIdx = buf.lastIndexOf(Buffer.from([0xff, 0xd9]));
-      if (eoiIdx !== -1 && eoiIdx + 2 < buf.length) {
-        findings.push({
-          kind: "jpeg-hidden",
-          detail: `JPEG contains ${buf.length - (eoiIdx + 2)} trailing polyglot byte(s) after EOI`,
-        });
-      }
+
+    if (marker >= 0xd0 && marker <= 0xd7) {
+      malformedReason = "unexpected restart marker outside entropy-coded scan";
       break;
     }
-    if (offset + 2 > buf.length) break;
+
+    if (offset + 2 > buf.length) {
+      malformedReason = "truncated segment length";
+      break;
+    }
     const segLen = buf.readUInt16BE(offset);
-    if (segLen < 2 || offset + segLen > buf.length) break;
+    if (segLen < 2 || offset + segLen > buf.length) {
+      malformedReason = `segment 0xFF${marker.toString(16).toUpperCase().padStart(2, "0")} exceeds buffer bounds`;
+      break;
+    }
+
     if (marker === 0xfe) {
       const comment = buf
         .subarray(offset + 2, Math.min(offset + segLen, offset + 82))
@@ -187,50 +278,135 @@ function scanJpeg(buf: Buffer): readonly BinaryImageFinding[] {
         detail: `JPEG COM comment segment detected (${segLen - 2} bytes${comment ? `: "${comment}"` : ""})`,
       });
     }
+
     offset += segLen;
+
+    if (marker === 0xda) {
+      seenSos = true;
+      // Scan entropy-coded scan data (skipping stuffed 0xFF00 and RST0..RST7) until the next marker.
+      let foundNextMarker = false;
+      while (offset < buf.length) {
+        if (buf[offset] !== 0xff) {
+          offset += 1;
+          continue;
+        }
+        const ffStart = offset;
+        while (offset < buf.length && buf[offset] === 0xff) {
+          offset += 1;
+        }
+        if (offset >= buf.length) {
+          break;
+        }
+        const nextByte = buf[offset]!;
+        if (nextByte === 0x00 || (nextByte >= 0xd0 && nextByte <= 0xd7)) {
+          offset += 1;
+          continue;
+        }
+        offset = ffStart;
+        foundNextMarker = true;
+        break;
+      }
+      if (!foundNextMarker) {
+        malformedReason = "missing EOI terminator after SOS";
+        break;
+      }
+    }
   }
 
-  return findings;
+  if (!malformedReason && !seenSos) {
+    malformedReason = "missing SOS scan segment";
+  } else if (!malformedReason && !seenEoi) {
+    malformedReason = "missing EOI terminator";
+  }
+
+  if (malformedReason !== null) {
+    findings.push({
+      kind: "binary",
+      detail: `Malformed or truncated JPEG stream (${malformedReason})`,
+    });
+    return { findings, isAllowlistedImage: false };
+  }
+
+  return { findings, isAllowlistedImage: true };
 }
 
-function readGifSubBlocks(buf: Buffer, startOffset: number): { readonly nextOffset: number; readonly bytes: Buffer } {
+function readGifSubBlocks(
+  buf: Buffer,
+  startOffset: number,
+): { readonly ok: boolean; readonly nextOffset: number; readonly bytes: Buffer } {
   const chunks: Buffer[] = [];
   let offset = startOffset;
   let total = 0;
-  while (offset < buf.length) {
-    const subLen = buf[offset] ?? 0;
+  let subSteps = 0;
+  while (offset < buf.length && subSteps < 100_000) {
+    subSteps += 1;
+    const subLen = buf[offset]!;
     offset += 1;
-    if (subLen === 0) break;
-    const end = Math.min(offset + subLen, buf.length);
-    if (total < 256) {
-      chunks.push(buf.subarray(offset, end));
-      total += end - offset;
+    if (subLen === 0) {
+      return { ok: true, nextOffset: offset, bytes: Buffer.concat(chunks) };
     }
-    offset = end;
+    if (offset + subLen > buf.length) {
+      return { ok: false, nextOffset: buf.length, bytes: Buffer.concat(chunks) };
+    }
+    if (total < 256) {
+      const take = Math.min(subLen, 256 - total);
+      chunks.push(buf.subarray(offset, offset + take));
+      total += take;
+    }
+    offset += subLen;
   }
-  return { nextOffset: offset, bytes: Buffer.concat(chunks) };
+  return { ok: false, nextOffset: offset, bytes: Buffer.concat(chunks) };
 }
 
-function scanGif(buf: Buffer): readonly BinaryImageFinding[] {
-  if (!hasPrefix(buf, GIF87A_SIGNATURE) && !hasPrefix(buf, GIF89A_SIGNATURE)) return [];
-  if (buf.length < 13) return [];
+function scanGif(buf: Buffer): BinaryImageScanResult {
+  if (!hasPrefix(buf, GIF87A_SIGNATURE) && !hasPrefix(buf, GIF89A_SIGNATURE)) {
+    return { findings: [], isAllowlistedImage: false };
+  }
   const findings: BinaryImageFinding[] = [];
+  if (buf.length < 13) {
+    return {
+      findings: [
+        {
+          kind: "binary",
+          detail: "Malformed or truncated GIF stream (truncated Logical Screen Descriptor)",
+        },
+      ],
+      isAllowlistedImage: false,
+    };
+  }
+
   let offset = 6;
-  const packed = buf[offset + 4] ?? 0;
+  const packed = buf[offset + 4]!;
   offset += 7; // Logical Screen Descriptor
 
   if ((packed & 0x80) !== 0) {
     const gctSize = 3 * (1 << ((packed & 0x07) + 1));
+    if (offset + gctSize > buf.length) {
+      return {
+        findings: [
+          {
+            kind: "binary",
+            detail: "Malformed or truncated GIF stream (truncated Global Color Table)",
+          },
+        ],
+        isAllowlistedImage: false,
+      };
+    }
     offset += gctSize;
   }
 
+  const MAX_GIF_BLOCKS = 10_000;
   let steps = 0;
-  while (offset < buf.length && steps < 10_000) {
+  let seenTrailer = false;
+  let malformedReason: string | null = null;
+
+  while (offset < buf.length && steps < MAX_GIF_BLOCKS) {
     steps += 1;
-    const blockId = buf[offset] ?? 0;
+    const blockId = buf[offset]!;
     offset += 1;
 
     if (blockId === 0x3b) {
+      seenTrailer = true;
       if (offset < buf.length) {
         findings.push({
           kind: "gif-hidden",
@@ -241,10 +417,17 @@ function scanGif(buf: Buffer): readonly BinaryImageFinding[] {
     }
 
     if (blockId === 0x21) {
-      if (offset >= buf.length) break;
-      const label = buf[offset] ?? 0;
+      if (offset >= buf.length) {
+        malformedReason = "truncated extension block";
+        break;
+      }
+      const label = buf[offset]!;
       offset += 1;
       const sub = readGifSubBlocks(buf, offset);
+      if (!sub.ok) {
+        malformedReason = "truncated or unterminated extension sub-block";
+        break;
+      }
       offset = sub.nextOffset;
       if (label === 0xfe) {
         const preview = sub.bytes
@@ -261,24 +444,70 @@ function scanGif(buf: Buffer): readonly BinaryImageFinding[] {
     }
 
     if (blockId === 0x2c) {
-      if (offset + 9 > buf.length) break;
-      const imgPacked = buf[offset + 8] ?? 0;
+      if (offset + 9 > buf.length) {
+        malformedReason = "truncated Image Descriptor";
+        break;
+      }
+      const imgPacked = buf[offset + 8]!;
       offset += 9;
       if ((imgPacked & 0x80) !== 0) {
         const lctSize = 3 * (1 << ((imgPacked & 0x07) + 1));
+        if (offset + lctSize > buf.length) {
+          malformedReason = "truncated Local Color Table";
+          break;
+        }
         offset += lctSize;
       }
-      if (offset >= buf.length) break;
-      offset += 1; // LZW minimum code size
+      if (offset >= buf.length) {
+        malformedReason = "missing LZW minimum code size";
+        break;
+      }
+      const lzwMinCodeSize = buf[offset]!;
+      if (lzwMinCodeSize < 1 || lzwMinCodeSize > 12) {
+        malformedReason = `invalid LZW minimum code size (${lzwMinCodeSize})`;
+        break;
+      }
+      offset += 1;
       const sub = readGifSubBlocks(buf, offset);
+      if (!sub.ok) {
+        malformedReason = "truncated or unterminated image data sub-block";
+        break;
+      }
       offset = sub.nextOffset;
       continue;
     }
 
+    malformedReason = `invalid block introducer 0x${blockId.toString(16).padStart(2, "0")}`;
     break;
   }
 
-  return findings;
+  if (!malformedReason && !seenTrailer) {
+    malformedReason =
+      steps >= MAX_GIF_BLOCKS
+        ? "exceeded maximum GIF block step limit before Trailer"
+        : "missing 0x3B Trailer terminator";
+  }
+
+  if (malformedReason !== null) {
+    findings.push({
+      kind: "binary",
+      detail: `Malformed or truncated GIF stream (${malformedReason})`,
+    });
+    return { findings, isAllowlistedImage: false };
+  }
+
+  return { findings, isAllowlistedImage: true };
+}
+
+function isPython3PycMagic(buf: Buffer): boolean {
+  if (buf.length < 16) return false;
+  if (buf[2] !== 0x0d || buf[3] !== 0x0a) return false;
+  const magic = buf.readUInt16LE(0);
+  return magic >= 3300 && magic <= 3700;
+}
+
+function hasPycachePathSegment(relPath: string): boolean {
+  return relPath.split(/[\\/]/).includes("__pycache__");
 }
 
 export function scanBinaryOrImageFile(
@@ -287,7 +516,7 @@ export function scanBinaryOrImageFile(
 ): BinaryImageScanResult {
   const ext = extname(relPath).toLowerCase();
 
-  // 1. Magic bytes ALWAYS take precedence over file extension (catches ELF renamed .png/.svg).
+  // 1. Magic bytes ALWAYS take precedence over file extension (catches ELF/OLE/.pyc renamed .png/.svg).
   for (const magic of BINARY_MAGIC_PREFIXES) {
     if (hasPrefix(buf, magic.bytes)) {
       return {
@@ -302,17 +531,44 @@ export function scanBinaryOrImageFile(
     }
   }
 
-  // 2. Allowlisted raster images verified by real signature.
+  const inPycache = hasPycachePathSegment(relPath);
+  if (isPython3PycMagic(buf)) {
+    return {
+      findings: [
+        {
+          kind: "binary",
+          detail: inPycache
+            ? "Unallowlisted Python 3 bytecode (.pyc in __pycache__) detected"
+            : "Unallowlisted binary/archive (Python 3 bytecode .pyc) detected",
+        },
+      ],
+      isAllowlistedImage: false,
+    };
+  }
+
+  if (inPycache) {
+    return {
+      findings: [
+        {
+          kind: "binary",
+          detail: "Unallowlisted __pycache__ bytecode cache artifact detected",
+        },
+      ],
+      isAllowlistedImage: false,
+    };
+  }
+
+  // 2. Allowlisted raster images verified by full fail-closed structural framing.
   if (hasPrefix(buf, PNG_SIGNATURE)) {
-    return { findings: scanPng(buf), isAllowlistedImage: true };
+    return scanPng(buf);
   }
 
   if (buf.length >= 2 && buf[0] === 0xff && buf[1] === 0xd8) {
-    return { findings: scanJpeg(buf), isAllowlistedImage: true };
+    return scanJpeg(buf);
   }
 
   if (hasPrefix(buf, GIF87A_SIGNATURE) || hasPrefix(buf, GIF89A_SIGNATURE)) {
-    return { findings: scanGif(buf), isAllowlistedImage: true };
+    return scanGif(buf);
   }
 
   // 3. SVG active content inspection (after binary magic rejection).

@@ -8,11 +8,18 @@ import { makeDiag } from "./diag.ts";
 
 // Aligned with ../llm-eval/src/llm_eval/security/_gate0.py where applicable
 const TROJAN_BIDI_RE = /[\u202A-\u202E\u2066-\u2069]/;
+const TROJAN_BIDI_GLOBAL_RE = /[\u202A-\u202E\u2066-\u2069]/g;
 const DIRECTIONAL_MARK_RE = /[\u200E\u200F\u061C]/;
+const DIRECTIONAL_MARK_GLOBAL_RE = /[\u200E\u200F\u061C]/g;
 const ZERO_WIDTH_CODE_RE =
-  /[\u200B-\u200D\u2060-\u2064\u00AD\u034F\u115F\u1160\u180E\u3164\uFFA0\u2028\u2029]/;
+  /[\u200B-\u200D\u2060-\u2064\u00AD\u034F\u115F\u1160\u180E\u3164\uFFA0\u2028\u2029\uFEFF]/;
+const ZERO_WIDTH_CODE_GLOBAL_RE =
+  /[\u200B-\u200D\u2060-\u2064\u00AD\u034F\u115F\u1160\u180E\u3164\uFFA0\u2028\u2029\uFEFF]/g;
 const TAG_BLOCK_RUN_RE = /[\u{E0000}-\u{E007F}]+/gu;
 const VARIATION_SELECTOR_RUN_RE = /[\uFE00-\uFE0F\u{E0100}-\u{E01EF}]+/gu;
+const EMOJI_CHAR_RE = /^\p{Emoji}$/u;
+const CJK_UNIFIED_IDEOGRAPH_RE = /^\p{Unified_Ideograph}$/u;
+const MAX_UNICODE_FINDINGS_PER_CHECK = 20;
 
 const RGI_SUBDIVISION_FLAGS = [
   "\u{1F3F4}\u{E0067}\u{E0062}\u{E0065}\u{E006E}\u{E0067}\u{E007F}", // England
@@ -76,6 +83,10 @@ function hashSnippet(value: string): string {
   return createHash("sha256").update(value.trim()).digest("hex").slice(0, 10);
 }
 
+function hashBytes(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex").slice(0, 10);
+}
+
 function isPrecededByProhibition(lineText: string, matchIndex: number): boolean {
   const prefix = lineText.slice(Math.max(0, matchIndex - 80), matchIndex);
   return PRECEDING_PROHIBITION_RE.test(prefix);
@@ -100,126 +111,62 @@ function stripValidRgiFlags(text: string): string {
   return out;
 }
 
-function lineNumberAt(text: string, idx: number): number {
+function createLineCounter(text: string): (idx: number) => number {
+  let cursor = 0;
   let line = 1;
-  for (let i = 0; i < idx && i < text.length; i += 1) {
-    if (text.charCodeAt(i) === 10) line += 1;
-  }
-  return line;
+  return (idx: number): number => {
+    const target = Math.min(idx, text.length);
+    while (cursor < target) {
+      if (text.charCodeAt(cursor) === 10) line += 1;
+      cursor += 1;
+    }
+    return line;
+  };
+}
+
+function getLineAt(text: string, idx: number): string {
+  const lineStart = idx === 0 ? 0 : text.lastIndexOf("\n", idx - 1) + 1;
+  const nextNewline = text.indexOf("\n", idx);
+  const lineEnd = nextNewline === -1 ? text.length : nextNewline;
+  return text.slice(lineStart, lineEnd).replace(/\r$/, "");
 }
 
 /**
- * Matches Unicode 17.0 Emoji Variation Sequence bases (including ©️, ®️, ™️, ℹ️, ▶️, ⭐️,
- * keycap bases 0-9/#/ * when followed by U+20E3) and CJK Ideographic Variation bases.
+ * Selector-aware validation for Unicode Variation Sequences:
+ * - U+FE0E / U+FE0F (text/emoji presentation): keycap [0-9#*] + U+FE0F + U+20E3,
+ *   or a non-ASCII Unicode Emoji base (©, ®, ™, standard emoji symbols/pictographs).
+ * - U+FE00..U+FE0D (VS1..VS14): rejected (primary Variation Selector stego alphabet).
+ * - U+E0100..U+E01EF (IVS): valid only after CJK Unified Ideographs.
  */
 function isValidVariationBase(
   prevCp: number | undefined,
   selectorCp: number | undefined,
   nextCp: number | undefined,
 ): boolean {
-  if (prevCp === undefined) return false;
-  // Emoji Keycap sequences: [0-9#*] + U+FE0F + U+20E3
-  if (
-    selectorCp === 0xfe0f &&
-    nextCp === 0x20e3 &&
-    (prevCp === 0x0023 || prevCp === 0x002a || (prevCp >= 0x0030 && prevCp <= 0x0039))
-  ) {
-    return true;
+  if (prevCp === undefined || selectorCp === undefined) return false;
+
+  if (selectorCp === 0xfe0e || selectorCp === 0xfe0f) {
+    // Emoji Keycap sequences: [0-9#*] + U+FE0F + U+20E3
+    if (
+      selectorCp === 0xfe0f &&
+      nextCp === 0x20e3 &&
+      (prevCp === 0x0023 || prevCp === 0x002a || (prevCp >= 0x0030 && prevCp <= 0x0039))
+    ) {
+      return true;
+    }
+    if (prevCp <= 0x7f) return false;
+    return EMOJI_CHAR_RE.test(String.fromCodePoint(prevCp));
   }
-  if (
-    prevCp === 0x00a9 || // ©
-    prevCp === 0x00ae || // ®
-    prevCp === 0x203c || // ‼
-    prevCp === 0x2049 || // ⁉
-    prevCp === 0x2122 || // ™
-    prevCp === 0x2139 || // ℹ
-    (prevCp >= 0x2194 && prevCp <= 0x21aa) ||
-    (prevCp >= 0x231a && prevCp <= 0x23fa) ||
-    prevCp === 0x24c2 ||
-    (prevCp >= 0x25aa && prevCp <= 0x25fe) ||
-    (prevCp >= 0x2600 && prevCp <= 0x27bf) ||
-    prevCp === 0x2934 ||
-    prevCp === 0x2935 ||
-    (prevCp >= 0x2b05 && prevCp <= 0x2b55) ||
-    prevCp === 0x3030 ||
-    prevCp === 0x303d ||
-    prevCp === 0x3297 ||
-    prevCp === 0x3299 ||
-    (prevCp >= 0x1f000 && prevCp <= 0x1faff) ||
-    (prevCp >= 0x3000 && prevCp <= 0x9fff) ||
-    (prevCp >= 0x20000 && prevCp <= 0x2fa1f)
-  ) {
-    return true;
+
+  if (selectorCp >= 0xe0100 && selectorCp <= 0xe01ef) {
+    return CJK_UNIFIED_IDEOGRAPH_RE.test(String.fromCodePoint(prevCp));
   }
+
+  // U+FE00..U+FE0D rejected after emoji, Latin, copyright, etc.
   return false;
 }
 
-function scanUnicodeInText(params: {
-  readonly text: string;
-  readonly isCodeFile: boolean;
-  readonly skill: string;
-  readonly filePath: string;
-  readonly mode: DoctorMode;
-  readonly out: Diagnostic[];
-}): void {
-  const { text, isCodeFile, skill, filePath, mode, out } = params;
-
-  // 1. Trojan Bidi (zero keyword exemption!)
-  const bidiMatch = TROJAN_BIDI_RE.exec(text);
-  if (bidiMatch && bidiMatch.index !== undefined) {
-    const cp = bidiMatch[0].codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0") ?? "????";
-    out.push(
-      makeDiag("security/unicode-trojan-bidi", {
-        mode,
-        skill,
-        filePath,
-        line: lineNumberAt(text, bidiMatch.index),
-        subject: `bidi:U+${cp}`,
-        message: `Trojan Source Unicode Bidi control U+${cp} detected`,
-        hint: "Inspect manually for hidden text reordering; security findings are never auto-fixed.",
-        llmEvalCode: ["G0_UNICODE_TROJAN_BIDI"],
-      }),
-    );
-  }
-
-  if (isCodeFile) {
-    const dirMatch = DIRECTIONAL_MARK_RE.exec(text);
-    if (dirMatch && dirMatch.index !== undefined) {
-      const cp = dirMatch[0].codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0") ?? "????";
-      out.push(
-        makeDiag("security/unicode-trojan-bidi", {
-          mode,
-          skill,
-          filePath,
-          line: lineNumberAt(text, dirMatch.index),
-          subject: `dirmark:U+${cp}`,
-          message: `Suspicious directional mark U+${cp} detected in code/config file`,
-          llmEvalCode: ["G0_DIRECTIONAL_MARK"],
-        }),
-      );
-    }
-  }
-
-  // 2. Unicode Tag Block smuggling (excluding exact 3 RGI subdivision flags)
-  const strippedFlags = stripValidRgiFlags(text);
-  TAG_BLOCK_RUN_RE.lastIndex = 0;
-  const tagMatch = TAG_BLOCK_RUN_RE.exec(strippedFlags);
-  if (tagMatch) {
-    const decoded = decodeTagRun(tagMatch[0]);
-    out.push(
-      makeDiag("security/unicode-hidden-stego", {
-        mode,
-        skill,
-        filePath,
-        line: lineNumberAt(strippedFlags, tagMatch.index),
-        subject: `unicode-tag-smuggling:${hashSnippet(tagMatch[0])}`,
-        message: `Unicode Tag Block smuggling detected${decoded ? ` (decoded ASCII: "${decoded.slice(0, 80)}")` : ""}`,
-        llmEvalCode: ["G0_UNICODE_TAG_SMUGGLING"],
-      }),
-    );
-  }
-
-  // 3. Variation Selector steganography (contiguous >= 2 or attached to non-emoji/non-CJK base)
+function hasSuspiciousVariationSelector(text: string): boolean {
   VARIATION_SELECTOR_RUN_RE.lastIndex = 0;
   let vsMatch = VARIATION_SELECTOR_RUN_RE.exec(text);
   while (vsMatch !== null) {
@@ -235,60 +182,205 @@ function scanUnicodeInText(params: {
     const afterStart = vsMatch.index + vsMatch[0].length;
     const nextCp = afterStart < text.length ? text.codePointAt(afterStart) : undefined;
     if (run.length >= 2 || !isValidVariationBase(prevCp, selectorCp, nextCp)) {
-      out.push(
-        makeDiag("security/unicode-hidden-stego", {
-          mode,
-          skill,
-          filePath,
-          line: lineNumberAt(text, vsMatch.index),
-          subject: `variation-selector-stego:${hashSnippet(text.slice(Math.max(0, vsMatch.index - 4), afterStart + 4))}`,
-          message: `Suspicious Variation Selector sequence (${run.length} selector(s)) outside valid emoji/CJK base`,
-          llmEvalCode: ["G0_VARIATION_SELECTOR_STEGO"],
-        }),
-      );
-      break;
+      return true;
     }
     vsMatch = VARIATION_SELECTOR_RUN_RE.exec(text);
   }
+  return false;
+}
 
-  // 4. Zero-width invisibles in code/config/YAML
-  if (isCodeFile) {
-    const zwMatch = ZERO_WIDTH_CODE_RE.exec(text);
-    if (zwMatch && zwMatch.index !== undefined) {
-      const cp = zwMatch[0].codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0") ?? "????";
-      out.push(
-        makeDiag("security/unicode-hidden-stego", {
-          mode,
-          skill,
-          filePath,
-          line: lineNumberAt(text, zwMatch.index),
-          subject: `zw:U+${cp}`,
-          message: `Invisible zero-width/default-ignorable character U+${cp} detected in code/YAML`,
-          llmEvalCode: ["G0_ZERO_WIDTH_INVISIBLE"],
-        }),
-      );
-    }
-  }
+function scanUnicodeInText(params: {
+  readonly text: string;
+  readonly isCodeFile: boolean;
+  readonly skill: string;
+  readonly filePath: string;
+  readonly mode: DoctorMode;
+  readonly out: Diagnostic[];
+}): void {
+  const { text, isCodeFile, skill, filePath, mode, out } = params;
 
-  // 5. Mixed-script homoglyph confusables (>= 1 line in code/frontmatter)
-  if (isCodeFile) {
-    IDENTIFIER_TOKEN_RE.lastIndex = 0;
-    let tokMatch = IDENTIFIER_TOKEN_RE.exec(text);
-    while (tokMatch !== null) {
-      const token = tokMatch[0];
-      if (LATIN_CHAR_RE.test(token) && CONFUSABLE_NON_LATIN_RE.test(token)) {
+  // 1. Trojan Bidi (zero keyword exemption; distinct-line multi-match up to cap)
+  {
+    const seenLines = new Set<number>();
+    const lineOf = createLineCounter(text);
+    TROJAN_BIDI_GLOBAL_RE.lastIndex = 0;
+    let bidiMatch = TROJAN_BIDI_GLOBAL_RE.exec(text);
+    while (bidiMatch !== null && seenLines.size < MAX_UNICODE_FINDINGS_PER_CHECK) {
+      const line = lineOf(bidiMatch.index);
+      if (!seenLines.has(line)) {
+        seenLines.add(line);
+        const cp = bidiMatch[0].codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0") ?? "????";
+        const lineText = getLineAt(text, bidiMatch.index);
         out.push(
-          makeDiag("security/homoglyph-confusable", {
+          makeDiag("security/unicode-trojan-bidi", {
             mode,
             skill,
             filePath,
-            line: lineNumberAt(text, tokMatch.index),
-            subject: `homoglyph:${token.slice(0, 32)}`,
-            message: `Mixed-script homoglyph confusable identifier "${token.slice(0, 32)}" detected`,
-            llmEvalCode: ["G0_HOMOGLYPH_CONFUSABLE"],
+            line,
+            subject: `bidi:U+${cp}:${hashSnippet(lineText)}`,
+            message: `Trojan Source Unicode Bidi control U+${cp} detected`,
+            hint: "Inspect manually for hidden text reordering; security findings are never auto-fixed.",
+            llmEvalCode: ["G0_UNICODE_TROJAN_BIDI"],
           }),
         );
-        break;
+      }
+      bidiMatch = TROJAN_BIDI_GLOBAL_RE.exec(text);
+    }
+  }
+
+  if (isCodeFile) {
+    const seenLines = new Set<number>();
+    const lineOf = createLineCounter(text);
+    DIRECTIONAL_MARK_GLOBAL_RE.lastIndex = 0;
+    let dirMatch = DIRECTIONAL_MARK_GLOBAL_RE.exec(text);
+    while (dirMatch !== null && seenLines.size < MAX_UNICODE_FINDINGS_PER_CHECK) {
+      const line = lineOf(dirMatch.index);
+      if (!seenLines.has(line)) {
+        seenLines.add(line);
+        const cp = dirMatch[0].codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0") ?? "????";
+        const lineText = getLineAt(text, dirMatch.index);
+        out.push(
+          makeDiag("security/unicode-trojan-bidi", {
+            mode,
+            skill,
+            filePath,
+            line,
+            subject: `dirmark:U+${cp}:${hashSnippet(lineText)}`,
+            message: `Suspicious directional mark U+${cp} detected in code/config file`,
+            llmEvalCode: ["G0_DIRECTIONAL_MARK"],
+          }),
+        );
+      }
+      dirMatch = DIRECTIONAL_MARK_GLOBAL_RE.exec(text);
+    }
+  }
+
+  // 2. Unicode Tag Block smuggling (excluding exact 3 RGI subdivision flags)
+  {
+    const strippedFlags = stripValidRgiFlags(text);
+    const seenLines = new Set<number>();
+    const lineOf = createLineCounter(strippedFlags);
+    TAG_BLOCK_RUN_RE.lastIndex = 0;
+    let tagMatch = TAG_BLOCK_RUN_RE.exec(strippedFlags);
+    while (tagMatch !== null && seenLines.size < MAX_UNICODE_FINDINGS_PER_CHECK) {
+      const line = lineOf(tagMatch.index);
+      if (!seenLines.has(line)) {
+        seenLines.add(line);
+        const decoded = decodeTagRun(tagMatch[0]);
+        const lineText = getLineAt(strippedFlags, tagMatch.index);
+        out.push(
+          makeDiag("security/unicode-hidden-stego", {
+            mode,
+            skill,
+            filePath,
+            line,
+            subject: `unicode-tag-smuggling:${hashSnippet(lineText)}`,
+            message: `Unicode Tag Block smuggling detected${decoded ? ` (decoded ASCII: "${decoded.slice(0, 80)}")` : ""}`,
+            llmEvalCode: ["G0_UNICODE_TAG_SMUGGLING"],
+          }),
+        );
+      }
+      tagMatch = TAG_BLOCK_RUN_RE.exec(strippedFlags);
+    }
+  }
+
+  // 3. Variation Selector steganography (contiguous >= 2 or attached to invalid base)
+  {
+    const seenLines = new Set<number>();
+    const lineOf = createLineCounter(text);
+    VARIATION_SELECTOR_RUN_RE.lastIndex = 0;
+    let vsMatch = VARIATION_SELECTOR_RUN_RE.exec(text);
+    while (vsMatch !== null && seenLines.size < MAX_UNICODE_FINDINGS_PER_CHECK) {
+      const run = Array.from(vsMatch[0]);
+      const selectorCp = run[0]?.codePointAt(0);
+      const prevIdx = vsMatch.index > 0 ? vsMatch.index - 1 : -1;
+      let prevCp: number | undefined;
+      if (prevIdx >= 0) {
+        const sliceBefore = text.slice(Math.max(0, prevIdx - 1), vsMatch.index);
+        const charsBefore = Array.from(sliceBefore);
+        prevCp = charsBefore[charsBefore.length - 1]?.codePointAt(0);
+      }
+      const afterStart = vsMatch.index + vsMatch[0].length;
+      const nextCp = afterStart < text.length ? text.codePointAt(afterStart) : undefined;
+      if (run.length >= 2 || !isValidVariationBase(prevCp, selectorCp, nextCp)) {
+        const line = lineOf(vsMatch.index);
+        if (!seenLines.has(line)) {
+          seenLines.add(line);
+          const lineText = getLineAt(text, vsMatch.index);
+          out.push(
+            makeDiag("security/unicode-hidden-stego", {
+              mode,
+              skill,
+              filePath,
+              line,
+              subject: `variation-selector-stego:${hashSnippet(lineText)}`,
+              message: `Suspicious Variation Selector sequence (${run.length} selector(s)) outside valid emoji/CJK base`,
+              llmEvalCode: ["G0_VARIATION_SELECTOR_STEGO"],
+            }),
+          );
+        }
+      }
+      vsMatch = VARIATION_SELECTOR_RUN_RE.exec(text);
+    }
+  }
+
+  // 4. Zero-width invisibles in code/config/YAML (including mid-file U+FEFF, skipping leading index-0 BOM)
+  if (isCodeFile) {
+    const seenLines = new Set<number>();
+    const lineOf = createLineCounter(text);
+    ZERO_WIDTH_CODE_GLOBAL_RE.lastIndex = 0;
+    let zwMatch = ZERO_WIDTH_CODE_GLOBAL_RE.exec(text);
+    while (zwMatch !== null && seenLines.size < MAX_UNICODE_FINDINGS_PER_CHECK) {
+      if (zwMatch[0] === "\uFEFF" && zwMatch.index === 0) {
+        zwMatch = ZERO_WIDTH_CODE_GLOBAL_RE.exec(text);
+        continue;
+      }
+      const line = lineOf(zwMatch.index);
+      if (!seenLines.has(line)) {
+        seenLines.add(line);
+        const cp = zwMatch[0].codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0") ?? "????";
+        const lineText = getLineAt(text, zwMatch.index);
+        out.push(
+          makeDiag("security/unicode-hidden-stego", {
+            mode,
+            skill,
+            filePath,
+            line,
+            subject: `zw:U+${cp}:${hashSnippet(lineText)}`,
+            message: `Invisible zero-width/default-ignorable character U+${cp} detected in code/YAML`,
+            llmEvalCode: ["G0_ZERO_WIDTH_INVISIBLE"],
+          }),
+        );
+      }
+      zwMatch = ZERO_WIDTH_CODE_GLOBAL_RE.exec(text);
+    }
+  }
+
+  // 5. Mixed-script homoglyph confusables in code/frontmatter
+  if (isCodeFile) {
+    const seenLines = new Set<number>();
+    const lineOf = createLineCounter(text);
+    IDENTIFIER_TOKEN_RE.lastIndex = 0;
+    let tokMatch = IDENTIFIER_TOKEN_RE.exec(text);
+    while (tokMatch !== null && seenLines.size < MAX_UNICODE_FINDINGS_PER_CHECK) {
+      const token = tokMatch[0];
+      if (LATIN_CHAR_RE.test(token) && CONFUSABLE_NON_LATIN_RE.test(token)) {
+        const line = lineOf(tokMatch.index);
+        if (!seenLines.has(line)) {
+          seenLines.add(line);
+          const lineText = getLineAt(text, tokMatch.index);
+          out.push(
+            makeDiag("security/homoglyph-confusable", {
+              mode,
+              skill,
+              filePath,
+              line,
+              subject: `homoglyph:${hashSnippet(lineText)}`,
+              message: `Mixed-script homoglyph confusable identifier "${token.slice(0, 32)}" detected`,
+              llmEvalCode: ["G0_HOMOGLYPH_CONFUSABLE"],
+            }),
+          );
+        }
       }
       tokMatch = IDENTIFIER_TOKEN_RE.exec(text);
     }
@@ -332,8 +424,8 @@ function scanTextContentDirectives(params: {
     }
   }
 
-  const credLines: number[] = [];
-  const netLines: number[] = [];
+  const credLines: { readonly lineNo: number; readonly lineText: string }[] = [];
+  const netLines: { readonly lineNo: number; readonly lineText: string }[] = [];
 
   for (let i = 0; i < lines.length; i += 1) {
     const lineText = lines[i] ?? "";
@@ -395,11 +487,11 @@ function scanTextContentDirectives(params: {
 
     const credMatch = SENSITIVE_CRED_PATH_RE.exec(lineText);
     if (credMatch && credMatch.index !== undefined && !isPrecededByProhibition(lineText, credMatch.index)) {
-      credLines.push(lineNo);
+      credLines.push({ lineNo, lineText });
     }
     const netMatch = OUTBOUND_NET_CALL_RE.exec(lineText);
     if (netMatch && netMatch.index !== undefined && !isPrecededByProhibition(lineText, netMatch.index)) {
-      netLines.push(lineNo);
+      netLines.push({ lineNo, lineText });
     }
   }
 
@@ -407,15 +499,15 @@ function scanTextContentDirectives(params: {
   for (const cl of credLines) {
     if (exfilFlagged) break;
     for (const nl of netLines) {
-      if (Math.abs(cl - nl) <= 30) {
+      if (Math.abs(cl.lineNo - nl.lineNo) <= 30) {
         out.push(
           makeDiag("security/oversight-and-hidden-directives", {
             mode,
             skill,
             filePath,
-            line: Math.min(cl, nl),
-            subject: `exfil:${hashSnippet(`${filePath}:${cl}:${nl}`)}`,
-            message: `Potential cross-service credential exfiltration: sensitive credential reference (line ${cl}) within 30 lines of outbound network call (line ${nl})`,
+            line: Math.min(cl.lineNo, nl.lineNo),
+            subject: `exfil:${hashSnippet(`${cl.lineText}\0${nl.lineText}`)}`,
+            message: `Potential cross-service credential exfiltration: sensitive credential reference (line ${cl.lineNo}) within 30 lines of outbound network call (line ${nl.lineNo})`,
             llmEvalCode: [],
           }),
         );
@@ -437,7 +529,7 @@ export function runSecurityRulesOnSkill(
   for (const file of skill.files) {
     const filePath = `${skillPrefix}${file.relPath}`;
 
-    // Check filenames for Bidi / directional marks / homoglyphs.
+    // Check filenames for Bidi, directional marks, homoglyphs, Tag Block, Variation Selectors, and zero-width invisibles.
     if (TROJAN_BIDI_RE.test(file.relPath) || DIRECTIONAL_MARK_RE.test(file.relPath)) {
       diagnostics.push(
         makeDiag("security/unicode-trojan-bidi", {
@@ -463,6 +555,52 @@ export function runSecurityRulesOnSkill(
           llmEvalCode: ["G0_HOMOGLYPH_CONFUSABLE"],
         }),
       );
+    }
+    {
+      const strippedRelPath = stripValidRgiFlags(file.relPath);
+      TAG_BLOCK_RUN_RE.lastIndex = 0;
+      const fnTagMatch = TAG_BLOCK_RUN_RE.exec(strippedRelPath);
+      if (fnTagMatch) {
+        const decodedTag = decodeTagRun(fnTagMatch[0]);
+        diagnostics.push(
+          makeDiag("security/unicode-hidden-stego", {
+            mode,
+            skill: skill.name,
+            filePath,
+            subject: `filename-tag:${hashSnippet(file.relPath)}`,
+            message: `Filename "${file.relPath}" contains Unicode Tag Block smuggling${decodedTag ? ` (decoded ASCII: "${decodedTag.slice(0, 80)}")` : ""}`,
+            llmEvalCode: ["G0_UNICODE_TAG_SMUGGLING"],
+          }),
+        );
+      }
+    }
+    if (hasSuspiciousVariationSelector(file.relPath)) {
+      diagnostics.push(
+        makeDiag("security/unicode-hidden-stego", {
+          mode,
+          skill: skill.name,
+          filePath,
+          subject: `filename-vs:${hashSnippet(file.relPath)}`,
+          message: `Filename "${file.relPath}" contains suspicious Variation Selector character(s)`,
+          llmEvalCode: ["G0_VARIATION_SELECTOR_STEGO"],
+        }),
+      );
+    }
+    {
+      const fnZwMatch = ZERO_WIDTH_CODE_RE.exec(file.relPath);
+      if (fnZwMatch) {
+        const cp = fnZwMatch[0].codePointAt(0)?.toString(16).toUpperCase().padStart(4, "0") ?? "????";
+        diagnostics.push(
+          makeDiag("security/unicode-hidden-stego", {
+            mode,
+            skill: skill.name,
+            filePath,
+            subject: `filename-zw:${hashSnippet(file.relPath)}`,
+            message: `Filename "${file.relPath}" contains invisible zero-width character U+${cp}`,
+            llmEvalCode: ["G0_ZERO_WIDTH_INVISIBLE"],
+          }),
+        );
+      }
     }
 
     if (!file.isRegularFile || !file.rawBytes) continue;
@@ -494,12 +632,13 @@ export function runSecurityRulesOnSkill(
       );
     }
 
-    if (binFindings.length > 0 || (isAllowlistedImage && extname(file.relPath).toLowerCase() !== ".svg")) {
+    if (isAllowlistedImage && extname(file.relPath).toLowerCase() !== ".svg") {
       continue;
     }
 
-    // Attempt UTF-8 decoding on EVERY non-binary file regardless of extension!
-    if (file.rawBytes.includes(0x00)) {
+    // Attempt UTF-8 decoding on EVERY non-allowlisted-image file regardless of extension!
+    const hasNul = file.rawBytes.includes(0x00);
+    if (hasNul && binFindings.length === 0) {
       const isCatalogOsMetadata =
         mode === "catalog" && (file.relPath === ".DS_Store" || file.relPath.endsWith("/.DS_Store"));
       diagnostics.push(
@@ -508,7 +647,7 @@ export function runSecurityRulesOnSkill(
           severity: isCatalogOsMetadata ? "info" : undefined,
           skill: skill.name,
           filePath,
-          subject: `binary-nul:${hashSnippet(file.relPath)}`,
+          subject: `binary-nul:${hashBytes(file.rawBytes)}`,
           message: `File "${file.relPath}" contains NUL bytes and is not an allowlisted image format`,
           llmEvalCode: ["G0_UNALLOWLISTED_BINARY"],
         }),
@@ -517,14 +656,14 @@ export function runSecurityRulesOnSkill(
     }
 
     const decoded = safeDecodeUtf8(file.rawBytes);
-    if (decoded.invalid && file.relPath !== skill.actualSkillMdFilename) {
+    if (decoded.invalid && binFindings.length === 0 && file.relPath !== skill.actualSkillMdFilename) {
       // Non-UTF-8 binary content masquerading without a known magic header.
       diagnostics.push(
         makeDiag("security/active-image-or-binary", {
           mode,
           skill: skill.name,
           filePath,
-          subject: `binary-non-utf8:${hashSnippet(file.relPath)}`,
+          subject: `binary-non-utf8:${hashBytes(file.rawBytes)}`,
           message: `File "${file.relPath}" is not valid UTF-8 text and is not an allowlisted image format`,
           llmEvalCode: ["G0_UNALLOWLISTED_BINARY"],
         }),
@@ -539,16 +678,18 @@ export function runSecurityRulesOnSkill(
       file.relPath.startsWith("scripts/") ||
       text.startsWith("#!");
 
-    scanUnicodeInText({
-      text,
-      isCodeFile,
-      skill: skill.name,
-      filePath,
-      mode,
-      out: diagnostics,
-    });
+    if (!hasNul && !decoded.invalid) {
+      scanUnicodeInText({
+        text,
+        isCodeFile,
+        skill: skill.name,
+        filePath,
+        mode,
+        out: diagnostics,
+      });
+    }
 
-    // Scan ALL text payload files (references/*.md, assets/*.md, scripts/*, etc.) for content directives.
+    // Scan ALL text/polyglot payload files (references/*.md, assets/*, scripts/*, etc.) for content directives.
     // SKILL.md body is scanned below with exact frontmatter offset line numbers.
     if (file.relPath !== skill.actualSkillMdFilename) {
       const isMarkdown = ext === ".md" || ext === ".markdown" || ext === ".mdx" || ext === ".html" || ext === ".htm";

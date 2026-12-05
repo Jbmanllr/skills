@@ -25,5 +25,6 @@ export function formatGithubReport(result: DoctorResult): string {
   lines.push(
     `skill-doctor: score ${result.score}/100 across ${result.skillCount} skill(s) (${result.diagnostics.filter((d) => d.severity === "error").length} errors, ${result.diagnostics.filter((d) => d.severity === "warning").length} warnings).`,
   );
+  lines.push(`Note: ${result.staticLimitNotice}`);
   return lines.join("\n") + "\n";
 }

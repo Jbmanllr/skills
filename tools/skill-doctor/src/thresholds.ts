@@ -47,15 +47,20 @@ export const HARNESS_LIMITS = {
   minDescriptionCharsHint: 40,
   /** Default context window used for budget simulation (ourCall: 200k tokens). */
   defaultContextTokens: 200_000,
-  /** Claude Code catalog budget: 1% of context window at ~4 chars/token. */
+  /** Claude Code catalog budget: 1% of context window at ~4 chars/token, 8,000-char fallback (env-vars.md:536). */
   claudeCatalogBudgetFraction: 0.01,
-  /** Codex catalog budget: 2% of context window, 10,000-token hard cap, 8,000-char fallback. */
+  claudeCatalogFallbackChars: 8_000,
+  /** Codex catalog budget: 2% of known context window (uncapped by default), 8,000-char fallback; 10,000-token cap applies only to explicit max_context_tokens overrides. */
   codexCatalogBudgetFraction: 0.02,
   codexCatalogFallbackChars: 8_000,
   codexCatalogMaxTokens: 10_000,
   /** Antigravity aggregate customization budget (skills + subagents + workflows + MCP). */
   antigravityAggregateBudgetTokens: 20_000,
-  /** NVIDIA ACES empirical routing degradation inflection point. */
+  /** Copilot CLI v1.0.105 full-description listing cap (dated NVIDIA/SkillEvaluator probe CP-LIST-BUDGET). */
+  copilotCatalogFullDescSkills: 32,
+  /** Zed v1.31.0 aggregate skill name+description budget (50 KB). */
+  zedCatalogBudgetBytes: 51_200,
+  /** Repository heuristic (> 50 active skills) informed by ACES App. B (n=5 stress study), Skill Shadowing (2605.24050v2), and Lost in Implicit Routing (2610.18522v1). */
   acesModelInvokedSkillWarningCount: 50,
   /** Max file size read in full for Gate 0 scanning (2 MiB). */
   maxGate0ReadBytes: 2 * 1024 * 1024,
@@ -110,6 +115,9 @@ export const KNOWN_HARNESS_FRONTMATTER_KEYS: Readonly<Record<string, string>> = 
   icon: "Cursor UI extension",
   color: "Cursor UI extension",
   mode: "Cursor extension",
+  modeSlugs: "Roo Code / ZooCode extension",
+  disabled: "Harness-specific toggle extension",
+  platforms: "Harness-specific platform filter extension",
   reminder: "Cursor extension",
   is_background: "Cursor agent extension",
   version: "Invalid top-level key (place under metadata.version)",
@@ -129,4 +137,4 @@ export const RESERVED_SKILL_NAMES = new Set<string>([
 export const RESERVED_NAME_SUBSTRINGS = ["anthropic", "claude"] as const;
 
 export const STATIC_LIMIT_NOTICE =
-  "Static Gate 0 + catalog hygiene only: high scores do not prove behavioral Skill Lift (ACES) or immunity to semantic router injections (CORSA). Run behavioral evals and Gate 1/3 in ../llm-eval.";
+  "Static Gate 0 + catalog hygiene only: high scores do not prove behavioral Skill Lift (ACES) or immunity to semantic router injections (CORSA). Run behavioral evals, offline Docker Gate 1, and planned v0.2 Gate 3 in ../llm-eval.";

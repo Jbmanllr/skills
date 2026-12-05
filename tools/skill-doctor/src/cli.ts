@@ -48,7 +48,7 @@ Options:
   --context-tokens <int>         Context window tokens for catalog budget simulation (default: 200000)
   --baseline <file>              Structured baseline JSON file to suppress known non-security findings
   --write-baseline <file>        Write/merge current findings into a structured baseline JSON file
-  --allow-security-baseline      Explicit opt-in required before baselines can suppress security/* findings
+  --allow-security-baseline      Explicit opt-in required before baselines can suppress security/* and spec/file-integrity findings
   --fix                          Apply safe in-memory-verified monotonic autofixes (never touches security/*)
   --unsafe                       Allow unsafe monotonic autofixes (requires --fix)
   --dry-run                      Preview autofixes without modifying disk (requires --fix)

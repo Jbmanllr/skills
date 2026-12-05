@@ -1,6 +1,6 @@
 # Glossary
 
-Canonical terms shared across `Jbmanllr/skills` and aligned with sibling repository `../llm-eval`. Use these terms consistently in rules, docs, issues, and tests.
+Canonical terms shared across `Jbmanllr/skills` and aligned with sibling repository `../llm-eval` *(private, `pre-release`)*. Use these terms consistently in rules, docs, issues, and tests.
 
 ## Core Concepts
 
@@ -21,4 +21,4 @@ Canonical terms shared across `Jbmanllr/skills` and aligned with sibling reposit
   - `never`: Autofix forbidden (100% of `security/*` rules to preserve forensic evidence, plus description/routing edits).
 - **Monotonic Fix**: Two-phase **in-memory** fix loop that evaluates candidate artifacts globally across all active rules (including catalog rules) before writing to disk, retaining an edit only when global `(errors, warnings)` strictly decreases.
 - **Trigger Collision**: Excessive lexical or retrieval overlap between two catalog skill descriptions, measured deterministically via pairwise Jaccard similarity and Okapi BM25 self-retrieval margin.
-- **Skill Lift**: Paired behavioral improvement (`B - A`, `C - A`, `C - B`) measured across `Absent`, `Available`, and `Forced` arms. Owned exclusively by sibling `../llm-eval`; never claimed from static lint scores.
+- **Skill Lift**: Paired behavioral delta measured across `Absent` (`A`), `Available` (`B`), and `Forced` (`C`) arms — distinguishing **installation lift** (`B - A`), **content lift** (`C - A`), and the **routing gap** (`C - B`). Owned exclusively by sibling `../llm-eval` *(private, `pre-release`)*; never claimed from static lint scores.

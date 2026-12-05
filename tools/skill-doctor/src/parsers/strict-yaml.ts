@@ -131,6 +131,79 @@ function walkYamlNode(node: unknown, depth: number, stats: WalkStats): void {
   }
 }
 
+function isYamlQuoteOpenerBoundary(prevCode: number): boolean {
+  return (
+    prevCode === 10 || // \n
+    prevCode === 13 || // \r
+    prevCode === 32 || // space
+    prevCode === 9 || // tab
+    prevCode === 58 || // :
+    prevCode === 44 || // ,
+    prevCode === 91 || // [
+    prevCode === 123 || // {
+    prevCode === 45 || // -
+    prevCode === 63 // ?
+  );
+}
+
+function countFlowCollectionStarts(yamlText: string): number {
+  let count = 0;
+  let inSingle = false;
+  let inDouble = false;
+  let inComment = false;
+  for (let i = 0; i < yamlText.length; i += 1) {
+    const ch = yamlText.charCodeAt(i);
+    if (inComment) {
+      if (ch === 10 || ch === 13) inComment = false;
+      continue;
+    }
+    if (inSingle) {
+      if (ch === 39) {
+        if (yamlText.charCodeAt(i + 1) === 39) {
+          i += 1;
+        } else {
+          inSingle = false;
+        }
+      }
+      continue;
+    }
+    if (inDouble) {
+      if (ch === 92) {
+        i += 1;
+      } else if (ch === 34) {
+        inDouble = false;
+      }
+      continue;
+    }
+    if (ch === 39) {
+      if (i === 0 || isYamlQuoteOpenerBoundary(yamlText.charCodeAt(i - 1))) {
+        inSingle = true;
+      }
+      continue;
+    }
+    if (ch === 34) {
+      if (i === 0 || isYamlQuoteOpenerBoundary(yamlText.charCodeAt(i - 1))) {
+        inDouble = true;
+      }
+      continue;
+    }
+    if (ch === 35) {
+      const prev = i === 0 ? 10 : yamlText.charCodeAt(i - 1);
+      if (prev === 10 || prev === 13 || prev === 32 || prev === 9) {
+        inComment = true;
+      }
+      continue;
+    }
+    if (ch === 91 || ch === 123) {
+      count += 1;
+      if (count > YAML_LIMITS.maxNodes) {
+        return count;
+      }
+    }
+  }
+  return count;
+}
+
 export function parseStrictYamlDocument(
   yamlText: string,
   baseLine = 1,
@@ -158,6 +231,18 @@ export function parseStrictYamlDocument(
       errors.push(`Tab indentation is forbidden in strict YAML (line ${baseLine + i})`);
       break;
     }
+  }
+
+  if (countFlowCollectionStarts(yamlText) > YAML_LIMITS.maxNodes) {
+    return {
+      ok: false,
+      data: null,
+      rawScalarMap,
+      keyLines,
+      errors: [
+        `YAML frontmatter exceeds maximum flow-collection limit (${YAML_LIMITS.maxNodes})`,
+      ],
+    };
   }
 
   const doc = parseDocument(yamlText, {

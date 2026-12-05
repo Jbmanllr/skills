@@ -86,7 +86,7 @@ export function checkDocsSync(repoRoot: string): { readonly ok: boolean; readonl
   if (!existsSync(rulesPath)) {
     errors.push("docs/RULES.md is missing (run `npm run docs:sync`)");
   } else {
-    const actual = readFileSync(rulesPath, "utf8");
+    const actual = readFileSync(rulesPath, "utf8").replace(/\r\n/g, "\n");
     if (actual !== expectedRules) {
       errors.push("docs/RULES.md is out of sync with tools/skill-doctor/src/rules/registry.ts (run `npm run docs:sync`)");
     }

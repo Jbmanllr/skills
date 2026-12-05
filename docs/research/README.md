@@ -1,0 +1,99 @@
+# Skill Authoring Research Archive
+
+- **Status:** Active Reference (`pre-release`)
+- **Last Verified:** `2026-12-05`
+- **Language:** English
+- **Scope:** Primary-source foundational research backing [`Jbmanllr/skills`](https://github.com/Jbmanllr/skills) and `@jbmanllr/skill-doctor` — covering skill authoring methodologies, cross-harness portability limits, static linting and catalog health, Gate 0 security and supply-chain integrity, and the light-coupling boundary with sibling repository `Jbmanllr/llm-eval` *(private, `pre-release`)*.
+
+---
+
+## Table of Contents
+
+- [1. Where to Start (Task-Oriented Entry Point)](#1-where-to-start-task-oriented-entry-point)
+- [2. Master Thematic Dossiers (Single-Owner Architecture)](#2-master-thematic-dossiers-single-owner-architecture)
+- [3. Repository Boundary: `Jbmanllr/skills` vs. `Jbmanllr/llm-eval`](#3-repository-boundary-jbmanllrskills-vs-jbmanllrllm-eval)
+- [4. Known Research-vs-Code Gaps (`@jbmanllr/skill-doctor@0.1.0`)](#4-known-research-vs-code-gaps-jbmanllrskill-doctor010)
+- [5. Research Standards & Maintenance Policy](#5-research-standards--maintenance-policy)
+- [6. Relationship to Canonical Repository Documents](#6-relationship-to-canonical-repository-documents)
+
+---
+
+## 1. Where to Start (Task-Oriented Entry Point)
+
+Pick the single owning dossier that matches your task instead of loading the entire archive:
+
+| If you are… | Start here (Single Owner) | Then consult (Binding Repo Contract) |
+| --- | --- | --- |
+| **Authoring or refactoring a skill** and want the empirical basis behind the 4-gesture workflow, RED Gate, pressure-testing, progressive disclosure, or whole-workflow spot-checks | [01 — Authoring Methods & Empirical Evidence](./01-authoring-methods-and-empirical-evidence.md) | [`CONTRIBUTING.md`](../../CONTRIBUTING.md), [`skills/author-skill/SKILL.md`](../../skills/author-skill/SKILL.md) |
+| **Debugging a harness quirk, limit, or standard** (Antigravity `24 KB` / depth `1`, Claude Code `1%` / `8,000` fallback / `1,536` chars / `$N`, Codex `1,024` / `8 KB` / symlinks, Copilot UTF-16, OpenClaw/Hermes/Zed/`pi`, MCP `SEP-2640`, Agent Plugins `1.0.0`, or why dialect maps & vendor manifests are out of scope) | [02 — Cross-Harness Portability & Runtime Limits](./02-cross-harness-portability-and-limits.md) | [`.out-of-scope/harness-dialect-maps.md`](../../.out-of-scope/harness-dialect-maps.md), [`.out-of-scope/vendor-plugin-manifests.md`](../../.out-of-scope/vendor-plugin-manifests.md) |
+| **Adding or auditing a `skill-doctor` rule**, diagnosing catalog budget pressure, or checking BM25/Jaccard trigger collisions and routing degradation at scale | [03 — Static Linting, Smells & Catalog Health](./03-static-linting-smells-and-catalog-health.md) | [`docs/HOW-TO-WRITE-A-RULE.md`](../HOW-TO-WRITE-A-RULE.md), [`docs/RULES.md`](../RULES.md) |
+| **Reviewing Gate 0 security, supply-chain threats, registries, provenance, or CI hardening** (USENIX Security '26, CORSA, *PyCache Trap*, *Cloak and Detonate*, Unicode Bidi/stego, binary polyglots, `npx skills`, `ToolHive`, NVIDIA Agent Package Spec, `microsoft/apm`, SARIF) | [04 — Security Gate 0 & Supply Chain](./04-security-gate0-and-supply-chain.md) | [`SECURITY.md`](../../SECURITY.md), [`docs/adr/0001-skill-doctor-architecture-and-rule-unification.md`](../adr/0001-skill-doctor-architecture-and-rule-unification.md) |
+| **Deciding whether a skill needs formal behavioral evaluation**, comparing `waza` / `promptfoo` / `skill-up` / `llm-eval`, or evaluating trace-grounded optimizers (`SkillOpt`, `SkillRevise`, `SkillDAG`, `darwin-skill`) | [05 — Authoring–Eval Boundary & Evolution](./05-authoring-eval-boundary-and-evolution.md) | [`skills/author-skill/references/llm-eval-handoff.md`](../../skills/author-skill/references/llm-eval-handoff.md), [`.out-of-scope/behavioral-llm-evals.md`](../../.out-of-scope/behavioral-llm-evals.md) |
+
+---
+
+## 2. Master Thematic Dossiers (Single-Owner Architecture)
+
+Each study, harness specification, and tool benchmark has **one canonical owning dossier** below; other dossiers cross-link rather than copy-paste statistics. Every dossier separates verified primary facts, empirical findings (with sample sizes, CIs, and venue status), repository decisions, and explicit `[Unverified]` gaps.
+
+| # | Dossier | Exclusive Domain Ownership | Bound Repo Artifacts |
+| --- | --- | --- | --- |
+| **01** | [01-authoring-methods-and-empirical-evidence.md](./01-authoring-methods-and-empirical-evidence.md) | First-party creators (`anthropics/skills`, `openai/codex`, `agentskills/skills-ref`, `vercel-labs/skills`, `gemini-cli`, Cursor/Grok Build, `gh skill`), community methods (`writing-for-agents`, `obra/superpowers`, `SkillForge` v6, `pstack/create-verification-skill`), specialized generators (`@asnd/skill-creator`, `Skill_Seekers`, `spec2skill`, `skillship`, `Resource2Skill`), and empirical authoring studies (`SkillsBench` v1–v4 [NeurIPS '26 poster] + audit `2611.33943v2`, `ETH Zurich` [MemAgents @ ICLR '26] vs Vercel `N=19`, `AgentIF` [NeurIPS '25], `IFScale`, `Availability to Utility`, `SkillJuror`, negative-constraint studies, `From Registry to Repository`). | [`AGENTS.md`](../../AGENTS.md), [`CONTRIBUTING.md`](../../CONTRIBUTING.md), [`skills/author-skill/`](../../skills/author-skill/SKILL.md) |
+| **02** | [02-cross-harness-portability-and-limits.md](./02-cross-harness-portability-and-limits.md) | Cross-harness matrix across `agentskills.io` and **16+ coding-agent harnesses** (Antigravity, Claude Code / `claude.ai` / Skills API, Codex CLI, GitHub Copilot, Gemini CLI [Enterprise Code Assist], Cursor → Grok Build, Windsurf → Devin Local, Zed, OpenCode, OpenHands, Cline, ZooCode/ex-Roo, Goose, OpenClaw, Hermes, `pi`), **MCP `SEP-2640`**, **Agent Plugins Spec `1.0.0`/`1.1.0`**, instruction-file drift (`2611.02383`), frontmatter/prose/symlink/depth traps, and the Open 5-Key Core + Capability-Neutral Prose contract. | [`CONTRIBUTING.md`](../../CONTRIBUTING.md), [`.out-of-scope/harness-dialect-maps.md`](../../.out-of-scope/harness-dialect-maps.md), [`.out-of-scope/vendor-plugin-manifests.md`](../../.out-of-scope/vendor-plugin-manifests.md), `portability/*` rules |
+| **03** | [03-static-linting-smells-and-catalog-health.md](./03-static-linting-smells-and-catalog-health.md) | First-party validator gaps; source-verified capability inventory of **16 open-source linters** (`google/skills_lint.dart`, `google/skill-reach`, `agent-sh/agnix`, `NVIDIA/SkillEvaluator` Tier 1, `agent-ecosystem/skill-validator`, `stbenjam/skillsaw` [122/123 rules], `SkillForge`, `xigua-wang/skill-doctor`, `thedaviddias/skill-check`, `skillland-io/skill-validator`, `mahiepit/SkillLint`, `retif/claudecode-linter`, `ctxlint`, `skill-tools`, `skillcheck`, `studiomeyer-io/skilldoctor`); UCI 26 smells, `138K` corpus (`2608.08453`), `SkillBloat`; catalog routing & saturation science (`ACES` `n=5` stress / `n=62` correlation, *Lost in Implicit Routing*, *Skill Shadowing*, *One Skill Too Many*, *SkillRouter*, *SkillSeek* [AACL-IJCNLP '26]); and `@jbmanllr/skill-doctor` rule-engineering architecture. | [`docs/adr/0001-skill-doctor-architecture-and-rule-unification.md`](../adr/0001-skill-doctor-architecture-and-rule-unification.md), [`docs/RULES.md`](../RULES.md), [`docs/HOW-TO-WRITE-A-RULE.md`](../HOW-TO-WRITE-A-RULE.md), [`skills/skill-audit/`](../../skills/skill-audit/SKILL.md) |
+| **04** | [04-security-gate0-and-supply-chain.md](./04-security-gate0-and-supply-chain.md) | Threat model & empirical security literature (**USENIX Security '26** `2602.06547v4`, early-2026 baselines `2601.10338` / Snyk *ToxicSkills* / *Skill-Inject* / *MCPTox*, CORSA, oversight weakening, capability under-declaration, script vulnerabilities, hub detectors, *PyCache Trap*, *Cloak and Detonate*, *SkillsMetric*, AIWild@NeurIPS '26, APSEC '26) + cross-OS *SkillBridge* [ICSE '27] + verified advisories (`GHSA-pq7j-f95f-qfcv`, `vercel-labs/skills#2589`, Convex `#64`, ClawHavoc); Gate 0 parser defenses & **known code gaps**; offline scanners; Gate 0 vs Gate 1 (`--network=none`) vs planned v0.2 Gate 3; packaging, registries & provenance (`npx skills`, `ToolHive`, NVIDIA Agent Package Spec / OMS, `microsoft/apm`, `gh skill`, `ClawHub`, `rulesync`, CI hardening). | [`SECURITY.md`](../../SECURITY.md), [`docs/adr/0001-skill-doctor-architecture-and-rule-unification.md`](../adr/0001-skill-doctor-architecture-and-rule-unification.md), [`.github/workflows/validate.yml`](../../.github/workflows/validate.yml), `security/*` rules |
+| **05** | [05-authoring-eval-boundary-and-evolution.md](./05-authoring-eval-boundary-and-evolution.md) | Strict decoupling rationale between `Jbmanllr/skills` and `Jbmanllr/llm-eval`; 4-rung escalation ladder; behavioral skill-evaluation landscape (`Jbmanllr/llm-eval`, **`microsoft/waza` `v0.42.2`**, `promptfoo`, `alibaba/skill-up` [5 engines], `NVIDIA/SkillEvaluator` Tier 3, `ai-evals-course/evals-skills`, `claude plugin eval`, `SkillBuffBench v2`, OpenAI `eval-skills`); code-first grading (`2611.14581v1`); trace-grounded evolution (**SkillDAG** [EMNLP '26], `SkillOpt`/`AgentOpt`, `SkillRevise` [EMNLP '26], `darwin-skill`, `GEPA`, `EvoSkill`, `cap-evolve`, `2611.25534`); statistical limits (`JetBrains`, `2611.40028v1`); and handoff pointer to `llm-eval-handoff.md`. | [`skills/author-skill/references/llm-eval-handoff.md`](../../skills/author-skill/references/llm-eval-handoff.md), [`.out-of-scope/behavioral-llm-evals.md`](../../.out-of-scope/behavioral-llm-evals.md) |
+
+---
+
+## 3. Repository Boundary: `Jbmanllr/skills` vs. `Jbmanllr/llm-eval`
+
+This archive intentionally avoids duplicating behavioral evaluation infrastructure or statistical methodology owned by the private sibling repository `Jbmanllr/llm-eval` *(currently `pre-release` on `feat/v0.1-core`)*:
+
+| Topic | Owned by `Jbmanllr/skills/docs/research/` (Here) | Owned by `Jbmanllr/llm-eval` (`docs/research/`, private sibling) |
+| --- | --- | --- |
+| Skill authoring methods, creators, generators & empirical laws | **Yes** ([Dossier 01](./01-authoring-methods-and-empirical-evidence.md)) | Referenced only |
+| Cross-harness portability limits, frontmatter, prose & discovery | **Yes** ([Dossier 02](./02-cross-harness-portability-and-limits.md)) | Harness automation & transcript drivers (`docs/research/cross-harness-surfaces.md`) |
+| Static linting, smells, catalog budgets & BM25/Jaccard collisions | **Yes** ([Dossier 03](./03-static-linting-smells-and-catalog-health.md)) | Minimal pre-flight staging invariants (`docs/specs/04-skills-triggering-harnesses-and-holdouts.md`) |
+| Gate 0 static security, packaging, registries & CI hardening | **Yes** ([Dossier 04](./04-security-gate0-and-supply-chain.md)) | Offline Docker Gate 1 (`--network=none`) & planned v0.2 Gate 3 (`docs/research/security-gate-scanners.md`, `docs/specs/06-ci-security-governance-and-release.md`) |
+| Authoring-to-eval escalation ladder & CLI handoff contract | **Yes** ([Dossier 05](./05-authoring-eval-boundary-and-evolution.md)) | Inspect AI runtime, `genai-prices`, CR2/Satterthwaite/Bradley-Terry stats, sealed holdouts (`docs/research/2026-12-04-llm-skill-eval-landscape.md`, `inspect-ai-and-genai-prices.md`, `permissive-stats-libraries.md`) |
+
+---
+
+## 4. Known Research-vs-Code Gaps (`@jbmanllr/skill-doctor@0.1.0`)
+
+To prevent readers from mistaking design intent for verified runtime guarantees, the following checked-in implementation discrepancies were verified against `tools/skill-doctor/src/` on `2026-12-05` and remain open for dedicated follow-up code PRs:
+
+1. **Image parser fail-open path (`tools/skill-doctor/src/parsers/binary-image.ts` + `rules/security.ts:497`):** Malformed PNG chunks or truncated GIF streams currently exit image parsing without emitting a finding, and `security.ts:497` skips UTF-8 text scanning for allow-listed images (allowing a `GIF89a` prefix followed by plain shell commands to pass undetected).
+2. **Directory traversal skips & unreadable subdirectories (`tools/skill-doctor/src/discovery.ts:84–91`):** File discovery currently skips `.git` and `node_modules` inside a skill directory and returns silently on an unreadable subdirectory (`readdirSync` catch) instead of emitting a fail-closed `spec/file-integrity` error.
+3. **Filename Unicode scope (`tools/skill-doctor/src/rules/security.ts:440–466`):** Filename checks cover Bidi controls, directional marks, and mixed-script homoglyphs only; Tag Block (`U+E0000–E007F`), zero-width invisibles, and variation selectors are checked in file contents but not yet in filenames.
+4. **Baseline guard scope & subject uniformity (`tools/skill-doctor/src/baseline.ts:11,134`, `rules/security.ts:177,417`):** `--allow-security-baseline` guards `area === "security"` only (leaving `spec/file-integrity` symlink errors baselinable without opting in), and security subjects are not uniformly content hashes (some record code points or path+line hashes).
+5. **Codex budget cap, reporter notice & timing test (`tools/skill-doctor/src/engine.ts:172`, `reporters/text.ts`, `tests/rules/security.test.ts:240`):** `engine.ts:172` applies Codex's `10,000`-token cap unconditionally (whereas upstream Codex caps only explicit `max_context_tokens` overrides); `STATIC_LIMIT_NOTICE` renders in the `text` reporter only; and the 100 KB ReDoS test asserts `< 200 ms` rather than `< 50 ms`.
+
+*(See [Dossier 03](./03-static-linting-smells-and-catalog-health.md) and [Dossier 04](./04-security-gate0-and-supply-chain.md) for full technical context.)*
+
+---
+
+## 5. Research Standards & Maintenance Policy
+
+This directory follows six durable practices for repository-embedded engineering research:
+
+1. **Primary sources and claim-level provenance:** Cite the owning primary source for every claim and label its provenance class explicitly — **Vendor Contract** (official docs/spec), **Pinned Source Behavior** (exact repo commit SHA or release tag; keep `Release Tag` separate from `Inspected HEAD`), **Dated Third-Party Probe** (e.g., `NVIDIA/SkillEvaluator` closed-binary profiles with test date), or **Empirical Study** (`preprint` vs `peer-reviewed` vs `vendor report`, reporting unit, denominator `n`, comparison, and CI/uncertainty).
+2. **Explicit epistemic separation:** Distinguish verified facts, empirical findings, repository heuristics/decisions (e.g., `< 200` lines target, `> 50` catalog warning, Jaccard `0.40`, BM25 `0.15`), and explicit **`[Unverified]`** gaps. Never promote observational or confounded preprint findings into universal causal laws.
+3. **Single-owner thematic dossiers:** Keep `docs/research/README.md` as the sole routing hub. Give every study, harness matrix, and benchmark **one canonical owning dossier** (`01`–`05`); cross-link from peer dossiers rather than repeating numbers that can drift.
+4. **Research informs; canonical docs bind:** Never treat a research dossier as an executable specification or merge policy. Binding contracts live in [`AGENTS.md`](../../AGENTS.md), [`docs/adr/`](../adr/), [`docs/RULES.md`](../RULES.md), [`GLOSSARY.md`](../../GLOSSARY.md), and [`.out-of-scope/`](../../.out-of-scope/).
+5. **Public-repository hygiene:** Write strictly in English, verify all public links, repo-relative paths, and GFM anchors (never link to private repositories with dead `https://github.com/.../blob/...` URLs), never commit raw scratch dumps or personal workstation paths, and include zero AI attribution credits.
+6. **Re-verification on change:** Update `Last Verified` and re-check the owning primary sources whenever a bound harness limit, `skill-doctor` threshold, known code gap, scanner contract, or repository boundary changes.
+
+---
+
+## 6. Relationship to Canonical Repository Documents
+
+- **Agent contract & hard boundaries:** [`AGENTS.md`](../../AGENTS.md)
+- **Authoring guide & cross-harness limits summary:** [`CONTRIBUTING.md`](../../CONTRIBUTING.md)
+- **Shared domain vocabulary:** [`GLOSSARY.md`](../../GLOSSARY.md)
+- **Binding architecture decisions:** [`docs/adr/0001-skill-doctor-architecture-and-rule-unification.md`](../adr/0001-skill-doctor-architecture-and-rule-unification.md)
+- **Auto-generated 30-rule catalog & rule authoring contract:** [`docs/RULES.md`](../RULES.md) · [`docs/HOW-TO-WRITE-A-RULE.md`](../HOW-TO-WRITE-A-RULE.md)
+- **Recorded design rejections:** [`.out-of-scope/`](../../.out-of-scope/)
+- **Security policy & reporting:** [`SECURITY.md`](../../SECURITY.md)
+- **Sibling behavioral evaluation archive:** `Jbmanllr/llm-eval` *(private, `pre-release`)* — `docs/research/README.md`

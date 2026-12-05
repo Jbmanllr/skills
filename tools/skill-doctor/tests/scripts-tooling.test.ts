@@ -13,6 +13,7 @@ import {
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
+import { parse as parseYaml } from "yaml";
 import { scaffoldSkill } from "../../../scripts/new-skill.ts";
 import { generateRulesMarkdown, checkDocsSync } from "../../../scripts/sync-rules-doc.ts";
 import { runDoctor } from "../src/engine.ts";
@@ -49,7 +50,7 @@ test("new-skill: scaffolds flat depth-1 Open 5-Key skill with quoted metadata.in
     assert.ok(existsSync(created.skillMdPath));
     assert.ok(!existsSync(join(created.skillDir, "agents", "openai.yaml")));
     const content = readFileSync(created.skillMdPath, "utf8");
-    assert.ok(content.includes("name: demo-check"));
+    assert.match(content, /^name: "?demo-check"?$/m);
     assert.ok(content.includes('internal: "true"'));
     assert.ok(!content.includes("disable-model-invocation"));
 
@@ -208,6 +209,24 @@ test("build: emitted dist/**/*.d.ts contain zero relative .ts specifiers", () =>
     assert.ok(indexDts.includes('from "./engine.js"'), "expected index.d.ts to export from ./engine.js");
   });
 
+  // Custom non-empty --out-dir MUST be refused without deleting existing files!
+  withTempDir((nonEmptyOut) => {
+    const sentinel = join(nonEmptyOut, "keep-me.txt");
+    writeFileSync(sentinel, "do not delete\n", "utf8");
+    const refused = spawnSync(
+      process.execPath,
+      [resolve("scripts/build.mjs"), "--out-dir", nonEmptyOut],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(refused.status, 0, "build.mjs must exit non-zero for a non-empty custom --out-dir");
+    assert.match(refused.stderr, /non-empty|refus/i);
+    assert.equal(
+      readFileSync(sentinel, "utf8"),
+      "do not delete\n",
+      "build.mjs must preserve existing files when refusing a non-empty custom --out-dir",
+    );
+  });
+
   // Also verify the repository's real built dist/**/*.d.ts when present (e.g. CI after `npm run build`).
   const distDir = resolve("dist");
   if (existsSync(distDir)) {
@@ -221,4 +240,54 @@ test("build: emitted dist/**/*.d.ts contain zero relative .ts specifiers", () =>
       );
     }
   }
+});
+
+test("CI workflow provenance: upload-sarif downloads into runner.temp/sarif and gates on download outcome + non-empty file", () => {
+  const workflowRaw = readFileSync(resolve(".github/workflows/validate.yml"), "utf8");
+  const workflow = parseYaml(workflowRaw) as {
+    jobs: {
+      "upload-sarif": {
+        steps: {
+          id?: string;
+          uses?: string;
+          if?: string;
+          with?: Record<string, string>;
+          env?: Record<string, string>;
+          run?: string;
+        }[];
+      };
+    };
+  };
+  const steps = workflow.jobs["upload-sarif"].steps;
+  const downloadStep = steps.find((s) => s.id === "download_sarif");
+  const checkStep = steps.find((s) => s.id === "check_sarif");
+  const uploadStep = steps.find((s) => s.uses?.startsWith("github/codeql-action/upload-sarif@"));
+
+  assert.ok(downloadStep, "expected download_sarif step");
+  assert.equal(
+    downloadStep.with?.["path"],
+    "${{ runner.temp }}/sarif",
+    "SARIF artifact must download into ${{ runner.temp }}/sarif, never workspace root",
+  );
+  assert.ok(checkStep, "expected check_sarif step");
+  assert.ok(
+    checkStep.env?.["DOWNLOAD_OUTCOME"]?.includes("steps.download_sarif.outcome") ||
+      checkStep.run?.includes("steps.download_sarif.outcome"),
+    "check_sarif must verify steps.download_sarif.outcome",
+  );
+  assert.ok(
+    checkStep.env?.["SARIF_PATH"] === "${{ runner.temp }}/sarif/skill-doctor.sarif" ||
+      checkStep.run?.includes("${{ runner.temp }}/sarif/skill-doctor.sarif"),
+    "check_sarif must check non-empty file inside runner.temp/sarif",
+  );
+  assert.ok(uploadStep, "expected upload-sarif step");
+  assert.equal(
+    uploadStep.with?.["sarif_file"],
+    "${{ runner.temp }}/sarif/skill-doctor.sarif",
+    "upload-sarif must upload from ${{ runner.temp }}/sarif/skill-doctor.sarif",
+  );
+  assert.ok(
+    uploadStep.if?.includes("steps.download_sarif.outcome == 'success'"),
+    "upload-sarif must require steps.download_sarif.outcome == 'success'",
+  );
 });

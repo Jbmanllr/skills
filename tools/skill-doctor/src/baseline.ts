@@ -28,6 +28,64 @@ function makeKey(entry: {
   return `${entry.skill}|${entry.ruleId}|${entry.filePath}|${entry.subject ?? ""}`;
 }
 
+interface BaselineEvaluationMeta {
+  readonly baselineApplied: boolean;
+  readonly matchedKeys: ReadonlySet<string>;
+  readonly inScopeKeys: ReadonlySet<string>;
+  readonly inScopeSkills?: ReadonlySet<string>;
+}
+
+const RESULT_BASELINE_META = new WeakMap<DoctorResult, BaselineEvaluationMeta>();
+
+export function recordBaselineEvaluation(
+  result: DoctorResult,
+  meta: BaselineEvaluationMeta,
+): void {
+  RESULT_BASELINE_META.set(result, meta);
+}
+
+function isEntryInScope(
+  entry: {
+    readonly skill: string;
+    readonly filePath: string;
+    readonly subject?: string;
+  },
+  inScopeSkills: ReadonlySet<string> | undefined,
+): boolean {
+  if (inScopeSkills === undefined) return true;
+  if (
+    inScopeSkills.has(entry.skill) ||
+    entry.skill === "<catalog>" ||
+    entry.skill === "<repo>" ||
+    entry.filePath === "skills.sh.json"
+  ) {
+    return true;
+  }
+  if (
+    entry.subject &&
+    (entry.subject.startsWith("jaccard:") || entry.subject.startsWith("bm25:"))
+  ) {
+    const pairBody = entry.subject.replace(/^(?:jaccard|bm25):/, "");
+    const parts = pairBody.split("<->");
+    if (parts.some((p) => inScopeSkills.has(p))) return true;
+  }
+  return false;
+}
+
+function entryMatchesDiagnostic(entry: BaselineEntry, d: Diagnostic): boolean {
+  if (entry.skill !== d.skill || entry.ruleId !== d.ruleId || entry.filePath !== d.filePath) {
+    return false;
+  }
+  if (isSecurityGuardedDiagnostic(d)) {
+    return (
+      d.subject !== undefined &&
+      d.subject.length > 0 &&
+      entry.subject === d.subject
+    );
+  }
+  return entry.subject === undefined || entry.subject === d.subject;
+}
+
 export function createBaselineFromResult(
   result: DoctorResult,
   existingBaseline?: BaselineFile | null,
@@ -36,14 +94,27 @@ export function createBaselineFromResult(
   const includeSecurity = options?.includeSecurity ?? false;
   const seen = new Set<string>();
   const entries: BaselineEntry[] = [];
+  const evalMeta = RESULT_BASELINE_META.get(result);
 
-  // Preserve valid existing entries when updating an existing baseline in place
-  // (`--baseline X --write-baseline X` merges instead of wiping suppressed findings).
+  // Preserve live/matched and out-of-scope existing entries when updating a baseline in place,
+  // while pruning truly stale in-scope entries whose findings have been resolved.
   if (existingBaseline) {
     for (const prev of existingBaseline.entries) {
       if (prev.ruleId === "unexpected-error") continue;
       if (!includeSecurity && isSecurityGuardedDiagnostic(prev)) continue;
       const key = makeKey(prev);
+      if (evalMeta) {
+        if (evalMeta.baselineApplied) {
+          if (evalMeta.inScopeKeys.has(key) && !evalMeta.matchedKeys.has(key)) {
+            continue;
+          }
+        } else if (isEntryInScope(prev, evalMeta.inScopeSkills)) {
+          const stillLive = result.diagnostics.some((d) => entryMatchesDiagnostic(prev, d));
+          if (!stillLive) {
+            continue;
+          }
+        }
+      }
       if (seen.has(key)) continue;
       seen.add(key);
       entries.push(prev);
@@ -120,18 +191,35 @@ export function loadBaselineFile(filePath: string): BaselineFile {
 export function applyBaseline(
   diagnostics: readonly Diagnostic[],
   baseline: BaselineFile | null | undefined,
-  options?: { readonly allowSecurityBaseline?: boolean },
+  options?: {
+    readonly allowSecurityBaseline?: boolean;
+    readonly inScopeSkills?: ReadonlySet<string>;
+  },
 ): {
   readonly active: readonly Diagnostic[];
   readonly suppressedCount: number;
   readonly staleBaselineCount: number;
+  readonly matchedKeys: ReadonlySet<string>;
+  readonly inScopeKeys: ReadonlySet<string>;
 } {
   if (!baseline || baseline.entries.length === 0) {
-    return { active: diagnostics, suppressedCount: 0, staleBaselineCount: 0 };
+    return {
+      active: diagnostics,
+      suppressedCount: 0,
+      staleBaselineCount: 0,
+      matchedKeys: new Set<string>(),
+      inScopeKeys: new Set<string>(),
+    };
   }
 
   const allowSecurity = options?.allowSecurityBaseline ?? false;
   const baselineKeys = new Set<string>(baseline.entries.map((e) => makeKey(e)));
+  const inScopeKeys = new Set<string>();
+  for (const entry of baseline.entries) {
+    if (isEntryInScope(entry, options?.inScopeSkills)) {
+      inScopeKeys.add(makeKey(entry));
+    }
+  }
   const matchedKeys = new Set<string>();
   const active: Diagnostic[] = [];
   let suppressedCount = 0;
@@ -170,6 +258,11 @@ export function applyBaseline(
     active.push(d);
   }
 
-  const staleBaselineCount = baselineKeys.size - matchedKeys.size;
-  return { active, suppressedCount, staleBaselineCount };
+  let staleBaselineCount = 0;
+  for (const key of inScopeKeys) {
+    if (!matchedKeys.has(key)) {
+      staleBaselineCount += 1;
+    }
+  }
+  return { active, suppressedCount, staleBaselineCount, matchedKeys, inScopeKeys };
 }

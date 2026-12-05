@@ -1,4 +1,4 @@
-import type { AreaScore, Diagnostic, RuleArea } from "./types.ts";
+import type { AreaScore, Diagnostic, DoctorMode, RuleArea } from "./types.ts";
 
 const ALL_AREAS: readonly RuleArea[] = [
   "spec",
@@ -9,12 +9,35 @@ const ALL_AREAS: readonly RuleArea[] = [
   "security",
 ];
 
-function computeBandScore(errors: number, warnings: number, infos: number): number {
+export interface ScoreOptions {
+  readonly mode?: DoctorMode;
+  readonly skillCount?: number;
+}
+
+function computeCatalogScaledScore(rawPenalty: number, skillCount: number): number {
+  if (rawPenalty <= 0) return 100;
+  const n = Math.max(1, skillCount);
+  const scale = 100 + 10 * (n - 1);
+  return Math.max(0, Math.min(99, Math.round(100 * Math.exp(-rawPenalty / scale))));
+}
+
+function computeBandScore(
+  errors: number,
+  warnings: number,
+  infos: number,
+  options?: ScoreOptions,
+): number {
   const penalty = errors * 15 + warnings * 4 + Math.min(infos, 10) * 0.5;
+  if (options?.mode === "catalog") {
+    return computeCatalogScaledScore(penalty, options.skillCount ?? 1);
+  }
   return Math.max(0, Math.round(100 - penalty));
 }
 
-export function computeScores(diagnostics: readonly Diagnostic[]): {
+export function computeScores(
+  diagnostics: readonly Diagnostic[],
+  options?: ScoreOptions,
+): {
   readonly score: number;
   readonly areaScores: readonly AreaScore[];
 } {
@@ -51,7 +74,7 @@ export function computeScores(diagnostics: readonly Diagnostic[]): {
     const bucket = counts.get(area) ?? { errors: 0, warnings: 0, infos: 0 };
     return {
       area,
-      score: computeBandScore(bucket.errors, bucket.warnings, bucket.infos),
+      score: computeBandScore(bucket.errors, bucket.warnings, bucket.infos, options),
       errors: bucket.errors,
       warnings: bucket.warnings,
       infos: bucket.infos,
@@ -59,9 +82,13 @@ export function computeScores(diagnostics: readonly Diagnostic[]): {
   });
 
   // Overall score weights security & spec errors slightly heavier (15 vs 12) while staying 0..100 transparent.
+  // In --mode catalog, normalize penalties smoothly against catalog size so large installed rosters show a real gradient.
   const overallPenalty =
     heavyErrors * 15 + standardErrors * 12 + totalWarnings * 3 + Math.min(totalInfos, 10) * 0.5;
-  const score = Math.max(0, Math.round(100 - overallPenalty));
+  const score =
+    options?.mode === "catalog"
+      ? computeCatalogScaledScore(overallPenalty, options.skillCount ?? 1)
+      : Math.max(0, Math.round(100 - overallPenalty));
 
   return { score, areaScores };
 }

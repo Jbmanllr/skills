@@ -1,6 +1,8 @@
-import { isAlias, isMap, isPair, isScalar, isSeq, parseDocument } from "yaml";
+import { isAlias, isMap, isPair, isScalar, isSeq, parseDocument, Scalar } from "yaml";
 import type { StrictYamlResult } from "../types.ts";
 import { YAML_LIMITS } from "../thresholds.ts";
+
+const FORBIDDEN_PROTO_KEYS = new Set<string>(["__proto__", "constructor", "prototype"]);
 
 interface FrontmatterSplit {
   readonly ok: boolean;
@@ -72,6 +74,21 @@ function lineNumberAtOffset(text: string, offset: number, baseLine: number): num
 interface WalkStats {
   nodes: number;
   errors: string[];
+  readonly yamlText: string;
+  readonly blockContentLines: Set<number>;
+}
+
+function recordBlockScalarContentLines(
+  yamlText: string,
+  range: readonly [number, number, number],
+  out: Set<number>,
+): void {
+  const startLineIdx = lineNumberAtOffset(yamlText, range[0], 0);
+  const endOffset = Math.max(range[0], range[1] - 1);
+  const endLineIdx = lineNumberAtOffset(yamlText, endOffset, 0);
+  for (let ln = startLineIdx + 1; ln <= endLineIdx; ln += 1) {
+    out.add(ln);
+  }
 }
 
 function walkYamlNode(node: unknown, depth: number, stats: WalkStats): void {
@@ -105,6 +122,14 @@ function walkYamlNode(node: unknown, depth: number, stats: WalkStats): void {
     stats.errors.push(`Custom YAML tag '${node.tag}' is forbidden in strict YAML`);
   }
 
+  if (
+    isScalar(node) &&
+    (node.type === Scalar.BLOCK_LITERAL || node.type === Scalar.BLOCK_FOLDED) &&
+    node.range
+  ) {
+    recordBlockScalarContentLines(stats.yamlText, node.range, stats.blockContentLines);
+  }
+
   if (isMap(node)) {
     for (const item of node.items) {
       if (!isPair(item)) continue;
@@ -116,6 +141,8 @@ function walkYamlNode(node: unknown, depth: number, stats: WalkStats): void {
           stats.errors.push("YAML merge key '<<' is forbidden in strict YAML");
         } else if (typeof keyVal !== "string") {
           stats.errors.push(`YAML mapping keys must be strings, got ${typeof keyVal}`);
+        } else if (FORBIDDEN_PROTO_KEYS.has(keyVal)) {
+          stats.errors.push(`YAML mapping key '${keyVal}' is forbidden in strict YAML`);
         }
       }
       walkYamlNode(item.key, depth + 1, stats);
@@ -129,6 +156,24 @@ function walkYamlNode(node: unknown, depth: number, stats: WalkStats): void {
       walkYamlNode(item, depth + 1, stats);
     }
   }
+}
+
+function toNullProtoValue(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(toNullProtoValue);
+  }
+  if (value !== null && typeof value === "object") {
+    const proto = Object.getPrototypeOf(value);
+    if (proto === Object.prototype || proto === null) {
+      const out = Object.create(null) as Record<string, unknown>;
+      for (const [k, v] of Object.entries(value)) {
+        if (FORBIDDEN_PROTO_KEYS.has(k)) continue;
+        out[k] = toNullProtoValue(v);
+      }
+      return out;
+    }
+  }
+  return value;
 }
 
 function isYamlQuoteOpenerBoundary(prevCode: number): boolean {
@@ -223,16 +268,6 @@ export function parseStrictYamlDocument(
     };
   }
 
-  // Reject tabs used for indentation (Codex serde_yaml & Copilot CLI drop skills on tab indentation).
-  const yamlLines = yamlText.split("\n");
-  for (let i = 0; i < yamlLines.length; i += 1) {
-    const line = yamlLines[i] ?? "";
-    if (/^[ ]*\t/.test(line)) {
-      errors.push(`Tab indentation is forbidden in strict YAML (line ${baseLine + i})`);
-      break;
-    }
-  }
-
   if (countFlowCollectionStarts(yamlText) > YAML_LIMITS.maxNodes) {
     return {
       ok: false,
@@ -258,8 +293,21 @@ export function parseStrictYamlDocument(
     errors.push(warn.message.split("\n")[0] ?? warn.message);
   }
 
-  const stats: WalkStats = { nodes: 0, errors };
+  const blockContentLines = new Set<number>();
+  const stats: WalkStats = { nodes: 0, errors, yamlText, blockContentLines };
   walkYamlNode(doc.contents, 0, stats);
+
+  // Reject leading tab indentation on YAML structure lines while allowing literal tab
+  // characters inside parsed YAML block-scalar (`|` / `>`) content.
+  const yamlLines = yamlText.split("\n");
+  for (let i = 0; i < yamlLines.length; i += 1) {
+    if (blockContentLines.has(i)) continue;
+    const line = yamlLines[i] ?? "";
+    if (/^[ ]*\t/.test(line)) {
+      errors.push(`Tab indentation is forbidden in strict YAML (line ${baseLine + i})`);
+      break;
+    }
+  }
 
   if (errors.length > 0) {
     return { ok: false, data: null, rawScalarMap, keyLines, errors };
@@ -300,9 +348,10 @@ export function parseStrictYamlDocument(
     };
   }
 
-  const mapping: Record<string, unknown> = {};
+  const mapping = Object.create(null) as Record<string, unknown>;
   for (const [k, v] of Object.entries(rawJs)) {
-    mapping[k] = v;
+    if (FORBIDDEN_PROTO_KEYS.has(k)) continue;
+    mapping[k] = toNullProtoValue(v);
   }
 
   return { ok: true, data: mapping, rawScalarMap, keyLines, errors: [] };

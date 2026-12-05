@@ -1,11 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { createBaselineFromResult } from "../../src/baseline.ts";
 import { runDoctor } from "../../src/engine.ts";
-import { runSpecRulesOnSkill } from "../../src/rules/spec.ts";
-import type { SkillArtifact } from "../../src/types.ts";
+import { scaffoldSkill } from "../../src/scaffold.ts";
 
 function withTempRepo(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "skill-doctor-spec-"));
@@ -200,6 +200,130 @@ test("spec/strict-yaml: rejects duplicate keys, anchors/aliases, custom tags, ta
   });
 });
 
+test("spec/strict-yaml: rejects __proto__/constructor/prototype keys and allows literal tabs inside YAML block scalars", () => {
+  withTempRepo((dir) => {
+    writeSkill(
+      dir,
+      "proto-bypass",
+      [
+        "---",
+        "__proto__:",
+        "  name: proto-bypass",
+        '  description: "Bypass required fields via prototype pollution. Use when testing."',
+        "---",
+        "",
+        "Body text here.",
+        "",
+      ].join("\n"),
+    );
+    writeSkill(
+      dir,
+      "constructor-key",
+      [
+        "---",
+        "name: constructor-key",
+        'description: "Test forbidden constructor key. Use when testing."',
+        "metadata:",
+        '  constructor: "bad"',
+        "---",
+        "",
+        "Body text here.",
+        "",
+      ].join("\n"),
+    );
+    writeSkill(
+      dir,
+      "prototype-key",
+      [
+        "---",
+        "name: prototype-key",
+        'description: "Test forbidden prototype key. Use when testing."',
+        "metadata:",
+        '  prototype: "bad"',
+        "---",
+        "",
+        "Body text here.",
+        "",
+      ].join("\n"),
+    );
+    writeSkill(
+      dir,
+      "block-tab-ok",
+      [
+        "---",
+        "name: block-tab-ok",
+        "description: |",
+        "  Parse TSV tables cleanly.",
+        "  \tTab-indented content inside literal block scalar. Use when parsing TSV.",
+        "---",
+        "",
+        "Body text here.",
+        "",
+      ].join("\n"),
+    );
+    writeSkill(
+      dir,
+      "folded-tab-ok",
+      [
+        "---",
+        "name: folded-tab-ok",
+        "description: >-",
+        "  Parse folded text cleanly.",
+        "  \tTab inside folded block scalar. Use when parsing text.",
+        "---",
+        "",
+        "Body text here.",
+        "",
+      ].join("\n"),
+    );
+    writeSkill(
+      dir,
+      "tab-comment-bad",
+      [
+        "---",
+        "name: tab-comment-bad",
+        "\t# tab-indented comment on structure line",
+        'description: "Tab before comment should still fail. Use when testing."',
+        "---",
+        "",
+        "Body text here.",
+        "",
+      ].join("\n"),
+    );
+
+    const result = runDoctor({ rootDir: dir, mode: "repo" });
+    const yamlErrors = result.diagnostics.filter(
+      (d) => d.ruleId === "spec/strict-yaml" && d.severity === "error",
+    );
+    assert.ok(
+      yamlErrors.some((d) => d.skill === "proto-bypass" && /__proto__/.test(d.message)),
+      `expected spec/strict-yaml error rejecting __proto__, got: ${JSON.stringify(result.diagnostics.filter((d) => d.skill === "proto-bypass"))}`,
+    );
+    assert.ok(
+      yamlErrors.some((d) => d.skill === "constructor-key" && /constructor/.test(d.message)),
+      "expected spec/strict-yaml error rejecting constructor key",
+    );
+    assert.ok(
+      yamlErrors.some((d) => d.skill === "prototype-key" && /prototype/.test(d.message)),
+      "expected spec/strict-yaml error rejecting prototype key",
+    );
+    assert.deepEqual(
+      result.diagnostics.filter((d) => d.skill === "block-tab-ok" && d.severity === "error"),
+      [],
+      "literal tab inside | block scalar content must not emit a false tab-indentation error",
+    );
+    assert.deepEqual(
+      result.diagnostics.filter((d) => d.skill === "folded-tab-ok" && d.severity === "error"),
+      [],
+      "literal tab inside >- block scalar content must not emit a false tab-indentation error",
+    );
+    assert.ok(
+      yamlErrors.some((d) => d.skill === "tab-comment-bad" && /tab/i.test(d.message)),
+      "leading tab outside block scalars must still be rejected",
+    );
+  });
+});
+
 test("spec/valid-name: rejects raw numeric/boolean scalars, YAML 1.1 unquoted 'on'/'yes', dir mismatch, and reserved names", () => {
   withTempRepo((dir) => {
     writeSkill(
@@ -363,117 +487,213 @@ test("spec/fields-and-config: validates $schema and schema in skills.sh.json as 
   });
 });
 
-test("spec/file-integrity: blocks forbidden-dir payloads (.git/node_modules) and broken symlinked SKILL.md cleanly", () => {
-  const baseArtifact: SkillArtifact = {
-    skillKey: "repo:skills:integrity-skill",
-    name: "integrity-skill",
-    dirName: "integrity-skill",
-    rootPath: "/tmp/repo/skills",
-    rootLabel: "repo:skills",
-    skillDir: "/tmp/repo/skills/integrity-skill",
-    skillMdRelPath: "skills/integrity-skill/SKILL.md",
-    skillMdAbsPath: "/tmp/repo/skills/integrity-skill/SKILL.md",
-    actualSkillMdFilename: "SKILL.md",
-    depth: 1,
-    dirIsSymlink: false,
-    skillMdIsSymlink: false,
-    skillMdTooLarge: false,
-    skillMdReadError: null,
-    rawBytes: Buffer.from(
+test("spec/file-integrity: blocks forbidden-dir payloads (.git/node_modules) and broken symlinked SKILL.md via runDoctor()", () => {
+  withTempRepo((dir) => {
+    const skillDir = join(dir, "skills", "integrity-skill");
+    mkdirSync(join(skillDir, ".git"), { recursive: true });
+    mkdirSync(join(skillDir, "node_modules"), { recursive: true });
+    writeFileSync(
+      join(skillDir, "SKILL.md"),
       '---\nname: integrity-skill\ndescription: "Integrity test skill. Use when testing."\n---\n\nRun checks.\n',
       "utf8",
-    ),
-    utf8Text:
-      '---\nname: integrity-skill\ndescription: "Integrity test skill. Use when testing."\n---\n\nRun checks.\n',
-    invalidUtf8: false,
-    hasBom: false,
-    hasNul: false,
-    hasCrlf: false,
-    lineCount: 6,
-    bodyByteLength: 12,
-    frontmatter: {
-      ok: true,
-      data: {
-        name: "integrity-skill",
-        description: "Integrity test skill. Use when testing.",
-      },
-      rawScalarMap: new Map([["name", "integrity-skill"]]),
-      keyLines: new Map([
-        ["name", 2],
-        ["description", 3],
+    );
+
+    const brokenDir = join(dir, "skills", "broken-symlink");
+    mkdirSync(brokenDir, { recursive: true });
+    symlinkSync(join(dir, "does-not-exist.md"), join(brokenDir, "SKILL.md"));
+
+    const result = runDoctor({ rootDir: dir, mode: "repo" });
+    const gitDiag = result.diagnostics.find(
+      (d) => d.ruleId === "spec/file-integrity" && d.filePath === "skills/integrity-skill/.git",
+    );
+    const nmDiag = result.diagnostics.find(
+      (d) => d.ruleId === "spec/file-integrity" && d.filePath === "skills/integrity-skill/node_modules",
+    );
+    assert.ok(gitDiag, "expected spec/file-integrity error for nested .git directory");
+    assert.equal(gitDiag.severity, "error");
+    assert.ok(gitDiag.llmEvalCode.includes("G0_SYMLINK_OR_SPECIAL"));
+    assert.match(gitDiag.subject ?? "", /^payload-forbidden-dir:\.git:[0-9a-f]{10}$/);
+    assert.ok(nmDiag, "expected spec/file-integrity error for nested node_modules directory");
+    assert.equal(nmDiag.severity, "error");
+    assert.ok(nmDiag.llmEvalCode.includes("G0_SYMLINK_OR_SPECIAL"));
+    assert.match(nmDiag.subject ?? "", /^payload-forbidden-dir:node_modules:[0-9a-f]{10}$/);
+
+    const brokenDiags = result.diagnostics.filter((d) => d.skill === "broken-symlink");
+    const symDiag = brokenDiags.find(
+      (d) => d.ruleId === "spec/file-integrity" && d.subject?.startsWith("skill-md-symlink:"),
+    );
+    assert.ok(symDiag, "broken symlinked SKILL.md must emit content-bound skill-md-symlink");
+    assert.equal(symDiag.severity, "error");
+    assert.match(symDiag.subject ?? "", /^skill-md-symlink:[0-9a-f]{10}$/);
+    assert.deepEqual(symDiag.llmEvalCode, ["SKILL_MD_SYMLINK", "G0_SYMLINK_OR_SPECIAL"]);
+    assert.deepEqual(
+      brokenDiags.filter((d) => d.ruleId === "spec/strict-yaml"),
+      [],
+      "unreadable broken symlink SKILL.md must not emit a spurious spec/strict-yaml parse error",
+    );
+  });
+});
+
+test("spec/file-integrity: binds integrity subjects to content/target/size hashes so --allow-security-baseline cannot mask swapped payloads", () => {
+  withTempRepo((dir) => {
+    const utf8Path = writeSkill(
+      dir,
+      "latin-payload",
+      Buffer.concat([
+        Buffer.from('---\nname: latin-payload\ndescription: "Caf', "ascii"),
+        Buffer.from([0xe9]),
+        Buffer.from(' v1. Use when testing."\n---\n\nBody v1.\n', "ascii"),
       ]),
-      errors: [],
-      frontmatterEndLine: 4,
-      body: "Run checks.\n",
-      bodyStartLine: 5,
-    },
-    body: "Run checks.\n",
-    bodyStartLine: 5,
-    files: [
-      {
-        relPath: ".git",
-        absPath: "/tmp/repo/skills/integrity-skill/.git",
-        isSymlink: false,
-        isRegularFile: false,
-        sizeBytes: 0,
-        execBit: false,
-        rawBytes: null,
-        readSkipReason: "forbidden-dir",
-      },
-      {
-        relPath: "node_modules",
-        absPath: "/tmp/repo/skills/integrity-skill/node_modules",
-        isSymlink: false,
-        isRegularFile: false,
-        sizeBytes: 0,
-        execBit: false,
-        rawBytes: null,
-        readSkipReason: "forbidden-dir",
-      },
-    ],
-    openaiYaml: null,
-  };
+    );
+    const nulPath = writeSkill(
+      dir,
+      "nul-payload",
+      Buffer.from('---\nname: nul-payload\ndescription: "NUL v1. Use when testing."\n---\n\nBody\0v1.\n', "utf8"),
+    );
+    const symSkillDir = join(dir, "skills", "sym-payload");
+    mkdirSync(join(symSkillDir, "references"), { recursive: true });
+    writeFileSync(
+      join(symSkillDir, "SKILL.md"),
+      '---\nname: sym-payload\ndescription: "Symlink payload test. Use when testing."\n---\n\nSee [ref](references/link.md).\n',
+      "utf8",
+    );
+    const targetA = join(dir, "target-a.md");
+    const targetB = join(dir, "target-b.md");
+    writeFileSync(targetA, "# Target A\n", "utf8");
+    writeFileSync(targetB, "# Target B\n", "utf8");
+    const linkPath = join(symSkillDir, "references", "link.md");
+    symlinkSync(targetA, linkPath);
 
-  const forbiddenDiags = runSpecRulesOnSkill(baseArtifact, "repo");
-  const gitDiag = forbiddenDiags.find(
-    (d) => d.ruleId === "spec/file-integrity" && d.filePath === "skills/integrity-skill/.git",
-  );
-  const nmDiag = forbiddenDiags.find(
-    (d) => d.ruleId === "spec/file-integrity" && d.filePath === "skills/integrity-skill/node_modules",
-  );
-  assert.ok(gitDiag, "expected spec/file-integrity error for nested .git directory");
-  assert.equal(gitDiag.severity, "error");
-  assert.ok(gitDiag.llmEvalCode.includes("G0_SYMLINK_OR_SPECIAL"));
-  assert.ok(nmDiag, "expected spec/file-integrity error for nested node_modules directory");
-  assert.equal(nmDiag.severity, "error");
-  assert.ok(nmDiag.llmEvalCode.includes("G0_SYMLINK_OR_SPECIAL"));
+    const initial = runDoctor({ rootDir: dir, mode: "repo" });
+    const utf8Diag = initial.diagnostics.find(
+      (d) => d.skill === "latin-payload" && d.ruleId === "spec/file-integrity",
+    );
+    const nulDiag = initial.diagnostics.find(
+      (d) => d.skill === "nul-payload" && d.ruleId === "spec/file-integrity",
+    );
+    const symDiag = initial.diagnostics.find(
+      (d) => d.skill === "sym-payload" && d.ruleId === "spec/file-integrity",
+    );
+    assert.match(utf8Diag?.subject ?? "", /^invalid-utf8:[0-9a-f]{10}$/);
+    assert.match(nulDiag?.subject ?? "", /^nul-byte:[0-9a-f]{10}$/);
+    assert.match(symDiag?.subject ?? "", /^payload-symlink:references\/link\.md:[0-9a-f]{10}$/);
 
-  const brokenSymlinkArtifact: SkillArtifact = {
-    ...baseArtifact,
-    skillMdIsSymlink: true,
-    skillMdReadError: "ENOENT: no such file or directory",
-    frontmatter: {
-      ok: false,
-      data: null,
-      rawScalarMap: new Map(),
-      keyLines: new Map(),
-      errors: ["Unable to read SKILL.md: ENOENT: no such file or directory"],
-      frontmatterEndLine: 0,
-      body: "",
-      bodyStartLine: 1,
-    },
-    files: [],
-  };
-  const brokenDiags = runSpecRulesOnSkill(brokenSymlinkArtifact, "repo");
-  const symDiag = brokenDiags.find(
-    (d) => d.ruleId === "spec/file-integrity" && d.subject === "skill-md-symlink",
-  );
-  assert.ok(symDiag, "broken symlinked SKILL.md must emit spec/file-integrity skill-md-symlink");
-  assert.equal(symDiag.severity, "error");
-  assert.deepEqual(symDiag.llmEvalCode, ["SKILL_MD_SYMLINK", "G0_SYMLINK_OR_SPECIAL"]);
-  assert.deepEqual(
-    brokenDiags.filter((d) => d.ruleId === "spec/strict-yaml"),
-    [],
-    "unreadable broken symlink SKILL.md must not emit a spurious spec/strict-yaml parse error",
-  );
+    const secBaseline = createBaselineFromResult(initial, null, { includeSecurity: true });
+    const baselined = runDoctor({
+      rootDir: dir,
+      mode: "repo",
+      baseline: secBaseline,
+      allowSecurityBaseline: true,
+    });
+    assert.deepEqual(
+      baselined.diagnostics.filter((d) => d.ruleId === "spec/file-integrity"),
+      [],
+      "exact hash-bound baseline should suppress unchanged integrity findings with allowSecurityBaseline",
+    );
+
+    // Swap bytes/targets on every single one -> baseline MUST NOT mask the new payloads!
+    writeFileSync(
+      utf8Path,
+      Buffer.concat([
+        Buffer.from('---\nname: latin-payload\ndescription: "Caf', "ascii"),
+        Buffer.from([0xe9]),
+        Buffer.from(' v2 swapped. Use when testing."\n---\n\nBody v2.\n', "ascii"),
+      ]),
+    );
+    writeFileSync(
+      nulPath,
+      Buffer.from('---\nname: nul-payload\ndescription: "NUL v2 swapped. Use when testing."\n---\n\nBody\0v2.\n', "utf8"),
+    );
+    rmSync(linkPath);
+    symlinkSync(targetB, linkPath);
+
+    const afterSwap = runDoctor({
+      rootDir: dir,
+      mode: "repo",
+      baseline: secBaseline,
+      allowSecurityBaseline: true,
+    });
+    const remaining = afterSwap.diagnostics.filter((d) => d.ruleId === "spec/file-integrity");
+    assert.ok(remaining.some((d) => d.skill === "latin-payload"), "swapped invalid-UTF8 payload must bypass old baseline");
+    assert.ok(remaining.some((d) => d.skill === "nul-payload"), "swapped NUL payload must bypass old baseline");
+    assert.ok(remaining.some((d) => d.skill === "sym-payload"), "repointed payload symlink must bypass old baseline");
+  });
+});
+
+test("spec/fields-and-config: enforces canonical realpath containment on skills.sh.json paths (blocks symlink escape)", () => {
+  withTempRepo((outerDir) => {
+    const repoDir = join(outerDir, "repo");
+    const outsideDir = join(outerDir, "outside-skills");
+    mkdirSync(join(repoDir, "skills"), { recursive: true });
+    mkdirSync(join(outsideDir, "escaped-skill"), { recursive: true });
+    writeFileSync(
+      join(outsideDir, "escaped-skill", "SKILL.md"),
+      '---\nname: escaped-skill\ndescription: "Skill outside repo root. Use when testing symlink escape."\n---\n\nBody.\n',
+      "utf8",
+    );
+    symlinkSync(outsideDir, join(repoDir, "linked-extra"));
+    writeFileSync(
+      join(repoDir, "skills.sh.json"),
+      JSON.stringify({
+        paths: ["./linked-extra"],
+        groupings: [{ title: "Escaped", skills: ["escaped-skill"] }],
+      }),
+      "utf8",
+    );
+
+    const result = runDoctor({ rootDir: repoDir, mode: "repo" });
+    assert.equal(
+      result.skillCount,
+      0,
+      "symlinked skills.sh.json path escaping canonical repo root must NOT be discovered",
+    );
+    assert.ok(
+      result.diagnostics.some(
+        (d) =>
+          d.ruleId === "spec/fields-and-config" &&
+          d.severity === "error" &&
+          d.subject === "paths[0]" &&
+          /inside the repository/i.test(d.message),
+      ),
+      `expected spec/fields-and-config containment error for symlinked paths[0], got: ${JSON.stringify(result.diagnostics)}`,
+    );
+  });
+});
+
+test("scaffoldSkill -> runDoctor(): quotes YAML 1.1 boolean ('on') and numeric ('123') slugs and prefixes node before scripts", () => {
+  withTempRepo((dir) => {
+    for (const slug of ["on", "123"]) {
+      const created = scaffoldSkill({
+        repoRoot: dir,
+        name: slug,
+        internal: true,
+        withScripts: true,
+      });
+      const raw = readFileSync(created.skillMdPath, "utf8");
+      assert.ok(
+        raw.includes(`name: "${slug}"`),
+        `expected scaffolded SKILL.md to quote name "${slug}", got:\n${raw}`,
+      );
+      assert.ok(
+        raw.includes(`node scripts/${slug}.mjs`),
+        `expected scaffolded SKILL.md to invoke scripts/${slug}.mjs via explicit node interpreter, got:\n${raw}`,
+      );
+      // Finalize [TODO:] placeholders -> runDoctor() must report 0 errors!
+      const finalized = raw
+        .replace(
+          /description: "\[TODO:[^\n"]+"/,
+          `description: "Verify ${slug} slug handling cleanly. Use when testing ${slug} tasks."`,
+        )
+        .replace(/\[TODO:[^\n]+\]/g, "Run the bundled script and verify zero errors.");
+      writeFileSync(created.skillMdPath, finalized, "utf8");
+    }
+
+    const res = runDoctor({ rootDir: dir, mode: "repo" });
+    const errors = res.diagnostics.filter((d) => d.severity === "error");
+    assert.deepEqual(
+      errors,
+      [],
+      `scaffolded 'on' and '123' skills must pass runDoctor() with 0 errors after replacing TODOs, got: ${JSON.stringify(errors)}`,
+    );
+  });
 });

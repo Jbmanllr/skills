@@ -430,3 +430,101 @@ test("portability/no-harness-lock-in: catches late-2026 vendor dirs, Claude ```!
     );
   });
 });
+
+test("portability/no-harness-lock-in: fixes tool:skill-tool balanced backticks/labels, slash:harness-cmd leading backtick, and scans description + linked root markdown in repo mode", () => {
+  withTempRepo((dir) => {
+    const sDir = writeSkill(
+      dir,
+      "lockin-precision",
+      [
+        "---",
+        "name: lockin-precision",
+        'description: "Use the Bash tool or AskUserQuestion when auditing repos. Use when testing lock-in."',
+        "---",
+        "",
+        "Prefer `Agent`/`Task` tool or the Bash tool, and run `/clear` or `/compact`.",
+        "Read [root guide](guide.md) for more instructions.",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(sDir, "guide.md"),
+      "# Guide\n\nIn this linked root doc, invoke WebFetch and inspect .claude/settings.json.\n",
+      "utf8",
+    );
+
+    const repoRes = runDoctor({ rootDir: dir, mode: "repo" });
+    const findings = repoRes.diagnostics.filter(
+      (d) => d.ruleId === "portability/no-harness-lock-in" && d.skill === "lockin-precision",
+    );
+
+    // 1. Balanced backticks and accurate tool labels (no unbalanced "Task` tool" or mislabeled "(Skill tool)").
+    const taskFinding = findings.find((d) => d.line === 6 && d.message.includes("Task"));
+    assert.ok(taskFinding, `expected Task tool finding on line 6, got: ${JSON.stringify(findings)}`);
+    assert.ok(
+      !taskFinding.message.includes('"Task` tool"'),
+      `must not capture unbalanced backtick in message: ${taskFinding.message}`,
+    );
+    assert.ok(
+      taskFinding.message.includes("(Task tool)"),
+      `Task tool hit must be labeled (Task tool), not (Skill tool): ${taskFinding.message}`,
+    );
+
+    const bashFinding = findings.find((d) => d.line === 6 && d.message.includes("Bash"));
+    assert.ok(bashFinding, "expected Bash tool finding on line 6");
+    assert.ok(
+      bashFinding.message.includes("(Bash tool)") && !bashFinding.message.includes("(Skill tool)"),
+      `Bash tool hit must be labeled (Bash tool), not (Skill tool): ${bashFinding.message}`,
+    );
+
+    // 2. Slash command hits must NOT include a leading backtick.
+    const clearFinding = findings.find((d) => d.subject?.startsWith("slash:harness-cmd:") && d.message.includes("/clear"));
+    assert.ok(clearFinding, "expected /clear finding");
+    assert.equal(
+      clearFinding.subject,
+      "slash:harness-cmd:/clear",
+      `slash:harness-cmd must not capture leading backtick: ${clearFinding.subject}`,
+    );
+
+    // 3. Frontmatter description lock-in caught in repo mode.
+    assert.ok(
+      findings.some((d) => d.line === 3 && d.message.includes("AskUserQuestion")),
+      "frontmatter description lock-in token AskUserQuestion must be flagged in repo mode",
+    );
+    assert.ok(
+      findings.some((d) => d.line === 3 && d.message.includes("Bash tool")),
+      "frontmatter description lock-in token Bash tool must be flagged in repo mode",
+    );
+
+    // 4. Linked root-level markdown file scanned in repo mode.
+    assert.ok(
+      findings.some((d) => d.filePath.endsWith("guide.md") && d.message.includes("WebFetch")),
+      "linked root-level guide.md must be scanned for harness lock-in in repo mode",
+    );
+    assert.ok(
+      findings.some((d) => d.filePath.endsWith("guide.md") && d.message.includes(".claude/")),
+      "linked root-level guide.md must be scanned for vendor config paths in repo mode",
+    );
+  });
+});
+
+test("portability/no-harness-lock-in: path:vendor-dir .mdc regex is linear on pathological single-line '(x' input", () => {
+  withTempRepo((dir) => {
+    writeSkill(
+      dir,
+      "redos-mdc",
+      `---\nname: redos-mdc\ndescription: "Ensure portability regex stays linear on adversarial input. Use when testing ReDoS."\n---\n\n${"(x".repeat(40_000)}\n`,
+    );
+    const start = performance.now();
+    const res = runDoctor({ rootDir: dir, mode: "repo" });
+    const elapsedMs = performance.now() - start;
+    assert.ok(
+      elapsedMs < 500,
+      `expected 80 KB '(x' portability scan to finish in < 500 ms, took ${elapsedMs.toFixed(1)} ms`,
+    );
+    assert.deepEqual(
+      res.diagnostics.filter((d) => d.ruleId === "portability/no-harness-lock-in"),
+      [],
+    );
+  });
+});

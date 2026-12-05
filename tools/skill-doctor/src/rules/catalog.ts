@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type {
   CatalogMetrics,
   Diagnostic,
@@ -15,13 +16,56 @@ import {
 } from "../parsers/bm25.ts";
 import { makeDiag } from "./diag.ts";
 
-const PROCEDURAL_STEP_LEAK_RE =
-  /(?:\bstep\s*1\b[\s\S]{0,120}\bstep\s*2\b|\bfirst\b[\s\S]{0,80}\bthen\b[\s\S]{0,80}\bfinally\b|\b1\)\s+[^\n]+\b2\)\s+)/i;
+const EXPLICIT_PROCEDURAL_LEAK_RE =
+  /(?:\bstep\s*1\b[\s\S]{0,120}\bstep\s*2\b|\bfirst\b[\s\S]{0,80}\bthen\b[\s\S]{0,80}\bfinally\b)/i;
+const NUMBERED_LIST_RE = /(?:^|[\s(])1\)\s+[^\n]+(?:^|[\s(])2\)\s+/i;
+const TRIGGER_CATEGORY_LIST_RE =
+  /\b(?:use|load|apply|trigger|invoke|activate|call|helpful|designed)\b[^.!?\n]{0,80}\b(?:when|if|for)\b[^.!?\n]{0,60}(?::\s*|\s+)\(?1\)/i;
 const MULTI_HOP_PIPELINE_RE = /\S+\s*(?:->|→)\s*\S+\s*(?:->|→)\s*\S+/;
 const TRIGGER_CUE_RE =
-  /\b(?:use\s+(?:when|for|if|to|this)|trigger|invoke|whenever|asks?\s+(?:to|for|about)|before\s+(?:committing|pushing|merging)|after\s+|when\s+(?:working|building|editing|debugging|reviewing|creating|running|writing|auditing|deploying|migrating))\b/i;
+  /\b(?:use\s+(?:when|for|if|to|this)|load\b[^.!?\n]{0,40}\b(?:when|before)\b|apply\s+(?:when|if|to|for)\b|runs?\s+when\b|before\s+(?:committing|pushing|merging|writing|changing|editing|deploying|creating|running)\b|for\b[^.!?\n]{0,60}\bwhen\b|trigger|invoke|whenever|asks?\s+(?:to|for|about)|after\s+|when\s+(?:working|building|editing|debugging|reviewing|creating|running|writing|auditing|deploying|migrating|planning|researching|implementing|changing|authoring|tempted))\b/i;
 const UNBOUNDED_ATTRACTOR_RE =
   /\b(?:any\s+coding\s+task|anything\s+the\s+user\s+asks|all\s+programming\s+tasks|general[- ]purpose\s+coding|everything\s+in\s+the\s+repo)\b/i;
+
+function hasProceduralStepLeak(desc: string): boolean {
+  if (EXPLICIT_PROCEDURAL_LEAK_RE.test(desc) || MULTI_HOP_PIPELINE_RE.test(desc)) {
+    return true;
+  }
+  return NUMBERED_LIST_RE.test(desc) && !TRIGGER_CATEGORY_LIST_RE.test(desc);
+}
+
+function getCanonicalSkillName(skill: SkillArtifact): string {
+  return skill.frontmatter.data && typeof skill.frontmatter.data["name"] === "string"
+    ? skill.frontmatter.data["name"].trim().toLowerCase()
+    : skill.name.toLowerCase();
+}
+
+function computeBundleDigest(skill: SkillArtifact): {
+  readonly allInspected: boolean;
+  readonly digest: string;
+} {
+  const hash = createHash("sha256");
+  hash.update("SKILL.md\0");
+  hash.update(skill.rawBytes);
+  hash.update("\0");
+  const sortedFiles = [...skill.files].sort((a, b) =>
+    a.relPath < b.relPath ? -1 : a.relPath > b.relPath ? 1 : 0,
+  );
+  let allInspected = !skill.skillMdTooLarge && skill.skillMdReadError === null;
+  for (const file of sortedFiles) {
+    hash.update(file.relPath);
+    hash.update("\0");
+    if (file.readSkipReason !== undefined || file.rawBytes === null) {
+      allInspected = false;
+      hash.update(`skip:${file.readSkipReason ?? "null"}:${file.sizeBytes}\0`);
+    } else {
+      hash.update(`file:${file.rawBytes.length}:`);
+      hash.update(createHash("sha256").update(file.rawBytes).digest("hex"));
+      hash.update("\0");
+    }
+  }
+  return { allInspected, digest: hash.digest("hex") };
+}
 
 const HARNESS_LABELS: Readonly<Record<HarnessBudgetReport["harness"], string>> = {
   "claude-code": "Claude Code",
@@ -40,22 +84,44 @@ export function runCatalogRules(params: {
   const { skills, mode, target = "default", catalogMetrics } = params;
   const diagnostics: Diagnostic[] = [];
 
-  // 1. catalog/duplicate-name (exact duplicates + normalized near-duplicates)
+  // 1. catalog/duplicate-name (exact duplicates with full-bundle comparison + normalized near-duplicates)
   const exactSeen = new Map<string, SkillArtifact>();
+  const bundleDigestCache = new Map<string, ReturnType<typeof computeBundleDigest>>();
   const normalizedSeen = new Map<string, SkillArtifact>();
   const allSkillNames = new Set<string>();
 
+  const getBundleDigest = (s: SkillArtifact) => {
+    const cached = bundleDigestCache.get(s.skillKey);
+    if (cached) return cached;
+    const computed = computeBundleDigest(s);
+    bundleDigestCache.set(s.skillKey, computed);
+    return computed;
+  };
+
   for (const skill of skills) {
-    const canonicalName =
-      skill.frontmatter.data && typeof skill.frontmatter.data["name"] === "string"
-        ? skill.frontmatter.data["name"].trim().toLowerCase()
-        : skill.name.toLowerCase();
+    const canonicalName = getCanonicalSkillName(skill);
     allSkillNames.add(canonicalName);
 
     const existingExact = exactSeen.get(canonicalName);
     if (existingExact) {
-      const identicalBytes = existingExact.rawBytes.equals(skill.rawBytes);
-      const relation = identicalBytes ? "identical copy" : "divergent content";
+      const identicalSkillMd = existingExact.rawBytes.equals(skill.rawBytes);
+      const existingBundle = getBundleDigest(existingExact);
+      const currentBundle = getBundleDigest(skill);
+      const identicalBundle =
+        identicalSkillMd &&
+        existingBundle.allInspected &&
+        currentBundle.allInspected &&
+        existingBundle.digest === currentBundle.digest;
+      const relation = identicalBundle
+        ? "identical copy"
+        : identicalSkillMd
+          ? "matching SKILL.md, divergent bundle files"
+          : "divergent content";
+      const hint = identicalBundle
+        ? "Remove or symlink the redundant physical copy so only one canonical root owns this skill."
+        : identicalSkillMd
+          ? "Inspect differing files under references/, scripts/, or assets/ before reconciling; do not blindly remove either copy."
+          : "Reconcile the divergent copies and keep each skill name unique across discovered roots.";
       diagnostics.push(
         makeDiag("catalog/duplicate-name", {
           mode,
@@ -65,9 +131,7 @@ export function runCatalogRules(params: {
           line: skill.frontmatter.keyLines.get("name") ?? 2,
           subject: `dup:${canonicalName}`,
           message: `Duplicate skill name "${canonicalName}" (${relation}) shadows "${existingExact.skillMdRelPath}" (${existingExact.rootLabel} vs ${skill.rootLabel})`,
-          hint: identicalBytes
-            ? "Remove or symlink the redundant physical copy so only one canonical root owns this skill."
-            : "Reconcile the divergent copies and keep each skill name unique across discovered roots.",
+          hint,
           llmEvalCode: [],
         }),
       );
@@ -135,11 +199,14 @@ export function runCatalogRules(params: {
   }
 
   // 3. catalog/trigger-collision (Jaccard + Okapi BM25 + unknown negative-trigger skill refs)
+  // Deduplicate physical duplicate names before Jaccard, BM25 IDF, and skillByName so duplicates
+  // neither skew IDF weights nor silently overwrite the primary owner's filePath.
   const activeSkills: {
     readonly skill: SkillArtifact;
     readonly desc: string;
     readonly tokens: ReadonlySet<string>;
   }[] = [];
+  const seenActiveNames = new Set<string>();
 
   for (const skill of skills) {
     const fm = skill.frontmatter.ok ? skill.frontmatter.data : null;
@@ -169,6 +236,9 @@ export function runCatalogRules(params: {
     }
 
     if (fm["disable-model-invocation"] === true) continue;
+    const canonicalName = getCanonicalSkillName(skill);
+    if (seenActiveNames.has(canonicalName)) continue;
+    seenActiveNames.add(canonicalName);
     const tokSet = new Set(tokenizeContent(`${skill.name} ${desc}`));
     activeSkills.push({ skill, desc, tokens: tokSet });
   }
@@ -235,7 +305,7 @@ export function runCatalogRules(params: {
     const { skill, desc } = item;
     const descLine = skill.frontmatter.keyLines.get("description") ?? 2;
 
-    if (PROCEDURAL_STEP_LEAK_RE.test(desc) || MULTI_HOP_PIPELINE_RE.test(desc)) {
+    if (hasProceduralStepLeak(desc)) {
       diagnostics.push(
         makeDiag("catalog/description-routing-smell", {
           mode,

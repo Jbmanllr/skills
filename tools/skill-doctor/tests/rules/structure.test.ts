@@ -154,3 +154,235 @@ test("structure/unreferenced-files & structure/hygiene-and-placeholders: scans r
     assert.equal(hygiene.filter((d) => d.message.includes("example-inside-fence")).length, 0);
   });
 });
+
+test("structure/broken-relative-link: resolves backtick-paths in references/*.md against skillDir and ignores Unicode ellipsis and possessive cross-skill refs", () => {
+  withTempRepo((dir) => {
+    const sDir = writeSkill(
+      dir,
+      "ref-backtick-base",
+      [
+        "---",
+        "name: ref-backtick-base",
+        'description: "Verify backtick path resolution inside references. Use when auditing references."',
+        "---",
+        "",
+        "Read [doc](references/doc.md) and [other](references/other.md).",
+        "Run `scripts/check.mjs` when needed.",
+        "See cloudflare and its `references/mcp.md`, or sibling-skill's `references/floor-guard.md`.",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(sDir, "references"), { recursive: true });
+    mkdirSync(join(sDir, "scripts"), { recursive: true });
+    writeFileSync(
+      join(sDir, "references", "doc.md"),
+      [
+        "# Doc",
+        "",
+        "Cite `references/other.md` and `scripts/check.mjs` from skill root.",
+        "Placeholder example: `references/…` must stay quiet.",
+        "Possessive sibling reference: test-gating's `references/hosted-ci.md` must stay quiet.",
+        "Broken Markdown link relative to references/: [missing](missing-sibling.md).",
+        "Broken backtick path from skill root: `references/truly-missing.md`.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    writeFileSync(join(sDir, "references", "other.md"), "# Other\n", "utf8");
+    writeFileSync(
+      join(sDir, "scripts", "check.mjs"),
+      "#!/usr/bin/env node\nconsole.log('ok');\n",
+      { mode: 0o755 },
+    );
+
+    const result = runDoctor({ rootDir: dir, mode: "repo" });
+    const linkFindings = result.diagnostics.filter((d) => d.ruleId === "structure/broken-relative-link");
+    assert.ok(
+      !linkFindings.some((d) => d.subject === "references/other.md"),
+      "backticked `references/other.md` inside references/doc.md must resolve against skillDir",
+    );
+    assert.ok(
+      !linkFindings.some((d) => d.subject === "scripts/check.mjs"),
+      "backticked `scripts/check.mjs` inside references/doc.md must resolve against skillDir",
+    );
+    assert.ok(
+      !linkFindings.some((d) => d.subject === "references/…"),
+      "Unicode ellipsis placeholder `references/…` must stay quiet",
+    );
+    assert.ok(
+      !linkFindings.some((d) => d.subject === "references/mcp.md"),
+      "possessive `its references/mcp.md` cross-skill ref must stay quiet",
+    );
+    assert.ok(
+      !linkFindings.some((d) => d.subject === "references/floor-guard.md"),
+      "possessive `'s references/floor-guard.md` cross-skill ref must stay quiet",
+    );
+    assert.ok(
+      !linkFindings.some((d) => d.subject === "references/hosted-ci.md"),
+      "possessive `'s references/hosted-ci.md` inside references/ must stay quiet",
+    );
+    assert.ok(
+      linkFindings.some((d) => d.filePath.endsWith("references/doc.md") && d.subject === "missing-sibling.md"),
+      "standard Markdown link [missing](missing-sibling.md) must still resolve relative to dirname(currentFile)",
+    );
+    assert.ok(
+      linkFindings.some((d) => d.filePath.endsWith("references/doc.md") && d.subject === "references/truly-missing.md"),
+      "truly missing backticked `references/truly-missing.md` must still be flagged",
+    );
+  });
+});
+
+test("structure: skips reading >2 MiB reference files in BFS traversal without raw readFileSync", () => {
+  withTempRepo((dir) => {
+    const sDir = writeSkill(
+      dir,
+      "oversize-bfs",
+      [
+        "---",
+        "name: oversize-bfs",
+        'description: "Ensure BFS traversal respects 2 MiB file cap. Use when checking structure."',
+        "---",
+        "",
+        "See [huge](references/huge.md).",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(sDir, "references"), { recursive: true });
+    // Over 2 MiB file containing a broken link — discovery skips reading rawBytes (rawBytes: null),
+    // so structure BFS must NOT reopen it with readFileSync and emit a link diagnostic from it.
+    const hugeContent =
+      "# Huge\n\nSee [broken-inside-oversize](does-not-exist.md).\n" + "a".repeat(2 * 1024 * 1024 + 128);
+    writeFileSync(join(sDir, "references", "huge.md"), hugeContent, "utf8");
+
+    const result = runDoctor({ rootDir: dir, mode: "repo" });
+    assert.ok(
+      result.diagnostics.some(
+        (d) => d.ruleId === "spec/file-integrity" && d.filePath.endsWith("references/huge.md"),
+      ),
+      "discovery must report oversize file via spec/file-integrity",
+    );
+    assert.equal(
+      result.diagnostics.filter(
+        (d) => d.ruleId === "structure/broken-relative-link" && d.subject === "does-not-exist.md",
+      ).length,
+      0,
+      "structure BFS must NOT bypass the 2 MiB discovery cap with raw readFileSync",
+    );
+  });
+});
+
+test("structure/unreferenced-files: blocks bundled evals/ directory and holdout manifests in --mode repo only", () => {
+  withTempRepo((dir) => {
+    const evalsSkill = writeSkill(
+      dir,
+      "bundled-evals",
+      '---\nname: bundled-evals\ndescription: "Test evals boundary. Use when checking repo boundaries."\n---\n\nRun checks.\n',
+    );
+    mkdirSync(join(evalsSkill, "evals"), { recursive: true });
+    writeFileSync(join(evalsSkill, "evals", "evals.json"), "{}\n", "utf8");
+
+    const holdoutSkill = writeSkill(
+      dir,
+      "bundled-holdout",
+      '---\nname: bundled-holdout\ndescription: "Test holdout manifest boundary. Use when checking repo boundaries."\n---\n\nRun checks.\n',
+    );
+    writeFileSync(join(holdoutSkill, "holdout.yaml"), "tasks: []\n", "utf8");
+
+    const repoRes = runDoctor({ rootDir: dir, mode: "repo" });
+    assert.ok(
+      repoRes.diagnostics.some(
+        (d) =>
+          d.ruleId === "structure/unreferenced-files" &&
+          d.skill === "bundled-evals" &&
+          d.severity === "error" &&
+          d.subject === "bundled-evals-dir",
+      ),
+      "bundled evals/ dir must emit a blocking error in --mode repo",
+    );
+    assert.ok(
+      repoRes.diagnostics.some(
+        (d) =>
+          d.ruleId === "structure/unreferenced-files" &&
+          d.skill === "bundled-holdout" &&
+          d.severity === "error" &&
+          d.subject?.startsWith("bundled-eval-manifest:"),
+      ),
+      "bundled holdout.yaml must emit a blocking error in --mode repo",
+    );
+
+    // In --mode catalog, third-party skills with evals/ must NOT trigger repo-only evals/ errors.
+    const catRes = runDoctor({ rootDir: dir, roots: [join(dir, "skills")], mode: "catalog" });
+    assert.equal(
+      catRes.diagnostics.filter(
+        (d) =>
+          d.subject === "bundled-evals-dir" || d.subject?.startsWith("bundled-eval-manifest:"),
+      ).length,
+      0,
+      "bundled evals/ boundary check must be repo-only",
+    );
+  });
+});
+
+test("structure/hygiene-and-placeholders: reports multiple home paths per line, allows /Users/you, catches mid-line [TODO:] and linked root markdown", () => {
+  withTempRepo((dir) => {
+    const sDir = writeSkill(
+      dir,
+      "hygiene-multi",
+      [
+        "---",
+        "name: hygiene-multi",
+        'description: "Verify hygiene multi-match and root linked docs. Use when auditing hygiene."',
+        "---",
+        "",
+        "Compare /Users/alice/one.md and /Users/bob/two.md on the same line.",
+        "Generic doc example: /Users/you/my_app stays quiet.",
+        "Complete this workflow and [TODO: fill remaining detail] before shipping.",
+        "Keep inline code `[TODO:]` documentation mentions quiet.",
+        "Read [root guide](guide.md) for more details.",
+        "",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(sDir, "guide.md"),
+      "# Root Guide\n\nFollow steps and [TODO: finish root guide] using /Users/carol/local.\n",
+      "utf8",
+    );
+
+    const result = runDoctor({ rootDir: dir, mode: "repo" });
+    const hygiene = result.diagnostics.filter((d) => d.ruleId === "structure/hygiene-and-placeholders");
+    assert.ok(
+      hygiene.some((d) => d.subject === "hardcoded-home:/Users/alice/one.md"),
+      "first home path on line must be reported",
+    );
+    assert.ok(
+      hygiene.some((d) => d.subject === "hardcoded-home:/Users/bob/two.md"),
+      "second home path on the same line must ALSO be reported",
+    );
+    assert.equal(
+      hygiene.filter((d) => d.message.includes("/Users/you/")).length,
+      0,
+      "generic /Users/you/... example must stay quiet",
+    );
+    assert.ok(
+      hygiene.some((d) => d.filePath.endsWith("SKILL.md") && d.line === 8 && d.message.includes("[TODO:")),
+      "mid-line [TODO: ...] placeholder must be detected",
+    );
+    assert.equal(
+      hygiene.filter((d) => d.filePath.endsWith("SKILL.md") && d.line === 9).length,
+      0,
+      "inline-code `[TODO:]` documentation mention must stay quiet",
+    );
+    assert.ok(
+      hygiene.some((d) => d.filePath.endsWith("guide.md") && d.message.includes("[TODO:")),
+      "linked root-level guide.md must be scanned for [TODO:] placeholders",
+    );
+    assert.ok(
+      hygiene.some((d) => d.filePath.endsWith("guide.md") && d.subject === "hardcoded-home:/Users/carol/local"),
+      "linked root-level guide.md must be scanned for hardcoded home paths",
+    );
+    const todoDiag = hygiene.find((d) => d.subject?.startsWith("todo:"));
+    const homeDiag = hygiene.find((d) => d.subject === "hardcoded-home:/Users/alice/one.md");
+    assert.equal(todoDiag?.autofix, "never", "non-autofixable [TODO:] findings should report autofix: never");
+    assert.equal(homeDiag?.autofix, "never", "non-autofixable hardcoded-home findings should report autofix: never");
+  });
+});

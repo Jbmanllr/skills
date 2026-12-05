@@ -264,3 +264,177 @@ test("catalog/description-routing-smell: catches procedural workflow leaks and c
     assert.equal(smells.filter((d) => d.skill === "clean-trigger").length, 0);
   });
 });
+
+test("catalog/duplicate-name: compares full bundle files and withholds deletion hint when SKILL.md matches but bundle files diverge", () => {
+  withTempRepo((dir) => {
+    const r1 = join(dir, "root1");
+    const r2 = join(dir, "root2");
+
+    // 1. Identical SKILL.md AND identical bundle files -> (identical copy) + deletion hint
+    writeSkillAt(r1, "full-match", "Audit SQL queries safely. Use when checking queries.");
+    mkdirSync(join(r1, "full-match", "references"), { recursive: true });
+    writeFileSync(join(r1, "full-match", "references", "guide.md"), "# Same Guide\n", "utf8");
+
+    writeSkillAt(r2, "full-match", "Audit SQL queries safely. Use when checking queries.");
+    mkdirSync(join(r2, "full-match", "references"), { recursive: true });
+    writeFileSync(join(r2, "full-match", "references", "guide.md"), "# Same Guide\n", "utf8");
+
+    // 2. Identical SKILL.md but DIFFERENT bundle file content -> (matching SKILL.md, divergent bundle files) & NO deletion hint
+    writeSkillAt(r1, "bundle-drift", "Audit network configs safely. Use when inspecting configs.");
+    mkdirSync(join(r1, "bundle-drift", "references"), { recursive: true });
+    writeFileSync(join(r1, "bundle-drift", "references", "notes.md"), "# Version A\n", "utf8");
+
+    writeSkillAt(r2, "bundle-drift", "Audit network configs safely. Use when inspecting configs.");
+    mkdirSync(join(r2, "bundle-drift", "references"), { recursive: true });
+    writeFileSync(join(r2, "bundle-drift", "references", "notes.md"), "# Version B (modified)\n", "utf8");
+
+    const result = runDoctor({ rootDir: dir, roots: [r1, r2], mode: "catalog" });
+    const dupFindings = result.diagnostics.filter((d) => d.ruleId === "catalog/duplicate-name");
+
+    const fullMatch = dupFindings.find((d) => d.skill === "full-match");
+    assert.ok(fullMatch, "expected duplicate finding for full-match");
+    assert.ok(fullMatch.message.includes("(identical copy)"));
+    assert.ok(fullMatch.hint?.includes("Remove or symlink"));
+
+    const bundleDrift = dupFindings.find((d) => d.skill === "bundle-drift");
+    assert.ok(bundleDrift, "expected duplicate finding for bundle-drift");
+    assert.ok(
+      bundleDrift.message.includes("(matching SKILL.md, divergent bundle files)"),
+      `expected bundle divergence label, got: ${bundleDrift.message}`,
+    );
+    assert.ok(
+      !bundleDrift.hint?.includes("Remove or symlink"),
+      `must withhold blind deletion hint when bundle files diverge, got: ${bundleDrift.hint}`,
+    );
+  });
+});
+
+test("catalog/trigger-collision: deduplicates physical duplicate names before BM25 IDF and preserves primary owner filePath", () => {
+  withTempRepo((dir) => {
+    const r1 = join(dir, "root1");
+    const r2 = join(dir, "root2");
+
+    // Two skills crafted to trigger a BM25-only collision (Jaccard 0.36 <= 0.40, BM25 margin 0.121 < 0.15):
+    const alphaDesc = "Tune postgres pools, failover timeouts, and sql queries. Use when debugging sql.";
+    writeSkillAt(r1, "alpha-ops", alphaDesc);
+    writeSkillAt(
+      r1,
+      "postgres-pools",
+      "Tune postgres pools, failover timeouts, sql queries, and debugging postgres pools sql. Use when auditing indexes, schemas, views, triggers, locks, partitions, tables, roles, grants, vacuums, replicas.",
+    );
+    writeSkillAt(
+      r1,
+      "gamma-css",
+      "Audit responsive flexbox layouts and tailwind typography scales. Use when styling web pages.",
+    );
+    writeSkillAt(
+      r1,
+      "delta-git",
+      "Rebase feature branches and resolve merge conflicts cleanly. Use when tidying git history.",
+    );
+
+    // Physical duplicate of alpha-ops in r2 — must NOT skew BM25 IDF, emit duplicate collisions,
+    // or overwrite skillByName with root2's filePath!
+    writeSkillAt(r2, "alpha-ops", alphaDesc);
+
+    const baseline = runDoctor({ rootDir: dir, roots: [r1], mode: "catalog" });
+    const baseCollisions = baseline.diagnostics.filter((d) => d.ruleId === "catalog/trigger-collision");
+    assert.ok(
+      baseCollisions.some((d) => d.skill === "alpha-ops" && d.subject?.startsWith("bm25:")),
+      `expected BM25 collision on alpha-ops in single-root baseline, got: ${JSON.stringify(baseCollisions)}`,
+    );
+
+    const withDup = runDoctor({ rootDir: dir, roots: [r1, r2], mode: "catalog" });
+    const dupCollisions = withDup.diagnostics.filter((d) => d.ruleId === "catalog/trigger-collision");
+    assert.equal(
+      dupCollisions.length,
+      baseCollisions.length,
+      `adding physical duplicate copy must not duplicate collision diagnostics (${dupCollisions.length} vs ${baseCollisions.length})`,
+    );
+    const alphaBm25 = dupCollisions.find((d) => d.skill === "alpha-ops" && d.subject?.startsWith("bm25:"));
+    const baseAlphaBm25 = baseCollisions.find((d) => d.skill === "alpha-ops" && d.subject?.startsWith("bm25:"));
+    assert.ok(alphaBm25 && baseAlphaBm25);
+    assert.ok(
+      alphaBm25.filePath.includes("root1"),
+      `primary owner filePath in root1 must not be overwritten by duplicate in root2, got: ${alphaBm25.filePath}`,
+    );
+    assert.equal(
+      alphaBm25.message,
+      baseAlphaBm25.message,
+      "physical duplicate copy must not skew BM25 IDF scores/margins",
+    );
+  });
+});
+
+test("catalog/description-routing-smell: stays quiet on numbered trigger-category lists and broadened trigger cues while catching real leaks", () => {
+  withTempRepo((dir) => {
+    const root = join(dir, "skills");
+    writeSkillAt(
+      root,
+      "ai-sdk-like",
+      "Answer questions about the SDK. Use when developers: (1) Ask about streaming functions, (2) Want to build chatbots, (3) Have questions about providers, (4) Use React hooks.",
+    );
+    writeSkillAt(
+      root,
+      "load-when-skill",
+      "Load automatically when planning, researching, or implementing backend workflows.",
+    );
+    writeSkillAt(
+      root,
+      "apply-when-skill",
+      "Apply when tempted to ask about reversible choices in unattended runs.",
+    );
+    writeSkillAt(
+      root,
+      "runs-when-skill",
+      "Evaluate product surface changes before shipping. Also runs when the user types /product-thinking.",
+    );
+    writeSkillAt(
+      root,
+      "before-writing-skill",
+      "Load this skill BEFORE writing or changing database tables, migrations, or indexes.",
+    );
+    writeSkillAt(
+      root,
+      "for-when-skill",
+      "Portable guidance for authoring a skill when the host has no native creator.",
+    );
+    writeSkillAt(
+      root,
+      "real-numbered-leak",
+      "Audit databases by running: 1) dump schema, 2) inspect plans, 3) rewrite queries. Use when tuning SQL.",
+    );
+    writeSkillAt(
+      root,
+      "no-cue-skill",
+      "Formats JSON schemas and normalizes key ordering across workspace artifacts.",
+    );
+
+    const res = runDoctor({ rootDir: dir, mode: "repo" });
+    const smells = res.diagnostics.filter((d) => d.ruleId === "catalog/description-routing-smell");
+
+    for (const cleanSlug of [
+      "ai-sdk-like",
+      "load-when-skill",
+      "apply-when-skill",
+      "runs-when-skill",
+      "before-writing-skill",
+      "for-when-skill",
+    ]) {
+      assert.deepEqual(
+        smells.filter((d) => d.skill === cleanSlug),
+        [],
+        `expected ${cleanSlug} to have 0 description-routing-smell findings, got: ${JSON.stringify(smells.filter((d) => d.skill === cleanSlug))}`,
+      );
+    }
+
+    assert.ok(
+      smells.some((d) => d.skill === "real-numbered-leak" && d.subject === "procedural-leak"),
+      "numbered procedural workflow steps must still trigger procedural-leak",
+    );
+    assert.ok(
+      smells.some((d) => d.skill === "no-cue-skill" && d.subject === "missing-trigger-cue"),
+      "description genuinely lacking any trigger cue must still trigger missing-trigger-cue",
+    );
+  });
+});

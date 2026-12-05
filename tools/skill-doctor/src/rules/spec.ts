@@ -1,5 +1,6 @@
-import { existsSync, readFileSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Diagnostic, DoctorMode, SkillArtifact } from "../types.ts";
 import {
   HARNESS_LIMITS,
@@ -14,6 +15,101 @@ const YAML_11_BOOL_SCALARS = new Set(["yes", "no", "on", "off", "y", "n"]);
 const SKILLS_SH_ALLOWED_KEYS = new Set(["$schema", "schema", "notGrouped", "groupings", "paths"]);
 const SKILLS_SH_GROUP_ALLOWED_KEYS = new Set(["title", "description", "skills"]);
 const SKILLS_SH_PATH_RE = /^\.\/[^\\]+$/;
+
+function hashBytes10(buf: Buffer): string {
+  return createHash("sha256").update(buf).digest("hex").slice(0, 10);
+}
+
+function hashText10(text: string): string {
+  return createHash("sha256").update(text, "utf8").digest("hex").slice(0, 10);
+}
+
+function safeReadlink(absPath: string): string {
+  try {
+    return readlinkSync(absPath);
+  } catch {
+    return "";
+  }
+}
+
+function hashSymlinkOrPath(absPath: string, relLabel: string): string {
+  const target = safeReadlink(absPath);
+  return hashText10(target ? `symlink:${relLabel}->${target}` : `symlink:${relLabel}`);
+}
+
+function hashStatOrPath(absPath: string, relLabel: string, detail = ""): string {
+  try {
+    const st = lstatSync(absPath);
+    const fileType = st.mode & 0o170000;
+    const linkTarget = st.isSymbolicLink() ? safeReadlink(absPath) : "";
+    return hashText10(`stat:${relLabel}:${fileType}:${st.size}:${linkTarget}:${detail}`);
+  } catch {
+    return hashText10(`nostat:${relLabel}:${detail}`);
+  }
+}
+
+function isOutsideRelativePath(rel: string): boolean {
+  return rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || isAbsolute(rel);
+}
+
+function resolveContainedSkillsShPath(rootDir: string, entry: string): string | null {
+  const abs = resolve(rootDir, entry);
+  const lexRel = relative(rootDir, abs);
+  if (lexRel === "" || isOutsideRelativePath(lexRel)) {
+    return null;
+  }
+
+  let canonicalRoot: string;
+  try {
+    canonicalRoot = realpathSync(rootDir);
+  } catch {
+    canonicalRoot = resolve(rootDir);
+  }
+
+  // Enforce canonical realpath containment so symlinked paths inside the repo cannot escape it.
+  let entryExistsOrIsLink = false;
+  try {
+    lstatSync(abs);
+    entryExistsOrIsLink = true;
+  } catch {
+    entryExistsOrIsLink = false;
+  }
+
+  if (entryExistsOrIsLink) {
+    let realTarget: string;
+    try {
+      realTarget = realpathSync(abs);
+    } catch {
+      // Broken or cyclic symlink: fail closed.
+      return null;
+    }
+    const realRel = relative(canonicalRoot, realTarget);
+    if (realRel === "" || isOutsideRelativePath(realRel)) {
+      return null;
+    }
+    return abs;
+  }
+
+  // Path does not exist yet: walk up to deepest existing ancestor and verify it stays inside canonicalRoot.
+  let probe = dirname(abs);
+  while (true) {
+    if (existsSync(probe)) {
+      try {
+        const realProbe = realpathSync(probe);
+        const probeRel = relative(canonicalRoot, realProbe);
+        if (isOutsideRelativePath(probeRel)) {
+          return null;
+        }
+        return abs;
+      } catch {
+        return null;
+      }
+    }
+    const parent = dirname(probe);
+    if (parent === probe) return null;
+    probe = parent;
+  }
+}
 
 function isQuotedYamlScalar(raw: string): boolean {
   return (
@@ -50,13 +146,15 @@ export function runSpecRulesOnSkill(
   }
 
   // 2. spec/file-integrity (SKILL.md + whole-payload Gate 0 coverage & symlink checks)
+  // Every subject is bound to a 10-hex SHA-256 content/target/stat hash so `--allow-security-baseline`
+  // can never mask a swapped payload at the same path.
   if (skill.skillMdTooLarge) {
     diagnostics.push(
       makeDiag("spec/file-integrity", {
         mode,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
-        subject: "skill-md-oversize",
+        subject: `skill-md-oversize:${hashStatOrPath(skill.skillMdAbsPath, skill.skillMdRelPath)}`,
         message: `SKILL.md exceeds ${HARNESS_LIMITS.maxSkillMdReadBytes.toLocaleString("en-US")} byte safety read limit and could not be scanned completely`,
         llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
@@ -68,7 +166,7 @@ export function runSpecRulesOnSkill(
         mode,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
-        subject: "skill-md-unreadable",
+        subject: `skill-md-unreadable:${hashStatOrPath(skill.skillMdAbsPath, skill.skillMdRelPath, skill.skillMdReadError)}`,
         message: `SKILL.md could not be read: ${skill.skillMdReadError}`,
         llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
@@ -80,7 +178,7 @@ export function runSpecRulesOnSkill(
         mode,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
-        subject: "invalid-utf8",
+        subject: `invalid-utf8:${hashBytes10(skill.rawBytes)}`,
         message: "SKILL.md is not valid UTF-8",
         llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
@@ -92,19 +190,23 @@ export function runSpecRulesOnSkill(
         mode,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
-        subject: "nul-byte",
+        subject: `nul-byte:${hashBytes10(skill.rawBytes)}`,
         message: "SKILL.md contains NUL (0x00) bytes",
         llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
     );
   }
   if (skill.actualSkillMdFilename !== "SKILL.md") {
+    const casingHash =
+      skill.rawBytes.length > 0
+        ? hashBytes10(skill.rawBytes)
+        : hashStatOrPath(skill.skillMdAbsPath, skill.skillMdRelPath, skill.actualSkillMdFilename);
     diagnostics.push(
       makeDiag("spec/file-integrity", {
         mode,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
-        subject: "filename-casing",
+        subject: `filename-casing:${skill.actualSkillMdFilename}:${casingHash}`,
         message: `Skill manifest must use exact filename "SKILL.md" (found "${skill.actualSkillMdFilename}")`,
         llmEvalCode: ["G0_INVALID_MANIFEST"],
       }),
@@ -116,7 +218,7 @@ export function runSpecRulesOnSkill(
         mode,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
-        subject: "skill-md-symlink",
+        subject: `skill-md-symlink:${hashSymlinkOrPath(skill.skillMdAbsPath, skill.skillMdRelPath)}`,
         message: "SKILL.md is a symlink; Codex silently skips symlinked SKILL.md files",
         hint: "Store SKILL.md as a regular file (symlink the parent skill directory instead if needed).",
         llmEvalCode: ["SKILL_MD_SYMLINK", "G0_SYMLINK_OR_SPECIAL"],
@@ -129,7 +231,7 @@ export function runSpecRulesOnSkill(
         mode,
         skill: skill.name,
         filePath: skill.skillMdRelPath,
-        subject: "skill-dir-symlink",
+        subject: `skill-dir-symlink:${hashSymlinkOrPath(skill.skillDir, skill.skillMdRelPath)}`,
         message: "Skill directory is a symlink inside repository; store authored skills as regular directories",
         llmEvalCode: ["G0_SYMLINK_OR_SPECIAL"],
       }),
@@ -147,7 +249,7 @@ export function runSpecRulesOnSkill(
           mode,
           skill: skill.name,
           filePath,
-          subject: `payload-symlink:${file.relPath}`,
+          subject: `payload-symlink:${file.relPath}:${hashSymlinkOrPath(file.absPath, file.relPath)}`,
           message: `Symlink "${file.relPath}" inside skill payload is forbidden (can escape skill root or evade static Gate 0 scanning)`,
           llmEvalCode: ["G0_SYMLINK_OR_SPECIAL"],
         }),
@@ -158,7 +260,7 @@ export function runSpecRulesOnSkill(
           mode,
           skill: skill.name,
           filePath,
-          subject: `payload-special:${file.relPath}`,
+          subject: `payload-special:${file.relPath}:${hashStatOrPath(file.absPath, file.relPath)}`,
           message: `Non-regular special file "${file.relPath}" inside skill payload cannot be scanned safely`,
           llmEvalCode: ["G0_SYMLINK_OR_SPECIAL"],
         }),
@@ -169,7 +271,7 @@ export function runSpecRulesOnSkill(
           mode,
           skill: skill.name,
           filePath,
-          subject: `payload-oversize:${file.relPath}`,
+          subject: `payload-oversize:${file.relPath}:${hashStatOrPath(file.absPath, file.relPath, String(file.sizeBytes))}`,
           message: `Payload file "${file.relPath}" (${file.sizeBytes.toLocaleString("en-US")} bytes) exceeds ${HARNESS_LIMITS.maxGate0ReadBytes.toLocaleString("en-US")}-byte Gate 0 scan limit (incomplete security coverage)`,
           hint: "Remove large artifacts from skill bundles so Gate 0 can inspect 100% of payload bytes.",
           llmEvalCode: [],
@@ -181,7 +283,7 @@ export function runSpecRulesOnSkill(
           mode,
           skill: skill.name,
           filePath,
-          subject: `payload-unreadable:${file.relPath}`,
+          subject: `payload-unreadable:${file.relPath}:${hashStatOrPath(file.absPath, file.relPath)}`,
           message: `Payload file "${file.relPath}" could not be read for Gate 0 security inspection`,
           llmEvalCode: [],
         }),
@@ -192,7 +294,7 @@ export function runSpecRulesOnSkill(
           mode,
           skill: skill.name,
           filePath,
-          subject: `payload-forbidden-dir:${file.relPath}`,
+          subject: `payload-forbidden-dir:${file.relPath}:${hashStatOrPath(file.absPath, file.relPath)}`,
           message: `Forbidden directory "${file.relPath}/" inside skill payload (nested .git and node_modules directories are disallowed to prevent Gate 0 evasion)`,
           hint: "Remove nested .git or node_modules directories from inside the skill directory.",
           llmEvalCode: ["G0_SYMLINK_OR_SPECIAL"],
@@ -507,7 +609,10 @@ export function runSpecRulesOnSkill(
               line: metaLine,
               subject: `metadata.${k}`,
               message: `\`metadata.${k}\` must be a string value per agentskills.io specification (got ${v === null ? "null" : Array.isArray(v) ? "array" : typeof v})`,
-              hint: `Quote non-string scalars (e.g. ${k}: "${String(v)}").`,
+              hint:
+                v !== null && typeof v === "object"
+                  ? "Flatten nested metadata objects or arrays into flat string key-value pairs."
+                  : `Quote non-string scalars (e.g. ${k}: "${String(v)}").`,
               llmEvalCode: [],
             }),
           );
@@ -571,10 +676,9 @@ export function extractValidSkillsShPaths(rootDir: string): readonly string[] {
     const valid: string[] = [];
     for (const p of paths) {
       if (typeof p !== "string" || !SKILLS_SH_PATH_RE.test(p)) continue;
-      const abs = resolve(rootDir, p);
-      const rel = relative(rootDir, abs);
-      if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) continue;
-      valid.push(abs);
+      const contained = resolveContainedSkillsShPath(rootDir, p);
+      if (contained === null) continue;
+      valid.push(contained);
     }
     return valid;
   } catch {
@@ -721,16 +825,15 @@ export function runSkillsShConfigRule(
           );
           continue;
         }
-        const abs = resolve(rootDir, entry);
-        const rel = relative(rootDir, abs);
-        if (rel === "" || rel.startsWith("..") || isAbsolute(rel)) {
+        const contained = resolveContainedSkillsShPath(rootDir, entry);
+        if (contained === null) {
           diagnostics.push(
             makeDiag("spec/fields-and-config", {
               mode,
               skill: "skills.sh.json",
               filePath: "skills.sh.json",
               subject: `paths[${idx}]`,
-              message: `skills.sh.json: paths[${idx}] ("${entry}") must stay inside the repository (and cannot be repository root)`,
+              message: `skills.sh.json: paths[${idx}] ("${entry}") must resolve canonically inside the repository (no symlink escapes or repository root)`,
               llmEvalCode: [],
             }),
           );

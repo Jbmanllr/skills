@@ -48,7 +48,7 @@ Each study, harness specification, and tool benchmark has **one canonical owning
 
 ## 3. Repository Boundary: `Jbmanllr/skills` vs. `Jbmanllr/llm-eval`
 
-This archive intentionally avoids duplicating behavioral evaluation infrastructure or statistical methodology owned by the private sibling repository `Jbmanllr/llm-eval` *(currently `pre-release` on `feat/v0.1-core`)*:
+This archive intentionally avoids duplicating behavioral evaluation infrastructure or statistical methodology owned by the private sibling repository `Jbmanllr/llm-eval` *(private, `pre-release`; `v0.1` core merged on `main` via PR `#44`)*:
 
 | Topic | Owned by `Jbmanllr/skills/docs/research/` (Here) | Owned by `Jbmanllr/llm-eval` (`docs/research/`, private sibling) |
 | --- | --- | --- |

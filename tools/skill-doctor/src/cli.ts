@@ -258,6 +258,10 @@ export function runCli(
     io.stderr("CLI error: --fix is forbidden in --mode catalog (catalog audits are strictly read-only).\n");
     return EXIT_USAGE;
   }
+  if (v.roots !== undefined && mode === "repo") {
+    io.stderr("CLI error: --roots is only valid in --mode catalog.\n");
+    return EXIT_USAGE;
+  }
 
   const targetRaw = v.target ?? "default";
   if (targetRaw !== "default" && targetRaw !== "copilot-cli") {
@@ -299,12 +303,17 @@ export function runCli(
     }
   }
 
-  const roots = v.roots
-    ? v.roots
-        .split(",")
-        .map((s) => s.trim())
-        .filter((s) => s.length > 0)
-    : undefined;
+  let roots: string[] | undefined;
+  if (v.roots !== undefined) {
+    roots = v.roots
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (roots.length === 0) {
+      io.stderr("CLI error: --roots requires at least one non-empty directory path.\n");
+      return EXIT_USAGE;
+    }
+  }
 
   let result;
   try {
@@ -334,7 +343,13 @@ export function runCli(
     const generated = createBaselineFromResult(result, baseline, {
       includeSecurity: v["allow-security-baseline"],
     });
-    writeFileSync(v["write-baseline"], JSON.stringify(generated, null, 2) + "\n", "utf8");
+    try {
+      writeFileSync(v["write-baseline"], JSON.stringify(generated, null, 2) + "\n", "utf8");
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      io.stderr(`Config error: Unable to write baseline file "${v["write-baseline"]}": ${msg}\n`);
+      return EXIT_CONFIG;
+    }
   }
 
   if (v.score) {

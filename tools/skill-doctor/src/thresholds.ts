@@ -53,7 +53,6 @@ export const HARNESS_LIMITS = {
   /** Codex catalog budget: 2% of known context window (uncapped by default), 8,000-char fallback; 10,000-token cap applies only to explicit max_context_tokens overrides. */
   codexCatalogBudgetFraction: 0.02,
   codexCatalogFallbackChars: 8_000,
-  codexCatalogMaxTokens: 10_000,
   /** Antigravity aggregate customization budget (skills + subagents + workflows + MCP). */
   antigravityAggregateBudgetTokens: 20_000,
   /** Copilot CLI v1.0.105 full-description listing cap (dated NVIDIA/SkillEvaluator probe CP-LIST-BUDGET). */
@@ -64,6 +63,8 @@ export const HARNESS_LIMITS = {
   acesModelInvokedSkillWarningCount: 50,
   /** Max file size read in full for Gate 0 scanning (2 MiB). */
   maxGate0ReadBytes: 2 * 1024 * 1024,
+  /** Max single-line (or logical continuation) character length scanned by regex extractors and directive scanners (16 KB) against quadratic ReDoS. */
+  maxRegexLineLength: 16_384,
   /** Max SKILL.md read cap before reporting an explicit oversize error (2 MiB). */
   maxSkillMdReadBytes: 2 * 1024 * 1024,
   /** Bounded zlib inflate ceiling for PNG zTXt chunks (aligned with llm-eval _gate0.py). */
@@ -91,7 +92,7 @@ export const OPEN_PORTABLE_FRONTMATTER_KEYS = new Set<string>([
   "metadata",
 ]);
 
-/** Experimental 6th agentskills.io key (warned on in --mode repo). */
+/** Experimental 6th agentskills.io key (blocking error in --mode repo; info in --mode catalog). */
 export const EXPERIMENTAL_SPEC_KEY = "allowed-tools";
 
 /** Known harness-specific frontmatter keys (error in repo mode, inventory in catalog mode). */

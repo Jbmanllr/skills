@@ -46,18 +46,22 @@ const TTY_GUARD_RE =
 export function readGitIndexModes(repoRoot: string): ReadonlyMap<string, string> {
   const modes = new Map<string, string>();
   try {
-    const out = execFileSync("git", ["ls-files", "--stage"], {
+    const out = execFileSync("git", ["ls-files", "--stage", "-z"], {
       cwd: repoRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
-    for (const line of out.split("\n")) {
-      if (!line) continue;
-      const tabIdx = line.indexOf("\t");
+    for (const entry of out.split("\0")) {
+      if (!entry) continue;
+      const tabIdx = entry.indexOf("\t");
       if (tabIdx === -1) continue;
-      const mode = line.slice(0, 6);
-      const path = line.slice(tabIdx + 1);
+      const mode = entry.slice(0, 6);
+      const path = entry.slice(tabIdx + 1);
       modes.set(path, mode);
+      const nfc = path.normalize("NFC");
+      if (nfc !== path) {
+        modes.set(nfc, mode);
+      }
     }
   } catch {
     // Not a git repository or git unavailable; caller falls back to filesystem stat.
@@ -125,6 +129,7 @@ export function runScriptRulesOnSkill(params: {
           subject: "missing-shebang",
           message: `Shell script "${file.relPath}" is missing a portable shebang (e.g. #!/usr/bin/env sh)`,
           llmEvalCode: [],
+          autofix: "never",
         }),
       );
     }
@@ -134,7 +139,8 @@ export function runScriptRulesOnSkill(params: {
         sep === "\\"
           ? relative(repoRoot, file.absPath).replaceAll("\\", "/")
           : relative(repoRoot, file.absPath);
-      const gitMode = gitIndexModes.get(repoRelPosix);
+      const gitMode =
+        gitIndexModes.get(repoRelPosix) ?? gitIndexModes.get(repoRelPosix.normalize("NFC"));
       // On Windows NTFS, untracked files have no POSIX +x bit; enforce Git index 100755 when tracked.
       const isExecutable =
         gitMode !== undefined
@@ -154,6 +160,7 @@ export function runScriptRulesOnSkill(params: {
             message: `Script "${file.relPath}" has a shebang but lacks the executable bit (${gitMode ? `Git index ${gitMode}` : "filesystem mode"})`,
             hint: "Run `chmod +x` (or `git update-index --chmod=+x`), or apply `--fix --unsafe`.",
             llmEvalCode: [],
+            autofix: "unsafe",
           }),
         );
       }
@@ -170,6 +177,7 @@ export function runScriptRulesOnSkill(params: {
           message: `Script "${file.relPath}" runs package manager auto-install at runtime, which breaks offline/sandboxed harnesses`,
           hint: "Prefer zero-dependency Node 22 or POSIX sh scripts.",
           llmEvalCode: [],
+          autofix: "never",
         }),
       );
     }

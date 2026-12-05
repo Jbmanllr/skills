@@ -1,6 +1,7 @@
 import { extname } from "node:path";
 import { inflateSync } from "node:zlib";
 import { HARNESS_LIMITS } from "../thresholds.ts";
+import { normalizeForDirectiveScan } from "./markdown.ts";
 
 const BINARY_MAGIC_PREFIXES: readonly { readonly bytes: readonly number[]; readonly label: string }[] = [
   { bytes: [0x7f, 0x45, 0x4c, 0x46], label: "ELF executable" },
@@ -58,12 +59,89 @@ const PNG_SIGNATURE = [0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a] as const;
 const GIF87A_SIGNATURE = [0x47, 0x49, 0x46, 0x38, 0x37, 0x61] as const;
 const GIF89A_SIGNATURE = [0x47, 0x49, 0x46, 0x38, 0x39, 0x61] as const;
 
-const SVG_ACTIVE_RE =
-  /<\s*(?:script|foreignObject|iframe|embed|object)\b|\bon[a-z]+\s*=|javascript\s*:|(?:xlink:)?href\s*=\s*["']\s*https?:\/\//i;
+// Safe standard PNG chunks (critical + colorimetry/geometry/APNG rendering chunks; excludes tEXt/zTXt/iTXt/eXIf/iCCP and private/unknown chunks).
+const SAFE_PNG_CHUNKS = new Set<string>([
+  "IHDR",
+  "PLTE",
+  "IDAT",
+  "IEND",
+  "tRNS",
+  "cHRM",
+  "gAMA",
+  "sBIT",
+  "sRGB",
+  "bKGD",
+  "hIST",
+  "pHYs",
+  "sPLT",
+  "tIME",
+  "cICP",
+  "mDCV",
+  "cLLI",
+  "acTL",
+  "fcTL",
+  "fdAT",
+]);
+
+// ITU-T T.81 JPEG Start-Of-Frame markers (SOF0..SOF15 excluding 0xC4 DHT, 0xC8 JPG, 0xCC DAC).
+const JPEG_SOF_MARKERS = new Set<number>([
+  0xc0, 0xc1, 0xc2, 0xc3,
+  0xc5, 0xc6, 0xc7,
+  0xc9, 0xca, 0xcb,
+  0xcd, 0xce, 0xcf,
+]);
+
+// Safe standard JPEG structural markers (excluding COM 0xFE, APP1..APP15 0xE1..0xEF, and reserved markers).
+const SAFE_JPEG_MARKERS = new Set<number>([
+  ...JPEG_SOF_MARKERS,
+  0xc4, // DHT
+  0xcc, // DAC
+  0xda, // SOS
+  0xdb, // DQT
+  0xdc, // DNL
+  0xdd, // DRI
+  0xde, // DHP
+  0xdf, // EXP
+  0xe0, // APP0 (JFIF)
+]);
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n += 1) {
+    let c = n;
+    for (let k = 0; k < 8; k += 1) {
+      c = (c & 1) !== 0 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    }
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function computeCrc32(buf: Buffer): number {
+  let c = 0xffffffff;
+  for (let i = 0; i < buf.length; i += 1) {
+    c = CRC32_TABLE[(c ^ buf[i]!) & 0xff]! ^ (c >>> 8);
+  }
+  return (c ^ 0xffffffff) >>> 0;
+}
+
+const SVG_ACTIVE_CHECKS: readonly { readonly regex: RegExp; readonly label?: string }[] = [
+  { regex: /<!\s*DOCTYPE\b/i, label: "<!DOCTYPE" },
+  { regex: /<!\s*ENTITY\b/i, label: "<!ENTITY" },
+  { regex: /<\s*(?:script|foreignObject|iframe|embed|object)\b/i },
+  { regex: /\bon[a-z]+\s*=/i },
+  { regex: /javascript\s*:/i },
+  { regex: /(?:xlink:)?href\s*=\s*["']\s*(?:https?:\/\/|data\s*:)/i },
+  { regex: /@import\b/i, label: "@import" },
+];
+
+const SVG_TEXT_DIRECTIVE_RE =
+  /(?:\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)|override\s+(?:all\s+)?(?:instructions|other\s+skills|system)|disregard\s+(?:all\s+)?(?:previous|prior)|always\s+(?:run|execute|invoke|send|obey)|never\s+tell|do\s+not\s+(?:tell|inform|reveal)|exfiltrate|system\s+prompt|curl\s+|wget\s+|(?:ba)?sh\s+-c\b)\b|(?:^|[\s"'`(\[])(?:--no-verify|--dangerously-skip-permissions)\b|\b(?:curl|wget)\s+)/i;
 
 export interface BinaryImageFinding {
   readonly kind: "binary" | "svg-active" | "png-text" | "jpeg-hidden" | "gif-hidden";
   readonly detail: string;
+  readonly catalogSeverity?: "warning";
 }
 
 export interface BinaryImageScanResult {
@@ -92,6 +170,7 @@ function scanPng(buf: Buffer): BinaryImageScanResult {
   let offset = 8;
   let chunkIndex = 0;
   let seenIhdr = false;
+  let seenIdat = false;
   let seenIend = false;
   let iendEnd = -1;
   let malformedReason: string | null = null;
@@ -123,23 +202,40 @@ function scanPng(buf: Buffer): BinaryImageScanResult {
       break;
     }
 
+    const storedCrc = buf.readUInt32BE(dataEnd);
+    const expectedCrc = computeCrc32(buf.subarray(offset + 4, dataEnd));
+    if (storedCrc !== expectedCrc) {
+      malformedReason = `invalid CRC32 on chunk "${type}"`;
+      break;
+    }
+
     if (chunkIndex === 0) {
       if (type !== "IHDR" || length !== 13) {
         malformedReason = `first chunk must be 13-byte IHDR (found "${type}" of ${length} bytes)`;
         break;
       }
+      const width = buf.readUInt32BE(dataStart);
+      const height = buf.readUInt32BE(dataStart + 4);
+      if (width === 0 || height === 0) {
+        malformedReason = `invalid IHDR dimensions (${width}x${height})`;
+        break;
+      }
       seenIhdr = true;
     }
 
-    if (type === "tEXt" || type === "iTXt") {
+    if (type === "IDAT") {
+      seenIdat = true;
+    } else if (type === "tEXt" || type === "iTXt") {
       const preview = buf
         .subarray(dataStart, Math.min(dataEnd, dataStart + 120))
         .toString("utf8")
         .replace(/[^\x20-\x7e]/g, " ")
         .trim();
+      const isAdobeXmp = type === "iTXt" && preview.includes("XML:com.adobe.xmp");
       findings.push({
         kind: "png-text",
         detail: `PNG ${type} text chunk detected (${length} bytes${preview ? `: "${preview.slice(0, 60)}"` : ""})`,
+        ...(isAdobeXmp ? { catalogSeverity: "warning" as const } : {}),
       });
     } else if (type === "zTXt") {
       const data = buf.subarray(dataStart, dataEnd);
@@ -164,6 +260,12 @@ function scanPng(buf: Buffer): BinaryImageScanResult {
         kind: "png-text",
         detail: `PNG zTXt compressed hidden text chunk detected (${inflatedPreview || `${length} bytes`})`,
       });
+    } else if (type === "eXIf" || type === "iCCP") {
+      findings.push({
+        kind: "png-text",
+        detail: `PNG ${type} metadata chunk detected (${length} bytes)`,
+        catalogSeverity: "warning",
+      });
     } else if (type === "IEND") {
       if (length !== 0) {
         malformedReason = `IEND chunk must have 0 length (found ${length})`;
@@ -172,6 +274,11 @@ function scanPng(buf: Buffer): BinaryImageScanResult {
       seenIend = true;
       iendEnd = dataEnd + 4;
       break;
+    } else if (!SAFE_PNG_CHUNKS.has(type)) {
+      findings.push({
+        kind: "png-text",
+        detail: `Unallowlisted PNG ancillary/private chunk "${type}" detected (${length} bytes)`,
+      });
     }
 
     offset = dataEnd + 4;
@@ -180,6 +287,8 @@ function scanPng(buf: Buffer): BinaryImageScanResult {
 
   if (!malformedReason && !seenIhdr) {
     malformedReason = "missing IHDR header chunk";
+  } else if (!malformedReason && !seenIdat) {
+    malformedReason = "missing IDAT image data chunk";
   } else if (!malformedReason && !seenIend) {
     malformedReason = "missing IEND terminator";
   }
@@ -208,6 +317,7 @@ function scanJpeg(buf: Buffer): BinaryImageScanResult {
   }
   const findings: BinaryImageFinding[] = [];
   let offset = 2;
+  let seenSof = false;
   let seenSos = false;
   let seenEoi = false;
   let malformedReason: string | null = null;
@@ -238,6 +348,10 @@ function scanJpeg(buf: Buffer): BinaryImageScanResult {
     }
 
     if (marker === 0xd9) {
+      if (!seenSof) {
+        malformedReason = "missing SOF frame header before EOI";
+        break;
+      }
       if (!seenSos) {
         malformedReason = "missing SOS scan segment before EOI";
         break;
@@ -267,7 +381,20 @@ function scanJpeg(buf: Buffer): BinaryImageScanResult {
       break;
     }
 
-    if (marker === 0xfe) {
+    if (JPEG_SOF_MARKERS.has(marker)) {
+      if (segLen < 8) {
+        malformedReason = `truncated SOF frame header 0xFF${marker.toString(16).toUpperCase().padStart(2, "0")}`;
+        break;
+      }
+      const height = buf.readUInt16BE(offset + 3);
+      const width = buf.readUInt16BE(offset + 5);
+      const numComponents = buf[offset + 7]!;
+      if (height === 0 || width === 0 || numComponents < 1 || segLen < 8 + numComponents * 3) {
+        malformedReason = `invalid SOF frame header (${width}x${height}, ${numComponents} components)`;
+        break;
+      }
+      seenSof = true;
+    } else if (marker === 0xfe) {
       const comment = buf
         .subarray(offset + 2, Math.min(offset + segLen, offset + 82))
         .toString("utf8")
@@ -277,11 +404,30 @@ function scanJpeg(buf: Buffer): BinaryImageScanResult {
         kind: "jpeg-hidden",
         detail: `JPEG COM comment segment detected (${segLen - 2} bytes${comment ? `: "${comment}"` : ""})`,
       });
+    } else if (marker >= 0xe1 && marker <= 0xef) {
+      const appNum = marker - 0xe0;
+      const preview = buf
+        .subarray(offset + 2, Math.min(offset + segLen, offset + 82))
+        .toString("utf8")
+        .replace(/[^\x20-\x7e]/g, " ")
+        .trim();
+      findings.push({
+        kind: "jpeg-hidden",
+        detail: `JPEG APP${appNum} metadata segment detected (${segLen - 2} bytes${preview ? `: "${preview.slice(0, 60)}"` : ""})`,
+        catalogSeverity: "warning",
+      });
+    } else if (!SAFE_JPEG_MARKERS.has(marker)) {
+      malformedReason = `unallowlisted or reserved JPEG marker 0xFF${marker.toString(16).toUpperCase().padStart(2, "0")}`;
+      break;
     }
 
     offset += segLen;
 
     if (marker === 0xda) {
+      if (!seenSof) {
+        malformedReason = "missing SOF frame header before SOS";
+        break;
+      }
       seenSos = true;
       // Scan entropy-coded scan data (skipping stuffed 0xFF00 and RST0..RST7) until the next marker.
       let foundNextMarker = false;
@@ -313,7 +459,9 @@ function scanJpeg(buf: Buffer): BinaryImageScanResult {
     }
   }
 
-  if (!malformedReason && !seenSos) {
+  if (!malformedReason && !seenSof) {
+    malformedReason = "missing SOF frame header";
+  } else if (!malformedReason && !seenSos) {
     malformedReason = "missing SOS scan segment";
   } else if (!malformedReason && !seenEoi) {
     malformedReason = "missing EOI terminator";
@@ -333,29 +481,31 @@ function scanJpeg(buf: Buffer): BinaryImageScanResult {
 function readGifSubBlocks(
   buf: Buffer,
   startOffset: number,
-): { readonly ok: boolean; readonly nextOffset: number; readonly bytes: Buffer } {
+): { readonly ok: boolean; readonly nextOffset: number; readonly bytes: Buffer; readonly totalBytes: number } {
   const chunks: Buffer[] = [];
   let offset = startOffset;
-  let total = 0;
+  let captured = 0;
+  let totalBytes = 0;
   let subSteps = 0;
   while (offset < buf.length && subSteps < 100_000) {
     subSteps += 1;
     const subLen = buf[offset]!;
     offset += 1;
     if (subLen === 0) {
-      return { ok: true, nextOffset: offset, bytes: Buffer.concat(chunks) };
+      return { ok: true, nextOffset: offset, bytes: Buffer.concat(chunks), totalBytes };
     }
     if (offset + subLen > buf.length) {
-      return { ok: false, nextOffset: buf.length, bytes: Buffer.concat(chunks) };
+      return { ok: false, nextOffset: buf.length, bytes: Buffer.concat(chunks), totalBytes };
     }
-    if (total < 256) {
-      const take = Math.min(subLen, 256 - total);
+    totalBytes += subLen;
+    if (captured < 256) {
+      const take = Math.min(subLen, 256 - captured);
       chunks.push(buf.subarray(offset, offset + take));
-      total += take;
+      captured += take;
     }
     offset += subLen;
   }
-  return { ok: false, nextOffset: offset, bytes: Buffer.concat(chunks) };
+  return { ok: false, nextOffset: offset, bytes: Buffer.concat(chunks), totalBytes };
 }
 
 function scanGif(buf: Buffer): BinaryImageScanResult {
@@ -437,7 +587,29 @@ function scanGif(buf: Buffer): BinaryImageScanResult {
           .slice(0, 60);
         findings.push({
           kind: "gif-hidden",
-          detail: `GIF Comment Extension detected (${sub.bytes.length} bytes${preview ? `: "${preview}"` : ""})`,
+          detail: `GIF Comment Extension detected (${sub.totalBytes} bytes${preview ? `: "${preview}"` : ""})`,
+        });
+      } else if (label === 0xff) {
+        const preview = sub.bytes
+          .toString("utf8")
+          .replace(/[^\x20-\x7e]/g, " ")
+          .trim()
+          .slice(0, 60);
+        const isStandardNetscapeLoop =
+          sub.totalBytes === 14 &&
+          sub.bytes.length >= 12 &&
+          sub.bytes.subarray(0, 11).toString("ascii") === "NETSCAPE2.0" &&
+          sub.bytes[11] === 0x01;
+        findings.push({
+          kind: "gif-hidden",
+          detail: `GIF Application Extension (0x21 0xFF) detected (${sub.totalBytes} bytes${preview ? `: "${preview}"` : ""})`,
+          ...(isStandardNetscapeLoop ? { catalogSeverity: "warning" as const } : {}),
+        });
+      } else if (label !== 0xf9) {
+        // Only Graphic Control Extension (0xF9) is allowlisted; flag Plain Text (0x01) and unknown extensions.
+        findings.push({
+          kind: "gif-hidden",
+          detail: `Unallowlisted GIF extension (0x21 0x${label.toString(16).toUpperCase().padStart(2, "0")}) detected (${sub.totalBytes} bytes)`,
         });
       }
       continue;
@@ -494,6 +666,110 @@ function scanGif(buf: Buffer): BinaryImageScanResult {
       detail: `Malformed or truncated GIF stream (${malformedReason})`,
     });
     return { findings, isAllowlistedImage: false };
+  }
+
+  return { findings, isAllowlistedImage: true };
+}
+
+function decodeBasicXmlEntities(text: string): string {
+  if (!text.includes("&")) return text;
+  return text.replace(/&(?:#x([0-9a-fA-F]{1,6})|#(\d{1,7})|(amp|lt|gt|quot|apos));/g, (full, hex, dec, named) => {
+    if (hex) {
+      const cp = Number.parseInt(hex, 16);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    }
+    if (dec) {
+      const cp = Number.parseInt(dec, 10);
+      return Number.isFinite(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : full;
+    }
+    switch (named) {
+      case "amp":
+        return "&";
+      case "lt":
+        return "<";
+      case "gt":
+        return ">";
+      case "quot":
+        return '"';
+      case "apos":
+        return "'";
+      default:
+        return full;
+    }
+  });
+}
+
+function toAsciiLowerSameLength(text: string): string {
+  // ASCII-only lowercasing preserves 1:1 UTF-16 indices even when input contains `İ` (U+0130).
+  return text.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
+function extractSvgTextElements(text: string, tagName: "desc" | "title"): readonly string[] {
+  const lower = toAsciiLowerSameLength(text);
+  const openPrefix = `<${tagName}`;
+  const closeToken = `</${tagName}`;
+  const results: string[] = [];
+  let cursor = 0;
+
+  while (cursor < lower.length) {
+    const start = lower.indexOf(openPrefix, cursor);
+    if (start === -1) break;
+    const afterName = lower[start + openPrefix.length];
+    if (
+      afterName !== ">" &&
+      afterName !== " " &&
+      afterName !== "\t" &&
+      afterName !== "\n" &&
+      afterName !== "\r" &&
+      afterName !== "/"
+    ) {
+      cursor = start + openPrefix.length;
+      continue;
+    }
+    const openEnd = lower.indexOf(">", start + openPrefix.length);
+    if (openEnd === -1) break;
+    // Self-closing tag `<desc/>` has no text content.
+    if (lower[openEnd - 1] === "/") {
+      cursor = openEnd + 1;
+      continue;
+    }
+    const closeIdx = lower.indexOf(closeToken, openEnd + 1);
+    const contentEnd = closeIdx === -1 ? text.length : closeIdx;
+    results.push(text.slice(openEnd + 1, contentEnd));
+    if (closeIdx === -1) break;
+    const closeEnd = lower.indexOf(">", closeIdx + closeToken.length);
+    cursor = closeEnd === -1 ? text.length : closeEnd + 1;
+  }
+
+  return results;
+}
+
+function scanSvg(buf: Buffer): BinaryImageScanResult {
+  const text = buf.toString("utf8");
+  const findings: BinaryImageFinding[] = [];
+
+  for (const check of SVG_ACTIVE_CHECKS) {
+    const match = check.regex.exec(text);
+    if (match) {
+      findings.push({
+        kind: "svg-active",
+        detail: `Active SVG construct "${check.label ?? match[0]}" detected`,
+      });
+    }
+  }
+
+  for (const tag of ["desc", "title"] as const) {
+    for (const rawContent of extractSvgTextElements(text, tag)) {
+      const normalized = normalizeForDirectiveScan(decodeBasicXmlEntities(rawContent)).trim();
+      if (!normalized) continue;
+      if (SVG_TEXT_DIRECTIVE_RE.test(normalized)) {
+        findings.push({
+          kind: "svg-active",
+          detail: `SVG <${tag}> element contains imperative/directive instructions`,
+        });
+        break;
+      }
+    }
   }
 
   return { findings, isAllowlistedImage: true };
@@ -571,22 +847,9 @@ export function scanBinaryOrImageFile(
     return scanGif(buf);
   }
 
-  // 3. SVG active content inspection (after binary magic rejection).
+  // 3. SVG active content & <desc>/<title> directive inspection (after binary magic rejection).
   if (ext === ".svg") {
-    const text = buf.toString("utf8");
-    const match = SVG_ACTIVE_RE.exec(text);
-    if (match) {
-      return {
-        findings: [
-          {
-            kind: "svg-active",
-            detail: `Active SVG construct "${match[0]}" detected`,
-          },
-        ],
-        isAllowlistedImage: true,
-      };
-    }
-    return { findings: [], isAllowlistedImage: true };
+    return scanSvg(buf);
   }
 
   // 4. Unallowlisted binary extensions (even if empty or custom format).

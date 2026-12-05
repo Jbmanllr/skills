@@ -1,5 +1,5 @@
 import { existsSync } from "node:fs";
-import { extname, join } from "node:path";
+import { extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type {
   Diagnostic,
   DoctorMode,
@@ -14,7 +14,9 @@ import {
   SPEC_LIMITS,
 } from "../thresholds.ts";
 import {
+  analyzeCodeFences,
   countCodepoints,
+  extractLinkAndProsePaths,
   levenshtein,
 } from "../parsers/markdown.ts";
 import { safeDecodeUtf8 } from "../discovery.ts";
@@ -22,7 +24,7 @@ import { makeDiag } from "./diag.ts";
 
 interface LockInPattern {
   readonly id: string;
-  readonly label: string;
+  readonly label: string | ((match: RegExpExecArray) => string);
   readonly regex: RegExp;
   readonly hint: string;
   readonly filter?: (lineText: string, match: RegExpExecArray) => boolean;
@@ -44,8 +46,11 @@ function isPrecededByProhibition(lineText: string, matchIndex: number): boolean 
 const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
   {
     id: "tool:skill-tool",
-    label: "Skill tool",
-    regex: /\b(?:the\s+)?`?(?:Skill|Task|Bash)`?\s+tool\b/i,
+    label: (match) => {
+      const rawName = (match[1] ?? match[2] ?? "Skill").toLowerCase();
+      return `${rawName.charAt(0).toUpperCase()}${rawName.slice(1)} tool`;
+    },
+    regex: /(?<=^|[\s(/'"])(?:the\s+)?(?:`(Skill|Task|Bash)`|(Skill|Task|Bash))\s+tool\b/i,
     hint: 'Use neutral wording ("load and follow the <name> skill", "run the command", "spawn a subagent").',
   },
   {
@@ -63,7 +68,7 @@ const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
   {
     id: "dsl:shell-bang",
     label: "!`cmd`",
-    regex: /(?:^|[\s(])!`[^`\n]+`/,
+    regex: /(?<=^|[\s(])!`[^`\n]+`/,
     hint: "Claude Code inline shell injection (!`cmd`) prints verbatim on other harnesses; instruct the agent to run a script instead.",
   },
   {
@@ -87,7 +92,7 @@ const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
   {
     id: "dsl:codex-skill-sigil",
     label: "$skill-name",
-    regex: /(?:^|[\s(`])\$([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b/,
+    regex: /(?<=^|[\s(`])\$([a-z][a-z0-9]*(?:-[a-z0-9]+)+)\b/,
     hint: 'Codex "$skill-name" syntax is not portable; write "the <name> skill" in plain prose.',
     filter: (lineText, match) => {
       const slug = match[1] ?? "";
@@ -110,7 +115,7 @@ const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
   {
     id: "path:vendor-dir",
     label: "vendor config path",
-    regex: /(?:~\/|\$HOME\/|\$\{HOME\}\/|(?<=^|[\s(`'"/]))(?:\.claude\/|\.cursor\/|\.codex\/|\.gemini\/|\.grok\/|\.devin\/|\.windsurf\/|\.opencode\/|\.roo\/|\.clinerules\/|\.hermes\/|\.pi\/)|(?:^|[\s(`'"])[^\s`'"]+\.mdc\b/,
+    regex: /(?:~\/|\$HOME\/|\$\{HOME\}\/|(?<=^|[\s(`'"/]))(?:\.claude\/|\.cursor\/|\.codex\/|\.gemini\/|\.grok\/|\.devin\/|\.windsurf\/|\.opencode\/|\.roo\/|\.clinerules\/|\.hermes\/|\.pi\/)|(?<=^|[\s(`'"])[^\s(`'"\)]+\.mdc\b/,
     hint: "Use portable .agents/skills/ or capability-neutral project paths instead of vendor config paths.",
   },
   {
@@ -122,7 +127,7 @@ const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
   {
     id: "slash:harness-cmd",
     label: "harness slash command",
-    regex: /(?:^|[\s(`])\/(?:clear|compact|skills\s+reload|skill:[a-zA-Z0-9][a-zA-Z0-9_-]*)\b/,
+    regex: /(?<=^|[\s(`])\/(?:clear|compact|skills\s+reload|skill:[a-zA-Z0-9][a-zA-Z0-9_-]*)\b/,
     hint: 'Express context moves and skill references neutrally ("start a fresh session", "summarize/compact context", or "load the <name> skill").',
   },
 ];
@@ -137,8 +142,7 @@ const HARNESS_LOCK_IN_PATTERNS_GLOBAL = HARNESS_LOCK_IN_PATTERNS.map((pat) => ({
 
 const ALL_KNOWN_SPEC_KEYS = [...OPEN_PORTABLE_FRONTMATTER_KEYS, EXPERIMENTAL_SPEC_KEY];
 
-const FENCE_OPEN_RE = /^(?:[ ]{0,3}|[ ]{0,6}(?:[-*+]|\d+\.)[ ]+)(`{3,}|~{3,})(.*)$/;
-const FENCE_CLOSE_RE = /^(?:[ ]{0,3}|[ ]{0,6})(`{3,}|~{3,})[ \t]*$/;
+const FENCED_SHELL_BANG_RE = /^[ \t]*(?:(?:[-*+]|\d+\.)[ ]+)?(`{3,})!/;
 
 const DISALLOWED_REPO_PLUGIN_MANIFESTS = [
   { path: ".claude-plugin", kind: "directory" as const, note: "vendor plugin manifest directory" },
@@ -176,48 +180,31 @@ function scanProseForHarnessLockIn(params: {
   readonly out: Diagnostic[];
 }): void {
   const { text, startLine, skill, filePath, mode, out } = params;
+  const fences = analyzeCodeFences(text, startLine);
   const bodyLines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
-  let openChar: "`" | "~" | null = null;
-  let openLen = 0;
 
   for (let i = 0; i < bodyLines.length; i += 1) {
     const lineText = bodyLines[i] ?? "";
     const lineNo = startLine + i;
 
-    if (openChar === null) {
-      const openMatch = FENCE_OPEN_RE.exec(lineText);
-      if (openMatch) {
-        const marker = openMatch[1] ?? "";
-        const info = openMatch[2] ?? "";
-        const markerChar = marker[0];
-        if (!(markerChar === "`" && info.includes("`")) && (markerChar === "`" || markerChar === "~")) {
-          // Catch Claude Code's top-level fenced shell block (```!) before skipping the fence body.
-          if (markerChar === "`" && info.startsWith("!")) {
-            out.push(
-              makeDiag("portability/no-harness-lock-in", {
-                mode,
-                skill,
-                filePath,
-                line: lineNo,
-                subject: "dsl:fenced-shell-bang",
-                message: `Harness-specific syntax/reference "${marker}!" (Claude Code fenced shell block) breaks agent- and harness-agnostic portability`,
-                hint: "Claude Code fenced shell blocks (```!) execute only in Claude Code and render verbatim elsewhere; instruct the agent to run a script instead.",
-                llmEvalCode: [],
-              }),
-            );
-          }
-          openChar = markerChar;
-          openLen = marker.length;
-          continue;
-        }
-      }
-    } else {
-      const closeMatch = FENCE_CLOSE_RE.exec(lineText);
-      if (closeMatch) {
-        const marker = closeMatch[1] ?? "";
-        if (marker[0] === openChar && marker.length >= openLen) {
-          openChar = null;
-          openLen = 0;
+    if (fences.lineInFence[i]) {
+      // Catch top-level Claude Code fenced shell blocks (```!) in O(1) via canonical openingFenceLines.
+      if (fences.openingFenceLines.has(i)) {
+        const bangMatch = FENCED_SHELL_BANG_RE.exec(lineText);
+        if (bangMatch && !lineText.slice(bangMatch[0].length).includes("`")) {
+          const marker = bangMatch[1] ?? "```";
+          out.push(
+            makeDiag("portability/no-harness-lock-in", {
+              mode,
+              skill,
+              filePath,
+              line: lineNo,
+              subject: "dsl:fenced-shell-bang",
+              message: `Harness-specific syntax/reference "${marker}!" (Claude Code fenced shell block) breaks agent- and harness-agnostic portability`,
+              hint: "Claude Code fenced shell blocks (```!) execute only in Claude Code and render verbatim elsewhere; instruct the agent to run a script instead.",
+              llmEvalCode: [],
+            }),
+          );
         }
       }
       continue;
@@ -231,6 +218,7 @@ function scanProseForHarnessLockIn(params: {
         if (pat.filter && !pat.filter(lineText, match)) continue;
         if (isPrecededByProhibition(lineText, match.index)) continue;
         const matchedToken = match[0].trim();
+        const label = typeof pat.label === "function" ? pat.label(match) : pat.label;
         out.push(
           makeDiag("portability/no-harness-lock-in", {
             mode,
@@ -238,7 +226,7 @@ function scanProseForHarnessLockIn(params: {
             filePath,
             line: lineNo,
             subject: `${pat.id}:${matchedToken}`,
-            message: `Harness-specific syntax/reference "${matchedToken}" (${pat.label}) breaks agent- and harness-agnostic portability`,
+            message: `Harness-specific syntax/reference "${matchedToken}" (${label}) breaks agent- and harness-agnostic portability`,
             hint: pat.hint,
             llmEvalCode: [],
           }),
@@ -246,6 +234,29 @@ function scanProseForHarnessLockIn(params: {
       }
     }
   }
+}
+
+function collectLinkedRootMarkdownFiles(skill: SkillArtifact): ReadonlySet<string> {
+  const linked = new Set<string>();
+  const fences = analyzeCodeFences(skill.body, skill.bodyStartLine);
+  const refs = extractLinkAndProsePaths(skill.body, skill.bodyStartLine, fences);
+  for (const ref of refs) {
+    const clean = (ref.target.split("#")[0] ?? "").split("?")[0] ?? "";
+    if (!clean || clean.startsWith("/") || /^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(clean)) continue;
+    let decoded = clean;
+    try {
+      decoded = decodeURIComponent(clean);
+    } catch {
+      decoded = clean;
+    }
+    const resolved = resolve(skill.skillDir, decoded);
+    const rel = sep === "\\"
+      ? relative(skill.skillDir, resolved).replaceAll("\\", "/")
+      : relative(skill.skillDir, resolved);
+    if (!rel || rel.startsWith("..") || isAbsolute(rel) || rel.includes("/")) continue;
+    linked.add(rel);
+  }
+  return linked;
 }
 
 export function runRepoVendorManifestRule(
@@ -370,7 +381,18 @@ export function runPortabilityRulesOnSkill(
     }
   }
 
-  // 2. portability/no-harness-lock-in (SKILL.md + all markdown/text references/)
+  // 2. portability/no-harness-lock-in (frontmatter description in repo mode + SKILL.md + references/ + linked root markdown in repo mode)
+  if (mode === "repo" && fm && typeof fm["description"] === "string" && fm["description"].trim() !== "") {
+    scanProseForHarnessLockIn({
+      text: fm["description"],
+      startLine: keyLines.get("description") ?? 2,
+      skill: skill.name,
+      filePath: skill.skillMdRelPath,
+      mode,
+      out: diagnostics,
+    });
+  }
+
   scanProseForHarnessLockIn({
     text: skill.body,
     startLine: skill.bodyStartLine,
@@ -380,8 +402,17 @@ export function runPortabilityRulesOnSkill(
     out: diagnostics,
   });
 
+  const linkedRootMd = mode === "repo" ? collectLinkedRootMarkdownFiles(skill) : null;
   for (const file of skill.files) {
-    if (!file.isRegularFile || !file.rawBytes || !file.relPath.startsWith("references/")) continue;
+    if (!file.isRegularFile || !file.rawBytes || file.relPath === skill.actualSkillMdFilename) {
+      continue;
+    }
+    const isRefFile = file.relPath.startsWith("references/");
+    const isLinkedRootFile =
+      linkedRootMd !== null &&
+      !file.relPath.includes("/") &&
+      (linkedRootMd.has(file.relPath) || skill.body.includes(file.relPath));
+    if (!isRefFile && !isLinkedRootFile) continue;
     const ext = extname(file.relPath).toLowerCase();
     if (ext !== ".md" && ext !== ".markdown" && ext !== ".txt") continue;
     const decoded = safeDecodeUtf8(file.rawBytes);

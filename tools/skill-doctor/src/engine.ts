@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync } from "node:fs";
+import { readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
 import type {
@@ -11,9 +11,14 @@ import type {
   SkillArtifact,
 } from "./types.ts";
 import { HARNESS_LIMITS, STATIC_LIMIT_NOTICE } from "./thresholds.ts";
-import { discoverSkills, type DiscoveryRoot } from "./discovery.ts";
+import {
+  discoverSkills,
+  getSkillAttributedHarnesses,
+  type DiscoveryRoot,
+  type SimulatedHarness,
+} from "./discovery.ts";
 import { computeScores } from "./scoring.ts";
-import { applyBaseline } from "./baseline.ts";
+import { applyBaseline, recordBaselineEvaluation } from "./baseline.ts";
 import { runMonotonicAutofix } from "./autofix.ts";
 import {
   extractValidSkillsShPaths,
@@ -36,25 +41,104 @@ export class DoctorConfigError extends Error {
   }
 }
 
+function assertReadableDirectory(absPath: string, flagName: string, rawInput: string): void {
+  let st;
+  try {
+    st = statSync(absPath);
+  } catch (err) {
+    const code =
+      err && typeof err === "object" && "code" in err
+        ? (err as NodeJS.ErrnoException).code
+        : undefined;
+    if (code === "ENOENT" || code === "ENOTDIR") {
+      throw new DoctorConfigError(`Specified ${flagName} directory does not exist: "${rawInput}"`);
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new DoctorConfigError(
+      `Unable to access specified ${flagName} directory "${rawInput}": ${msg}`,
+    );
+  }
+  if (!st.isDirectory()) {
+    throw new DoctorConfigError(`Specified ${flagName} path is not a directory: "${rawInput}"`);
+  }
+  try {
+    readdirSync(absPath);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    throw new DoctorConfigError(
+      `Specified ${flagName} directory is not readable "${rawInput}": ${msg}`,
+    );
+  }
+}
+
 export function defaultCatalogRoots(cwd: string): readonly DiscoveryRoot[] {
   const home = homedir();
   return [
-    { path: join(cwd, ".agents", "skills"), label: "workspace:.agents/skills" },
-    { path: join(cwd, ".claude", "skills"), label: "workspace:.claude/skills" },
-    { path: join(cwd, ".github", "skills"), label: "workspace:.github/skills" },
-    { path: join(home, ".agents", "skills"), label: "user:~/.agents/skills" },
-    { path: join(home, ".claude", "skills"), label: "user:~/.claude/skills" },
-    { path: join(home, ".gemini", "config", "skills"), label: "user:~/.gemini/config/skills" },
+    {
+      path: join(cwd, ".agents", "skills"),
+      label: "workspace:.agents/skills",
+      harnesses: ["codex", "antigravity", "copilot-cli", "zed"],
+    },
+    {
+      path: join(cwd, ".claude", "skills"),
+      label: "workspace:.claude/skills",
+      harnesses: ["claude-code", "copilot-cli"],
+    },
+    {
+      path: join(cwd, ".github", "skills"),
+      label: "workspace:.github/skills",
+      harnesses: ["copilot-cli"],
+    },
+    {
+      path: join(home, ".agents", "skills"),
+      label: "user:~/.agents/skills",
+      harnesses: ["codex", "copilot-cli", "zed"],
+    },
+    {
+      path: join(home, ".claude", "skills"),
+      label: "user:~/.claude/skills",
+      harnesses: ["claude-code"],
+    },
+    {
+      path: join(home, ".gemini", "config", "skills"),
+      label: "user:~/.gemini/config/skills",
+      harnesses: ["antigravity"],
+    },
     {
       path: join(home, ".gemini", "antigravity-cli", "skills"),
       label: "user:~/.gemini/antigravity-cli/skills",
+      harnesses: ["antigravity"],
     },
-    { path: join(home, ".gemini", "skills"), label: "user:~/.gemini/skills" },
-    { path: join(home, ".codex", "skills"), label: "user:~/.codex/skills" },
-    { path: join(home, ".cursor", "skills"), label: "user:~/.cursor/skills" },
-    { path: join(home, ".config", "opencode", "skills"), label: "user:~/.config/opencode/skills" },
-    { path: join(home, ".copilot", "skills"), label: "user:~/.copilot/skills" },
-    { path: join(home, ".grok", "skills"), label: "user:~/.grok/skills" },
+    {
+      path: join(home, ".gemini", "skills"),
+      label: "user:~/.gemini/skills",
+      harnesses: ["antigravity"],
+    },
+    {
+      path: join(home, ".codex", "skills"),
+      label: "user:~/.codex/skills",
+      harnesses: ["codex"],
+    },
+    {
+      path: join(home, ".cursor", "skills"),
+      label: "user:~/.cursor/skills",
+      harnesses: [],
+    },
+    {
+      path: join(home, ".config", "opencode", "skills"),
+      label: "user:~/.config/opencode/skills",
+      harnesses: [],
+    },
+    {
+      path: join(home, ".copilot", "skills"),
+      label: "user:~/.copilot/skills",
+      harnesses: ["copilot-cli"],
+    },
+    {
+      path: join(home, ".grok", "skills"),
+      label: "user:~/.grok/skills",
+      harnesses: [],
+    },
   ];
 }
 
@@ -85,8 +169,48 @@ function resolveDefaultBaseRef(repoRoot: string): string {
   return "HEAD";
 }
 
-function getChangedFilesInGit(repoRoot: string, explicitBaseRef?: string): ReadonlySet<string> | null {
+type ScopeSelection =
+  | { readonly kind: "full" }
+  | { readonly kind: "changed"; readonly files: ReadonlySet<string> };
+
+function hasHeadCommit(repoRoot: string): boolean {
+  try {
+    execFileSync("git", ["rev-parse", "--verify", "HEAD^{commit}"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function getChangedFilesInGit(repoRoot: string, explicitBaseRef?: string): ReadonlySet<string> {
+  let insideWorkTree = "";
+  try {
+    insideWorkTree = execFileSync("git", ["rev-parse", "--is-inside-work-tree"], {
+      cwd: repoRoot,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    throw new DoctorConfigError(
+      `--scope changed requires a valid Git working tree at "${repoRoot}" (use --scope full outside Git)`,
+    );
+  }
+  if (insideWorkTree !== "true") {
+    throw new DoctorConfigError(
+      `--scope changed requires a valid Git working tree at "${repoRoot}" (use --scope full outside Git)`,
+    );
+  }
+
   if (explicitBaseRef !== undefined) {
+    if (explicitBaseRef.length === 0 || explicitBaseRef.startsWith("-")) {
+      throw new DoctorConfigError(
+        `Invalid --base git ref "${explicitBaseRef}" in repository "${repoRoot}"`,
+      );
+    }
     try {
       execFileSync("git", ["rev-parse", "--verify", `${explicitBaseRef}^{commit}`], {
         cwd: repoRoot,
@@ -100,33 +224,46 @@ function getChangedFilesInGit(repoRoot: string, explicitBaseRef?: string): Reado
     }
   }
 
-  const ref = explicitBaseRef ?? resolveDefaultBaseRef(repoRoot);
+  const diffArgs =
+    explicitBaseRef !== undefined
+      ? ["diff", "--name-only", "-z", "--relative", explicitBaseRef, "--"]
+      : hasHeadCommit(repoRoot)
+        ? ["diff", "--name-only", "-z", "--relative", resolveDefaultBaseRef(repoRoot), "--"]
+        : ["diff", "--cached", "--name-only", "-z", "--relative", "--"];
+
   const files = new Set<string>();
   try {
-    const diffOut = execFileSync("git", ["diff", "--name-only", ref], {
+    const diffOut = execFileSync("git", diffArgs, {
       cwd: repoRoot,
       encoding: "utf8",
       stdio: ["ignore", "pipe", "ignore"],
     });
-    for (const line of diffOut.split("\n")) {
-      if (line.trim()) files.add(line.trim());
+    for (const entry of diffOut.split("\0")) {
+      if (entry.length > 0) {
+        files.add(entry.normalize("NFC"));
+      }
     }
-    const untrackedOut = execFileSync("git", ["ls-files", "--others", "--exclude-standard"], {
-      cwd: repoRoot,
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    });
-    for (const line of untrackedOut.split("\n")) {
-      if (line.trim()) files.add(line.trim());
+    const untrackedOut = execFileSync(
+      "git",
+      ["ls-files", "--others", "--exclude-standard", "-z"],
+      {
+        cwd: repoRoot,
+        encoding: "utf8",
+        stdio: ["ignore", "pipe", "ignore"],
+      },
+    );
+    for (const entry of untrackedOut.split("\0")) {
+      if (entry.length > 0) {
+        files.add(entry.normalize("NFC"));
+      }
     }
     return files;
   } catch {
-    if (explicitBaseRef !== undefined) {
-      throw new DoctorConfigError(
-        `Unable to compute git diff against "${explicitBaseRef}" in "${repoRoot}"`,
-      );
-    }
-    return null;
+    throw new DoctorConfigError(
+      explicitBaseRef !== undefined
+        ? `Unable to compute git diff against "${explicitBaseRef}" in "${repoRoot}"`
+        : `Unable to determine git-changed files in "${repoRoot}"`,
+    );
   }
 }
 
@@ -141,15 +278,55 @@ function isCodexImplicitlyDisabled(skill: SkillArtifact): boolean {
   return policy?.["allow_implicit_invocation"] === false;
 }
 
+function canonicalSkillName(skill: SkillArtifact): string {
+  const fm = skill.frontmatter.data;
+  if (fm && typeof fm["name"] === "string" && fm["name"].trim().length > 0) {
+    return fm["name"].trim().toLowerCase();
+  }
+  return skill.name.toLowerCase();
+}
+
+function deduplicateSkillsByCanonicalName(
+  skills: readonly SkillArtifact[],
+): readonly SkillArtifact[] {
+  const seen = new Set<string>();
+  const unique: SkillArtifact[] = [];
+  for (const skill of skills) {
+    const key = canonicalSkillName(skill);
+    if (seen.has(key)) continue;
+    seen.add(key);
+    unique.push(skill);
+  }
+  return unique;
+}
+
+function skillsForHarness(
+  skills: readonly SkillArtifact[],
+  harness: SimulatedHarness,
+): readonly SkillArtifact[] {
+  const attributed = skills.filter((s) => getSkillAttributedHarnesses(s).has(harness));
+  return deduplicateSkillsByCanonicalName(attributed);
+}
+
+function computeUtilizationPct(used: number, budget: number): number {
+  if (budget <= 0) return used > 0 ? 100 : 0;
+  if (used <= 0) return 0;
+  const rounded = Math.round((used / budget) * 100);
+  if (used < budget) return Math.min(99, rounded);
+  if (used > budget) return Math.max(101, rounded);
+  return 100;
+}
+
 function computeCatalogMetrics(
   skills: readonly SkillArtifact[],
-  contextTokens: number,
+  explicitContextTokens: number | undefined,
 ): CatalogMetrics {
+  const effectiveContextTokens = explicitContextTokens ?? HARNESS_LIMITS.defaultContextTokens;
+  const uniqueSkills = deduplicateSkillsByCanonicalName(skills);
+
   let modelInvoked = 0;
   let disabled = 0;
-  let claudeDescChars = 0;
-  let codexDescChars = 0;
-  let zedCatalogBytes = 0;
+  let aggregateDescChars = 0;
   const activeEntries: {
     skill: string;
     filePath: string;
@@ -157,20 +334,16 @@ function computeCatalogMetrics(
     bodyBytes: number;
   }[] = [];
 
-  for (const skill of skills) {
+  for (const skill of uniqueSkills) {
     const fm = skill.frontmatter.data;
     const isClaudeDisabled = fm?.["disable-model-invocation"] === true;
-    const isCodexDisabled = isCodexImplicitlyDisabled(skill);
     const desc = typeof fm?.["description"] === "string" ? fm["description"] : "";
-    const canonicalName = typeof fm?.["name"] === "string" ? fm["name"] : skill.name;
 
     if (isClaudeDisabled) {
       disabled += 1;
     } else {
       modelInvoked += 1;
-      claudeDescChars += desc.length;
-      zedCatalogBytes +=
-        Buffer.byteLength(canonicalName, "utf8") + Buffer.byteLength(desc, "utf8");
+      aggregateDescChars += desc.length;
       activeEntries.push({
         skill: skill.name,
         filePath: skill.skillMdRelPath,
@@ -178,30 +351,76 @@ function computeCatalogMetrics(
         bodyBytes: skill.bodyByteLength,
       });
     }
-
-    // Codex ignores `disable-model-invocation: true` unless agents/openai.yaml disables implicit invocation.
-    if (!isCodexDisabled) {
-      codexDescChars += desc.length;
-    }
   }
 
-  const estTokens = Math.ceil((claudeDescChars + modelInvoked * 40) / 4);
-  const claudeBudgetChars = Math.round(contextTokens * 4 * HARNESS_LIMITS.claudeCatalogBudgetFraction);
-  const codexBudgetChars = Math.max(
-    HARNESS_LIMITS.codexCatalogFallbackChars,
-    Math.floor(contextTokens * HARNESS_LIMITS.codexCatalogBudgetFraction * 4),
+  let claudeDescChars = 0;
+  for (const skill of skillsForHarness(skills, "claude-code")) {
+    const fm = skill.frontmatter.data;
+    if (fm?.["disable-model-invocation"] === true) continue;
+    const desc = typeof fm?.["description"] === "string" ? fm["description"] : "";
+    claudeDescChars += desc.length;
+  }
+
+  let codexDescChars = 0;
+  for (const skill of skillsForHarness(skills, "codex")) {
+    // Codex ignores `disable-model-invocation: true` unless agents/openai.yaml disables implicit invocation.
+    if (isCodexImplicitlyDisabled(skill)) continue;
+    const fm = skill.frontmatter.data;
+    const desc = typeof fm?.["description"] === "string" ? fm["description"] : "";
+    codexDescChars += desc.length;
+  }
+
+  let agyModelInvoked = 0;
+  let agyDescChars = 0;
+  for (const skill of skillsForHarness(skills, "antigravity")) {
+    const fm = skill.frontmatter.data;
+    if (fm?.["disable-model-invocation"] === true) continue;
+    agyModelInvoked += 1;
+    const desc = typeof fm?.["description"] === "string" ? fm["description"] : "";
+    agyDescChars += desc.length;
+  }
+  const agyEstTokens = Math.ceil((agyDescChars + agyModelInvoked * 40) / 4);
+
+  let copilotModelInvoked = 0;
+  for (const skill of skillsForHarness(skills, "copilot-cli")) {
+    const fm = skill.frontmatter.data;
+    if (fm?.["disable-model-invocation"] === true) continue;
+    copilotModelInvoked += 1;
+  }
+
+  let zedCatalogBytes = 0;
+  for (const skill of skillsForHarness(skills, "zed")) {
+    const fm = skill.frontmatter.data;
+    if (fm?.["disable-model-invocation"] === true) continue;
+    const desc = typeof fm?.["description"] === "string" ? fm["description"] : "";
+    const displayName = typeof fm?.["name"] === "string" ? fm["name"] : skill.name;
+    zedCatalogBytes += Buffer.byteLength(displayName, "utf8") + Buffer.byteLength(desc, "utf8");
+  }
+
+  const estTokens = Math.ceil((aggregateDescChars + modelInvoked * 40) / 4);
+  const claudeBudgetChars = Math.round(
+    effectiveContextTokens * 4 * HARNESS_LIMITS.claudeCatalogBudgetFraction,
   );
+  const codexBudgetChars =
+    explicitContextTokens !== undefined
+      ? Math.floor(explicitContextTokens * HARNESS_LIMITS.codexCatalogBudgetFraction * 4)
+      : HARNESS_LIMITS.codexCatalogFallbackChars;
   const agyBudgetTokens = HARNESS_LIMITS.antigravityAggregateBudgetTokens;
   const copilotBudgetSkills = HARNESS_LIMITS.copilotCatalogFullDescSkills;
   const zedBudgetBytes = HARNESS_LIMITS.zedCatalogBudgetBytes;
 
+  const codexNote =
+    explicitContextTokens !== undefined
+      ? `2% of ${explicitContextTokens.toLocaleString("en-US")}-token window (~4 chars/tok; 10,000-token cap applies only to explicit [skills].max_context_tokens overrides); ignores disable-model-invocation without agents/openai.yaml`
+      : `${HARNESS_LIMITS.codexCatalogFallbackChars.toLocaleString("en-US")}-char unknown-window fallback (pass --context-tokens for 2% dynamic scaling; 10,000-token cap applies only to explicit [skills].max_context_tokens overrides); ignores disable-model-invocation without agents/openai.yaml`;
+
   activeEntries.sort((a, b) => b.descriptionChars - a.descriptionChars || b.bodyBytes - a.bodyBytes);
 
   return {
-    totalSkills: skills.length,
+    totalSkills: uniqueSkills.length,
     modelInvokedSkills: modelInvoked,
     disabledModelInvocationSkills: disabled,
-    totalDescriptionChars: claudeDescChars,
+    totalDescriptionChars: aggregateDescChars,
     estimatedCatalogTokens: estTokens,
     harnessBudgets: [
       {
@@ -209,35 +428,35 @@ function computeCatalogMetrics(
         unit: "chars",
         used: claudeDescChars,
         budget: claudeBudgetChars,
-        utilizationPct: claudeBudgetChars > 0 ? Math.round((claudeDescChars / claudeBudgetChars) * 100) : 0,
+        utilizationPct: computeUtilizationPct(claudeDescChars, claudeBudgetChars),
         overBudget: claudeDescChars > claudeBudgetChars,
-        note: `1% of ${contextTokens.toLocaleString("en-US")}-token window (~4 chars/tok; ${HARNESS_LIMITS.claudeCatalogFallbackChars.toLocaleString("en-US")}-char fallback per env-vars.md:536); evicts least-used descriptions first`,
+        note: `1% of ${effectiveContextTokens.toLocaleString("en-US")}-token window (~4 chars/tok; ${HARNESS_LIMITS.claudeCatalogFallbackChars.toLocaleString("en-US")}-char fallback per env-vars.md:536); evicts least-used descriptions first`,
       },
       {
         harness: "codex",
         unit: "chars",
         used: codexDescChars,
         budget: codexBudgetChars,
-        utilizationPct: codexBudgetChars > 0 ? Math.round((codexDescChars / codexBudgetChars) * 100) : 0,
+        utilizationPct: computeUtilizationPct(codexDescChars, codexBudgetChars),
         overBudget: codexDescChars > codexBudgetChars,
-        note: `2% of ${contextTokens.toLocaleString("en-US")}-token window (${HARNESS_LIMITS.codexCatalogFallbackChars.toLocaleString("en-US")}-char fallback; 10,000-token cap applies only to explicit [skills].max_context_tokens overrides); ignores disable-model-invocation without agents/openai.yaml`,
+        note: codexNote,
       },
       {
         harness: "antigravity",
         unit: "tokens",
-        used: estTokens,
+        used: agyEstTokens,
         budget: agyBudgetTokens,
-        utilizationPct: Math.round((estTokens / agyBudgetTokens) * 100),
-        overBudget: estTokens > agyBudgetTokens,
+        utilizationPct: computeUtilizationPct(agyEstTokens, agyBudgetTokens),
+        overBudget: agyEstTokens > agyBudgetTokens,
         note: "20,000-token aggregate budget shared with subagents, workflows, and MCP; evicts largest first",
       },
       {
         harness: "copilot-cli",
         unit: "skills",
-        used: modelInvoked,
+        used: copilotModelInvoked,
         budget: copilotBudgetSkills,
-        utilizationPct: Math.round((modelInvoked / copilotBudgetSkills) * 100),
-        overBudget: modelInvoked > copilotBudgetSkills,
+        utilizationPct: computeUtilizationPct(copilotModelInvoked, copilotBudgetSkills),
+        overBudget: copilotModelInvoked > copilotBudgetSkills,
         note: "First 32 skills receive full descriptions (dated NVIDIA/SkillEvaluator v1.0.105 probe CP-LIST-BUDGET)",
       },
       {
@@ -245,7 +464,7 @@ function computeCatalogMetrics(
         unit: "bytes",
         used: zedCatalogBytes,
         budget: zedBudgetBytes,
-        utilizationPct: Math.round((zedCatalogBytes / zedBudgetBytes) * 100),
+        utilizationPct: computeUtilizationPct(zedCatalogBytes, zedBudgetBytes),
         overBudget: zedCatalogBytes > zedBudgetBytes,
         note: "Zed v1.31.0 aggregate 50 KB (51,200 B) UTF-8 byte cap across skill name + description",
       },
@@ -300,20 +519,21 @@ export function runDoctor(options: DoctorOptions = {}): DoctorResult {
   const scope = options.scope ?? "full";
   const target = options.target ?? "default";
   const rootDir = resolve(options.rootDir ?? process.cwd());
-  const contextTokens = options.contextTokens ?? HARNESS_LIMITS.defaultContextTokens;
+  const explicitContextTokens = options.contextTokens;
 
-  // Fail closed when an explicitly supplied --root or --roots path does not exist.
-  if (options.rootDir !== undefined && !existsSync(rootDir)) {
-    throw new DoctorConfigError(`Specified --root directory does not exist: "${options.rootDir}"`);
+  // Fail closed when --roots is passed in repo mode or an explicitly supplied --root/--roots path is not a readable directory.
+  if (mode === "repo" && options.roots !== undefined && options.roots.length > 0) {
+    throw new DoctorConfigError("--roots is only valid in --mode catalog");
+  }
+  if (options.rootDir !== undefined) {
+    assertReadableDirectory(rootDir, "--root", options.rootDir);
   }
 
   let roots: DiscoveryRoot[];
   if (options.roots && options.roots.length > 0) {
     roots = options.roots.map((r) => {
       const abs = resolve(r);
-      if (!existsSync(abs)) {
-        throw new DoctorConfigError(`Specified --roots directory does not exist: "${r}"`);
-      }
+      assertReadableDirectory(abs, "--roots", r);
       return { path: abs, label: r };
     });
   } else if (mode === "repo") {
@@ -337,15 +557,15 @@ export function runDoctor(options: DoctorOptions = {}): DoctorResult {
     repoRootForRelPath: rootDir,
   });
 
-  const changedFiles =
+  const scopeSelection: ScopeSelection =
     scope === "changed" && mode === "repo"
-      ? getChangedFilesInGit(rootDir, options.baseRef)
-      : null;
+      ? { kind: "changed", files: getChangedFilesInGit(rootDir, options.baseRef) }
+      : { kind: "full" };
 
   const computeChangedSets = (skillList: readonly SkillArtifact[]) => {
     const names = new Set<string>();
     const keys = new Set<string>();
-    if (changedFiles === null) {
+    if (scopeSelection.kind === "full") {
       for (const s of skillList) {
         names.add(s.name);
         keys.add(s.skillKey);
@@ -353,12 +573,17 @@ export function runDoctor(options: DoctorOptions = {}): DoctorResult {
       return { names, keys };
     }
     for (const skill of skillList) {
-      const skillRelDir =
+      const skillRelDir = (
         sep === "\\"
           ? relative(rootDir, skill.skillDir).replaceAll("\\", "/")
-          : relative(rootDir, skill.skillDir);
-      for (const cf of changedFiles) {
-        if (cf === skillRelDir || cf.startsWith(`${skillRelDir}/`)) {
+          : relative(rootDir, skill.skillDir)
+      ).normalize("NFC");
+      for (const cf of scopeSelection.files) {
+        if (
+          skillRelDir === ""
+            ? cf.length > 0
+            : cf === skillRelDir || cf.startsWith(`${skillRelDir}/`)
+        ) {
           names.add(skill.name);
           keys.add(skill.skillKey);
         }
@@ -377,7 +602,7 @@ export function runDoctor(options: DoctorOptions = {}): DoctorResult {
   } => {
     const gitIndexModes =
       overrideGitModes ?? (mode === "repo" ? readGitIndexModes(rootDir) : new Map<string, string>());
-    const catalogMetrics = computeCatalogMetrics(skillList, contextTokens);
+    const catalogMetrics = computeCatalogMetrics(skillList, explicitContextTokens);
     const knownNames = new Set<string>();
     const diags: Diagnostic[] = [];
 
@@ -429,10 +654,12 @@ export function runDoctor(options: DoctorOptions = {}): DoctorResult {
   }
 
   let evaluatedSkillCount = skills.length;
+  let inScopeSkills: ReadonlySet<string> | undefined;
 
   // Filter diagnostics to changed skills while keeping catalog/repo/config and bilateral pair collisions.
-  if (changedFiles !== null) {
+  if (scopeSelection.kind === "changed") {
     const { names: changedSkillNames } = computeChangedSets(skills);
+    inScopeSkills = changedSkillNames;
     evaluatedSkillCount = changedSkillNames.size;
     diagnostics = diagnostics.filter(
       (d) =>
@@ -443,14 +670,17 @@ export function runDoctor(options: DoctorOptions = {}): DoctorResult {
     );
   }
 
-  const { active, suppressedCount, staleBaselineCount } = applyBaseline(
+  const { active, suppressedCount, staleBaselineCount, matchedKeys, inScopeKeys } = applyBaseline(
     diagnostics,
     options.baseline,
-    { allowSecurityBaseline: options.allowSecurityBaseline ?? false },
+    { allowSecurityBaseline: options.allowSecurityBaseline ?? false, inScopeSkills },
   );
-  const { score, areaScores } = computeScores(active);
+  const { score, areaScores } = computeScores(active, {
+    mode,
+    skillCount: mode === "catalog" ? catalogMetrics.totalSkills : skills.length,
+  });
 
-  return {
+  const result: DoctorResult = {
     mode,
     scope,
     target,
@@ -465,4 +695,11 @@ export function runDoctor(options: DoctorOptions = {}): DoctorResult {
     fixSummary,
     staticLimitNotice: STATIC_LIMIT_NOTICE,
   };
+  recordBaselineEvaluation(result, {
+    baselineApplied: Boolean(options.baseline && options.baseline.entries.length > 0),
+    matchedKeys,
+    inScopeKeys,
+    inScopeSkills,
+  });
+  return result;
 }

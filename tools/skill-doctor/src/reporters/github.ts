@@ -1,7 +1,21 @@
 import type { DoctorResult } from "../types.ts";
 
-function escapeGithubValue(text: string): string {
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g;
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_ESC_2BYTE_RE = /\x1b[@-Z\\-_]/g;
+// Strip remaining C0/DEL/C1 controls other than CR/LF (which are percent-encoded below).
+const DISALLOWED_CONTROLS_RE = /[\x00-\x09\x0b\x0c\x0e-\x1f\x7f-\x9f]/g;
+
+function stripAnsiAndControls(text: string): string {
   return text
+    .replace(ANSI_OSC_RE, "")
+    .replace(ANSI_CSI_RE, "")
+    .replace(ANSI_ESC_2BYTE_RE, "")
+    .replace(DISALLOWED_CONTROLS_RE, "");
+}
+
+function escapeGithubValue(text: string): string {
+  return stripAnsiAndControls(text)
     .replaceAll("%", "%25")
     .replaceAll("\r", "%0D")
     .replaceAll("\n", "%0A");

@@ -1,8 +1,9 @@
-import type { Diagnostic, DoctorMode } from "../types.ts";
+import type { AutofixClass, Diagnostic, DiagnosticSeverity, DoctorMode } from "../types.ts";
 import { getRuleDescriptor } from "./registry.ts";
 
 export interface MakeDiagParams {
-  readonly severity?: "error" | "warning" | "info";
+  readonly severity?: DiagnosticSeverity;
+  readonly autofix?: AutofixClass;
   readonly mode: DoctorMode;
   readonly skill: string;
   readonly filePath: string;
@@ -21,8 +22,18 @@ export interface MakeDiagParams {
 export function makeDiag(ruleId: string, params: MakeDiagParams): Diagnostic {
   const desc = getRuleDescriptor(ruleId);
   const def = params.mode === "repo" ? desc.defaultSeverity.repo : desc.defaultSeverity.catalog;
-  const severity = params.severity ?? (def === "disabled" ? "info" : def);
-  const autofix = desc.area === "security" ? "never" : desc.autofix;
+  let severity: DiagnosticSeverity;
+  if (params.severity !== undefined) {
+    severity = params.severity;
+  } else if (def === "disabled") {
+    throw new Error(
+      `Rule "${desc.id}" is disabled in "${params.mode}" mode; skip emitting or pass an explicit severity override`,
+    );
+  } else {
+    severity = def;
+  }
+  const autofix: AutofixClass =
+    desc.area === "security" ? "never" : (params.autofix ?? desc.autofix);
   return {
     ruleId: desc.id,
     area: desc.area,

@@ -1,11 +1,12 @@
-import { existsSync, readdirSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
-import type { Diagnostic, DoctorMode, SkillArtifact } from "../types.ts";
+import type { Diagnostic, DoctorMode, SkillArtifact, SkillFileRecord } from "../types.ts";
 import { existsCaseSensitive, safeDecodeUtf8 } from "../discovery.ts";
 import {
   analyzeCodeFences,
   extractLinkAndProsePaths,
   levenshtein,
+  stripInlineCodeSpans,
 } from "../parsers/markdown.ts";
 import { makeDiag } from "./diag.ts";
 
@@ -14,7 +15,14 @@ function toPosix(p: string): string {
 }
 
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
-const PLACEHOLDER_PATH_RE = /[<>*{}$]/;
+const PLACEHOLDER_PATH_RE = /[<>*{}$\u2026]|\.\.\./;
+const POSSESSIVE_CROSS_SKILL_RE = /(?:^|[\s(])(?:its|their|(?:[a-zA-Z0-9._`-]+)(?:'|\u2019)s)\s+$/i;
+const EVAL_MANIFEST_BASENAMES = new Set<string>([
+  "holdout.yaml",
+  "holdout.yml",
+  "holdout.json",
+  "holdout.toml",
+]);
 const EXTRANEOUS_ROOT_DOCS = new Set<string>([
   "README.md",
   "CHANGELOG.md",
@@ -22,10 +30,10 @@ const EXTRANEOUS_ROOT_DOCS = new Set<string>([
   "INSTALLATION_GUIDE.md",
   "QUICK_REFERENCE.md",
 ]);
-const TODO_STANDALONE_RE = /^[ ]{0,3}(?:[-*+][ ]+)?(?:\[TODO:[^\n]*\]|TODO:|FIXME:)/i;
+const TODO_PLACEHOLDER_RE = /(?:^[ ]{0,3}(?:[-*+][ ]+)?(?:TODO:|FIXME:)|\[TODO:[^\]\n]*\])/i;
 const WINDOWS_RESOURCE_PATH_RE = /(?:^|[\s(`"'])(references|scripts|assets)\\([a-zA-Z0-9._/\\-]+)/;
-const HARDCODED_HOME_PATH_RE =
-  /(?:^|[\s(`"'])((?:\/Users\/|\/home\/)([a-zA-Z0-9._-]+)\/[^\s`'"()]+|[A-Z]:\\Users\\([a-zA-Z0-9._-]+)\\[^\s`'"()]+)/;
+const HARDCODED_HOME_PATH_GLOBAL_RE =
+  /(?:^|[\s(`"'])((?:\/Users\/|\/home\/)([a-zA-Z0-9._-]+)\/[^\s`'"()]+|[A-Z]:\\Users\\([a-zA-Z0-9._-]+)\\[^\s`'"()]+)/g;
 const COUNTEREXAMPLE_LINE_RE = /\b(?:avoid|never|bad|example|don't|do not|windows:|wrong)\b/i;
 
 // Standard container / example / CI usernames that are NOT personal developer home directories.
@@ -35,6 +43,7 @@ const GENERIC_CONTAINER_HOME_USERS = new Set<string>([
   "app",
   "user",
   "username",
+  "you",
   "your-user",
   "vscode",
   "ubuntu",
@@ -42,6 +51,34 @@ const GENERIC_CONTAINER_HOME_USERS = new Set<string>([
   "dev",
   "example",
 ]);
+
+function isPossessiveCrossSkillBacktickRef(
+  lines: readonly string[],
+  startLine: number,
+  refLine: number,
+  rawTarget: string,
+): boolean {
+  const rawLine = lines[refLine - startLine] ?? "";
+  if (!rawLine) return false;
+  let idx = 0;
+  let matchedAny = false;
+  while (idx < rawLine.length) {
+    const openTick = rawLine.indexOf("`", idx);
+    if (openTick === -1) break;
+    const closeTick = rawLine.indexOf("`", openTick + 1);
+    if (closeTick === -1) break;
+    const token = rawLine.slice(openTick + 1, closeTick).trim();
+    if (token === rawTarget) {
+      matchedAny = true;
+      const preceding = rawLine.slice(Math.max(0, openTick - 80), openTick);
+      if (!POSSESSIVE_CROSS_SKILL_RE.test(preceding)) {
+        return false;
+      }
+    }
+    idx = closeTick + 1;
+  }
+  return matchedAny;
+}
 
 function isIgnoredTarget(target: string): boolean {
   if (!target || target.startsWith("#") || target.startsWith("/")) return true;
@@ -105,11 +142,12 @@ function scanHygieneInText(params: {
     const lineText = lines[i] ?? "";
     const lineNo = startLine + i;
 
-    if (TODO_STANDALONE_RE.test(lineText)) {
+    const strippedLine = stripInlineCodeSpans(lineText);
+    if (TODO_PLACEHOLDER_RE.test(strippedLine)) {
       out.push(
         makeDiag("structure/hygiene-and-placeholders", {
           mode,
-          severity: mode === "repo" ? "error" : "warning",
+          autofix: "never",
           skill,
           filePath,
           line: lineNo,
@@ -126,6 +164,8 @@ function scanHygieneInText(params: {
         out.push(
           makeDiag("structure/hygiene-and-placeholders", {
             mode,
+            severity: "warning",
+            autofix: "safe",
             skill,
             filePath,
             line: lineNo,
@@ -137,19 +177,20 @@ function scanHygieneInText(params: {
         );
       }
 
-      const homeMatch = HARDCODED_HOME_PATH_RE.exec(lineText);
-      if (homeMatch && homeMatch[1]) {
+      for (const homeMatch of lineText.matchAll(HARDCODED_HOME_PATH_GLOBAL_RE)) {
+        const rawHomePath = homeMatch[1]?.replace(/[.,;:!?]+$/, "");
+        if (!rawHomePath) continue;
         const userSegment = (homeMatch[2] ?? homeMatch[3] ?? "").toLowerCase();
         if (!GENERIC_CONTAINER_HOME_USERS.has(userSegment)) {
           out.push(
             makeDiag("structure/hygiene-and-placeholders", {
               mode,
-              severity: mode === "repo" ? "error" : "warning",
+              autofix: "never",
               skill,
               filePath,
               line: lineNo,
-              subject: `hardcoded-home:${homeMatch[1]}`,
-              message: `Hardcoded personal home directory path "${homeMatch[1]}" breaks for other users`,
+              subject: `hardcoded-home:${rawHomePath}`,
+              message: `Hardcoded personal home directory path "${rawHomePath}" breaks for other users`,
               hint: "Use relative paths or environment variables like $HOME.",
               llmEvalCode: [],
             }),
@@ -202,11 +243,18 @@ export function runStructureRulesOnSkill(
   }
 
   // 3. structure/broken-relative-link (Markdown links + backticked skill paths, within-skill + case-sensitive)
+  const bodyLines = skill.body.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   const refs = extractLinkAndProsePaths(skill.body, skill.bodyStartLine, fences);
   const directLinkedFiles = new Set<string>();
   const seenTargets = new Set<string>();
 
   for (const ref of refs) {
+    if (
+      ref.kind === "backtick-path" &&
+      isPossessiveCrossSkillBacktickRef(bodyLines, skill.bodyStartLine, ref.line, ref.target)
+    ) {
+      continue;
+    }
     const decoded = decodeLinkTarget(ref.target);
     if (isIgnoredTarget(decoded)) continue;
     if (seenTargets.has(`${ref.line}:${decoded}`)) continue;
@@ -250,7 +298,48 @@ export function runStructureRulesOnSkill(
     directLinkedFiles.add(relFromSkill);
   }
 
-  // 4. structure/unreferenced-files (BFS reachability + ref depth > 1 + broken secondary links + extraneous root docs)
+  // 4. structure/unreferenced-files (repo evals/ boundary + BFS reachability + ref depth > 1 + broken secondary links + extraneous root docs)
+  if (mode === "repo") {
+    const hasEvalsDir =
+      existsSync(join(skill.skillDir, "evals")) ||
+      skill.files.some((f) => f.relPath === "evals" || f.relPath.startsWith("evals/"));
+    if (hasEvalsDir) {
+      diagnostics.push(
+        makeDiag("structure/unreferenced-files", {
+          mode,
+          severity: "error",
+          skill: skill.name,
+          filePath: `${skillPrefix}evals`,
+          subject: "bundled-evals-dir",
+          message:
+            'Bundled "evals/" directory inside skill folder violates the repo authoring/eval boundary (keep eval suites and holdouts out of skills/<name>/)',
+          hint: "Keep behavioral evaluation suites and holdouts in the dedicated evaluation repository (see skills/author-skill/references/llm-eval-handoff.md).",
+          llmEvalCode: [],
+        }),
+      );
+    }
+    for (const file of skill.files) {
+      if (file.relPath.startsWith("evals/")) continue;
+      if (EVAL_MANIFEST_BASENAMES.has(basename(file.relPath).toLowerCase())) {
+        diagnostics.push(
+          makeDiag("structure/unreferenced-files", {
+            mode,
+            severity: "error",
+            skill: skill.name,
+            filePath: `${skillPrefix}${file.relPath}`,
+            subject: `bundled-eval-manifest:${file.relPath}`,
+            message: `Bundled eval holdout manifest "${file.relPath}" inside skill folder violates the repo authoring/eval boundary`,
+            hint: "Move holdout manifests out of skills/<name>/ to the dedicated evaluation repository.",
+            llmEvalCode: [],
+          }),
+        );
+      }
+    }
+  }
+
+  const fileByRelPath = new Map<string, SkillFileRecord>(
+    skill.files.map((f) => [f.relPath, f]),
+  );
   const trackedDirs = new Set(["references", "scripts", "assets"]);
   const inventory = new Set<string>();
   for (const file of skill.files) {
@@ -293,27 +382,50 @@ export function runStructureRulesOnSkill(
       head += 1;
       if (!curr || curr.depth >= 4) continue;
       if (!curr.relPath.endsWith(".md") && !curr.relPath.endsWith(".txt")) continue;
-      const abs = join(skill.skillDir, curr.relPath);
-      if (!existsSync(abs)) continue;
-      let text: string;
-      try {
-        text = readFileSync(abs, "utf8");
-      } catch {
-        continue;
-      }
+      // Consume bounded discovery records only — never bypass the 2 MiB discovery cap with raw readFileSync.
+      const record = fileByRelPath.get(curr.relPath);
+      if (!record || !record.isRegularFile || record.rawBytes === null) continue;
+      const decodedRec = safeDecodeUtf8(record.rawBytes);
+      if (decodedRec.invalid) continue;
+      const text = decodedRec.text;
+      const subLines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
       const subFences = analyzeCodeFences(text, 1);
       const subRefs = extractLinkAndProsePaths(text, 1, subFences);
-      const currDir = dirname(abs);
+      const currDir = dirname(record.absPath);
       const currFilePath = `${skillPrefix}${curr.relPath}`;
       const seenSubTargets = new Set<string>();
 
       for (const sref of subRefs) {
+        if (
+          sref.kind === "backtick-path" &&
+          isPossessiveCrossSkillBacktickRef(subLines, 1, sref.line, sref.target)
+        ) {
+          continue;
+        }
         const dec = decodeLinkTarget(sref.target);
         if (isIgnoredTarget(dec)) continue;
         if (seenSubTargets.has(`${sref.line}:${dec}`)) continue;
         seenSubTargets.add(`${sref.line}:${dec}`);
 
-        const resolvedSub = resolve(currDir, dec);
+        // Backticked bundle paths (`references/foo.md`, `scripts/check.mjs`) are authored relative
+        // to the skill root, whereas standard Markdown links `[...](...)` resolve relative to the current file.
+        let resolvedSub: string;
+        if (sref.kind === "backtick-path") {
+          if (dec.startsWith("../")) {
+            const fromCurr = resolve(currDir, dec);
+            const relFromCurr = toPosix(relative(skill.skillDir, fromCurr));
+            resolvedSub =
+              !relFromCurr.startsWith("..") &&
+              !isAbsolute(relFromCurr) &&
+              existsCaseSensitive(skill.skillDir, relFromCurr)
+                ? fromCurr
+                : resolve(skill.skillDir, dec);
+          } else {
+            resolvedSub = resolve(skill.skillDir, dec);
+          }
+        } else {
+          resolvedSub = resolve(currDir, dec);
+        }
         const relFromSkill = toPosix(relative(skill.skillDir, resolvedSub));
 
         if (relFromSkill.startsWith("..") || isAbsolute(relFromSkill)) {
@@ -384,7 +496,7 @@ export function runStructureRulesOnSkill(
     }
   }
 
-  // 5. structure/hygiene-and-placeholders (frontmatter, SKILL.md body, and references/)
+  // 5. structure/hygiene-and-placeholders (frontmatter, SKILL.md body, references/, and linked root markdown)
   if (
     skill.frontmatter.ok &&
     skill.frontmatter.data &&
@@ -394,7 +506,7 @@ export function runStructureRulesOnSkill(
     diagnostics.push(
       makeDiag("structure/hygiene-and-placeholders", {
         mode,
-        severity: mode === "repo" ? "error" : "warning",
+        autofix: "never",
         skill: skill.name,
         filePath: skill.skillMdRelPath,
         line: skill.frontmatter.keyLines.get("description") ?? 2,
@@ -415,7 +527,14 @@ export function runStructureRulesOnSkill(
   });
 
   for (const file of skill.files) {
-    if (!file.isRegularFile || !file.rawBytes || !file.relPath.startsWith("references/")) continue;
+    if (!file.isRegularFile || !file.rawBytes || file.relPath === skill.actualSkillMdFilename) {
+      continue;
+    }
+    const isRefFile = file.relPath.startsWith("references/");
+    const isLinkedRootDoc =
+      !file.relPath.includes("/") &&
+      (directLinkedFiles.has(file.relPath) || skill.body.includes(file.relPath));
+    if (!isRefFile && !isLinkedRootDoc) continue;
     const ext = extname(file.relPath).toLowerCase();
     if (ext !== ".md" && ext !== ".markdown" && ext !== ".txt") continue;
     const decoded = safeDecodeUtf8(file.rawBytes);

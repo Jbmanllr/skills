@@ -6,11 +6,13 @@ import {
   realpathSync,
   statSync,
 } from "node:fs";
-import { basename, dirname, join, relative, resolve, sep } from "node:path";
+import { homedir } from "node:os";
+import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { TextDecoder } from "node:util";
 import type {
   DoctorMode,
   FileReadSkipReason,
+  HarnessBudgetReport,
   OpenAiYamlArtifact,
   SkillArtifact,
   SkillFileRecord,
@@ -22,9 +24,70 @@ import { extractAndParseFrontmatter, parseStrictYamlDocument } from "./parsers/s
 // explicit BOM stripping never trims the first '-' of '---'.
 const STRICT_UTF8_DECODER = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
 
+export type SimulatedHarness = HarnessBudgetReport["harness"];
+
+export const ALL_SIMULATED_HARNESSES: readonly SimulatedHarness[] = [
+  "claude-code",
+  "codex",
+  "antigravity",
+  "copilot-cli",
+  "zed",
+];
+
 export interface DiscoveryRoot {
   readonly path: string;
   readonly label: string;
+  readonly harnesses?: readonly SimulatedHarness[];
+}
+
+const SKILL_HARNESS_ATTRIBUTION = new WeakMap<SkillArtifact, Set<SimulatedHarness>>();
+
+export function getSkillAttributedHarnesses(
+  skill: SkillArtifact,
+): ReadonlySet<SimulatedHarness> {
+  return SKILL_HARNESS_ATTRIBUTION.get(skill) ?? new Set<SimulatedHarness>(ALL_SIMULATED_HARNESSES);
+}
+
+function formatSkillDisplayPath(params: {
+  readonly mode?: DoctorMode;
+  readonly rootLabel: string;
+  readonly repoRootForRelPath: string;
+  readonly skillMdAbsPath: string;
+}): string {
+  const relToRepo = toPosix(relative(params.repoRootForRelPath, params.skillMdAbsPath));
+  if (params.mode === "catalog") {
+    const outsideRepo =
+      relToRepo === ".." || relToRepo.startsWith("../") || isAbsolute(relToRepo);
+    if (outsideRepo || params.rootLabel.startsWith("user:")) {
+      const homeAbs = resolve(homedir());
+      const skillAbs = resolve(params.skillMdAbsPath);
+      const relToHome = toPosix(relative(homeAbs, skillAbs));
+      if (
+        relToHome !== "" &&
+        relToHome !== ".." &&
+        !relToHome.startsWith("../") &&
+        !isAbsolute(relToHome)
+      ) {
+        return `~/${relToHome}`;
+      }
+      try {
+        const realHome = realpathSync(homeAbs);
+        const realSkill = realpathSync(skillAbs);
+        const relReal = toPosix(relative(realHome, realSkill));
+        if (
+          relReal !== "" &&
+          relReal !== ".." &&
+          !relReal.startsWith("../") &&
+          !isAbsolute(relReal)
+        ) {
+          return `~/${relReal}`;
+        }
+      } catch {
+        // Fall through to workspace-relative path.
+      }
+    }
+  }
+  return relToRepo;
 }
 
 function toPosix(p: string): string {
@@ -216,6 +279,7 @@ export interface LoadSkillParams {
   readonly rootPath: string;
   readonly rootLabel: string;
   readonly repoRootForRelPath: string;
+  readonly mode?: DoctorMode;
   readonly depth: number;
   readonly dirIsSymlink: boolean;
   readonly skillMdIsSymlink: boolean;
@@ -281,7 +345,12 @@ export function buildSkillArtifact(params: LoadSkillParams): SkillArtifact {
       ? frontmatter.data["name"].trim()
       : "";
   const skillName = params.depth > 0 ? dirName : parsedName.length > 0 ? parsedName : dirName;
-  const skillMdRelPath = toPosix(relative(params.repoRootForRelPath, params.skillMdAbsPath));
+  const skillMdRelPath = formatSkillDisplayPath({
+    mode: params.mode,
+    rootLabel: params.rootLabel,
+    repoRootForRelPath: params.repoRootForRelPath,
+    skillMdAbsPath: params.skillMdAbsPath,
+  });
 
   return {
     skillKey: `${params.rootLabel}:${toPosix(relative(params.rootPath, skillDir))}`,
@@ -326,17 +395,65 @@ const SKILL_INTERNAL_RESOURCE_DIRS = new Set<string>([
   "agents",
 ]);
 
+function isPathOutsideDir(baseDir: string, targetPath: string): boolean {
+  const rel = relative(baseDir, targetPath);
+  return rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
+}
+
+function isDiscoveryRootSymlink(
+  rootAbs: string,
+  repoRootForRelPath: string,
+  mode: DoctorMode,
+): boolean {
+  try {
+    if (lstatSync(rootAbs).isSymbolicLink()) return true;
+  } catch {
+    return false;
+  }
+  if (mode !== "repo") return false;
+
+  const repoRootAbs = resolve(repoRootForRelPath);
+  const relFromRepo = relative(repoRootAbs, rootAbs);
+  if (
+    relFromRepo !== "" &&
+    relFromRepo !== ".." &&
+    !relFromRepo.startsWith("../") &&
+    !relFromRepo.startsWith("..\\") &&
+    !isAbsolute(relFromRepo)
+  ) {
+    let cursor = repoRootAbs;
+    for (const seg of relFromRepo.split(sep)) {
+      if (!seg || seg === ".") continue;
+      cursor = join(cursor, seg);
+      try {
+        if (lstatSync(cursor).isSymbolicLink()) return true;
+      } catch {
+        return true;
+      }
+    }
+  }
+
+  try {
+    const realRepo = realpathSync(repoRootAbs);
+    const realRoot = realpathSync(rootAbs);
+    return isPathOutsideDir(realRepo, realRoot);
+  } catch {
+    return true;
+  }
+}
+
 export function discoverSkills(params: {
   readonly roots: readonly DiscoveryRoot[];
   readonly mode: DoctorMode;
   readonly repoRootForRelPath: string;
 }): readonly SkillArtifact[] {
   const artifacts: SkillArtifact[] = [];
-  const seenSkillRealPaths = new Set<string>();
+  const seenSkillByRealPath = new Map<string, SkillArtifact>();
 
   for (const root of params.roots) {
     if (!existsSync(root.path)) continue;
     const rootAbs = resolve(root.path);
+    const rootHarnesses = root.harnesses ?? ALL_SIMULATED_HARNESSES;
     const visitedDirs = new Set<string>();
 
     function walk(dir: string, depth: number, inheritedDirSymlink: boolean): void {
@@ -381,29 +498,44 @@ export function discoverSkills(params: {
           } else if (!lst.isFile()) {
             continue;
           }
+          let dedupKey: string | null = null;
           if (params.mode === "catalog") {
-            let dedupKey = fileAbs;
             try {
               dedupKey = realpathSync(fileAbs);
             } catch {
               dedupKey = fileAbs;
             }
-            if (seenSkillRealPaths.has(dedupKey)) continue;
-            seenSkillRealPaths.add(dedupKey);
+            const existingArtifact = seenSkillByRealPath.get(dedupKey);
+            if (existingArtifact) {
+              // Merge attributed harnesses when the same canonical skill is symlinked across roots.
+              let existingSet = SKILL_HARNESS_ATTRIBUTION.get(existingArtifact);
+              if (!existingSet) {
+                existingSet = new Set<SimulatedHarness>();
+                SKILL_HARNESS_ATTRIBUTION.set(existingArtifact, existingSet);
+              }
+              for (const h of rootHarnesses) {
+                existingSet.add(h);
+              }
+              continue;
+            }
           }
           dirHasSkillMd = true;
-          artifacts.push(
-            loadSkillArtifact({
-              skillMdAbsPath: fileAbs,
-              actualFilename: entry.name,
-              rootPath: rootAbs,
-              rootLabel: root.label,
-              repoRootForRelPath: params.repoRootForRelPath,
-              depth,
-              dirIsSymlink: inheritedDirSymlink,
-              skillMdIsSymlink: isSym,
-            }),
-          );
+          const artifact = loadSkillArtifact({
+            skillMdAbsPath: fileAbs,
+            actualFilename: entry.name,
+            rootPath: rootAbs,
+            rootLabel: root.label,
+            repoRootForRelPath: params.repoRootForRelPath,
+            mode: params.mode,
+            depth,
+            dirIsSymlink: inheritedDirSymlink,
+            skillMdIsSymlink: isSym,
+          });
+          SKILL_HARNESS_ATTRIBUTION.set(artifact, new Set<SimulatedHarness>(rootHarnesses));
+          if (dedupKey !== null) {
+            seenSkillByRealPath.set(dedupKey, artifact);
+          }
+          artifacts.push(artifact);
         }
       }
 
@@ -442,7 +574,8 @@ export function discoverSkills(params: {
       }
     }
 
-    walk(rootAbs, 0, false);
+    const rootIsSymlink = isDiscoveryRootSymlink(rootAbs, params.repoRootForRelPath, params.mode);
+    walk(rootAbs, 0, rootIsSymlink);
   }
 
   return artifacts;

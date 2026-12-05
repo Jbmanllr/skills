@@ -126,10 +126,12 @@ test("monotonic autofix: fixes BOM, CRLF, Windows paths, and Git-tracked chmod +
     assert.ok(afterSafeText.includes("\u202E"), "security Bidi finding MUST NEVER be auto-fixed");
     assert.ok(!readFileSync(scriptPath, "utf8").includes("\r\n"), "script CRLF should be normalized");
 
-    // Unsafe --fix updates Git-tracked script mode BOTH on disk and in Git index (100755)!
+    // Unsafe --fix updates Git-tracked script mode BOTH on disk (POSIX) and in Git index (100755 on all OSes)!
     const unsafeRes = runDoctor({ rootDir: dir, mode: "repo", scope: "changed", fix: true, unsafeFix: true });
     assert.ok(unsafeRes.fixSummary && unsafeRes.fixSummary.applied >= 1);
-    assert.notEqual(statSync(scriptPath).mode & 0o111, 0, "--fix --unsafe should set disk exec bit");
+    if (process.platform !== "win32") {
+      assert.notEqual(statSync(scriptPath).mode & 0o111, 0, "--fix --unsafe should set disk exec bit");
+    }
     const gitStage = execFileSync("git", ["ls-files", "--stage", "skills/fixable-skill/scripts/run.sh"], {
       cwd: dir,
       encoding: "utf8",
@@ -291,6 +293,10 @@ test("CLI seam & Option B packaging: symlinked bin fails closed, init scaffolds,
       (r: { id: string }) => r.id === "security/unicode-trojan-bidi",
     );
     assert.ok(secRule?.properties?.["security-severity"]);
+    for (const rule of sarif.runs[0].tool.driver.rules as { id: string; properties?: { tags?: string[] } }[]) {
+      const tags = rule.properties?.tags ?? [];
+      assert.equal(new Set(tags).size, tags.length, `SARIF rule ${rule.id} must not emit duplicate tags`);
+    }
 
     // Symlinked bin invocation (just like npm `bin`) MUST execute and return exit 1 (never fail open with exit 0!)
     const binLink = join(dir, "skill-doctor-bin-link.mjs");

@@ -87,7 +87,9 @@ test("scripts/executable-hygiene & scripts/interactive-tty-trap: catches indente
     const result = runDoctor({ rootDir: dir, mode: "repo" });
     const execFindings = result.diagnostics.filter((d) => d.ruleId === "scripts/executable-hygiene");
     assert.ok(execFindings.some((d) => d.filePath.endsWith("bad.sh") && d.message.includes("CRLF")));
-    assert.ok(execFindings.some((d) => d.filePath.endsWith("bad.sh") && d.message.includes("executable")));
+    if (process.platform !== "win32") {
+      assert.ok(execFindings.some((d) => d.filePath.endsWith("bad.sh") && d.message.includes("executable")));
+    }
     assert.ok(execFindings.some((d) => d.filePath.endsWith("boot.mjs") && d.message.includes("auto-install")));
     assert.equal(execFindings.filter((d) => d.filePath.endsWith("good.sh")).length, 0);
     assert.equal(execFindings.filter((d) => d.filePath.endsWith("VERSION")).length, 0, "scripts/VERSION must not be treated as a shell script");

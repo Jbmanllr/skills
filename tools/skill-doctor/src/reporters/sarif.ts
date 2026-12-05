@@ -57,11 +57,7 @@ export function formatSarifReport(result: DoctorResult): string {
                         rule.defaultSeverity.repo === "error" ? "8.9" : "5.5",
                     }
                   : {}),
-                tags: [
-                  ...(rule.area === "security" ? ["security"] : []),
-                  rule.area,
-                  ...rule.llmEvalCode,
-                ],
+                tags: Array.from(new Set([rule.area, ...rule.llmEvalCode])),
               },
             })),
           },

@@ -135,7 +135,13 @@ export function runScriptRulesOnSkill(params: {
           ? relative(repoRoot, file.absPath).replaceAll("\\", "/")
           : relative(repoRoot, file.absPath);
       const gitMode = gitIndexModes.get(repoRelPosix);
-      const isExecutable = gitMode !== undefined ? gitMode === "100755" : file.execBit;
+      // On Windows NTFS, untracked files have no POSIX +x bit; enforce Git index 100755 when tracked.
+      const isExecutable =
+        gitMode !== undefined
+          ? gitMode === "100755"
+          : process.platform === "win32"
+            ? true
+            : file.execBit;
       if (!isExecutable) {
         diagnostics.push(
           makeDiag("scripts/executable-hygiene", {

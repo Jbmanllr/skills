@@ -16,6 +16,10 @@ Public [Agent Skills](https://agentskills.io/specification) repository distribut
 
 External `skills-lock.json` files and `npx skills add --skill <name>` commands target skill names on `main`. When renaming or removing a published skill, update `README.md` and `skills.sh.json` in the same commit and note the breaking change in the commit/PR description.
 
+### Evaluating and testing skills
+
+Behavioral skill evaluations and LLM eval runs live in the sibling harness repo `../llm-eval` ([Jbmanllr/llm-eval](https://github.com/Jbmanllr/llm-eval), currently under active `pre-release` development). When evaluating, benchmarking, or behaviorally testing a skill beyond `npm run validate`, inspect `../llm-eval/AGENTS.md` and `../llm-eval/TESTING.md` rather than building a separate eval harness in this repository.
+
 ### Publishing to skills.sh
 
 There is no manual registry submission. Merging to `main` makes skills immediately installable; `skills.sh` indexes the repo and new skills automatically when installed via `npx skills add Jbmanllr/skills` with telemetry enabled.

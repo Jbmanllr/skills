@@ -188,13 +188,10 @@ function scanProseForHarnessLockIn(params: {
     const lineNo = startLine + i;
 
     if (fences.lineInFence[i]) {
-      // Catch top-level Claude Code fenced shell blocks (```!) using the canonical fence analyzer.
-      const bangMatch = FENCED_SHELL_BANG_RE.exec(lineText);
-      if (bangMatch && !lineText.slice(bangMatch[0].length).includes("`")) {
-        const isTopLevel =
-          i === 0 ||
-          analyzeCodeFences(bodyLines.slice(0, i).join("\n"), startLine).unclosedFence === null;
-        if (isTopLevel) {
+      // Catch top-level Claude Code fenced shell blocks (```!) in O(1) via canonical openingFenceLines.
+      if (fences.openingFenceLines.has(i)) {
+        const bangMatch = FENCED_SHELL_BANG_RE.exec(lineText);
+        if (bangMatch && !lineText.slice(bangMatch[0].length).includes("`")) {
           const marker = bangMatch[1] ?? "```";
           out.push(
             makeDiag("portability/no-harness-lock-in", {

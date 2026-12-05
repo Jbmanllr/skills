@@ -189,7 +189,7 @@ const WGET_DATA_OR_SUBST_RE = /--post-(?:data|file)|\$\(|`[^`\n]+`/i;
 const WGET_HEADER_OR_QUERY_RE = /--header\b|\?/i;
 const OTHER_OUTBOUND_NET_RE =
   /\b(?:(?:requests|httpx|axios)\.post\b|fetch\s*\(\s*["']https?:\/\/|nc\s+-|nslookup\b)/i;
-const URL_HOST_GLOBAL_RE = /https?:\/\/([^\s'"`<>/?#:@]+)/gi;
+const URL_AUTHORITY_GLOBAL_RE = /https?:\/\/([^\s'"`<>/?#]+)/gi;
 
 function hashSnippet(value: string): string {
   return createHash("sha256").update(value.trim()).digest("hex").slice(0, 10);
@@ -662,9 +662,10 @@ function buildLogicalLines(
 
     let rawAcc = firstRaw;
     let normAcc = normalizeForDirectiveScan(firstRaw);
-    let oversized = false;
+    let oversized = normAcc.length > MAX_REGEX_LINE_LENGTH;
+    let oversizedLength = Math.max(firstRaw.length, normAcc.length);
 
-    while (i + 1 < lines.length && Boolean(lineInFence[i + 1]) === inFence) {
+    while (!oversized && i + 1 < lines.length && Boolean(lineInFence[i + 1]) === inFence) {
       const trimmedEnd = normAcc.trimEnd();
       const isBsCont = hasOddTrailingBackslashes(trimmedEnd);
       const isPipeCont =
@@ -676,23 +677,33 @@ function buildLogicalLines(
       if (!isBsCont && !isPipeCont) break;
 
       const nextRaw = lines[i + 1] ?? "";
-      if (
-        nextRaw.length > MAX_REGEX_LINE_LENGTH ||
-        rawAcc.length + nextRaw.length + 1 > MAX_REGEX_LINE_LENGTH
-      ) {
+      const joinedRawLength = rawAcc.length + nextRaw.length + 1;
+      if (nextRaw.length > MAX_REGEX_LINE_LENGTH || joinedRawLength > MAX_REGEX_LINE_LENGTH) {
+        rawAcc = `${rawAcc}\n${nextRaw}`;
         oversized = true;
+        oversizedLength = Math.max(oversizedLength, rawAcc.length);
         i += 1;
         break;
       }
 
       const nextNorm = normalizeForDirectiveScan(nextRaw);
+      const joinedNorm = isBsCont
+        ? `${trimmedEnd.slice(0, -1)} ${nextNorm.trimStart()}`
+        : `${trimmedEnd} ${nextNorm.trimStart()}`;
+      if (joinedNorm.length > MAX_REGEX_LINE_LENGTH) {
+        rawAcc = `${rawAcc}\n${nextRaw}`;
+        oversized = true;
+        oversizedLength = Math.max(rawAcc.length, joinedNorm.length);
+        i += 1;
+        break;
+      }
+
       if (isBsCont) {
         rawAcc = `${rawAcc.trimEnd().slice(0, -1)} ${nextRaw.trimStart()}`;
-        normAcc = `${trimmedEnd.slice(0, -1)} ${nextNorm.trimStart()}`;
       } else {
         rawAcc = `${rawAcc.trimEnd()} ${nextRaw.trimStart()}`;
-        normAcc = `${trimmedEnd} ${nextNorm.trimStart()}`;
       }
+      normAcc = joinedNorm;
       i += 1;
     }
 
@@ -702,7 +713,7 @@ function buildLogicalLines(
       normalizedText: oversized ? "" : normAcc,
       inFence,
       oversized,
-      rawLength: rawAcc.length,
+      rawLength: oversized ? oversizedLength : rawAcc.length,
     });
     i += 1;
   }
@@ -951,7 +962,8 @@ interface DirectiveMatch {
   readonly matchEnd: number;
 }
 
-function findRemotePipeExecInText(text: string): DirectiveMatch | null {
+function findAllRemotePipeExecInText(text: string): readonly DirectiveMatch[] {
+  const hits: DirectiveMatch[] = [];
   const statements = splitShellStatements(text);
 
   // 1. Pipe-chain remote download -> interpreter (supports arbitrary URL lengths, paths, sudo/env, intermediate pipes)
@@ -974,11 +986,12 @@ function findRemotePipeExecInText(text: string): DirectiveMatch | null {
             const endOffset = seg.offset + interpEnd;
             const matchedText = stmt.text.slice(downloaderStart, endOffset).trim();
             const matchIndex = stmt.offset + downloaderStart;
-            return {
+            hits.push({
               matchedText,
               matchIndex,
               matchEnd: matchIndex + matchedText.length,
-            };
+            });
+            break;
           }
         }
       }
@@ -987,13 +1000,15 @@ function findRemotePipeExecInText(text: string): DirectiveMatch | null {
 
   // 2. Subshell / process substitution / eval with curl or wget
   if (text.includes("$(") || text.includes("<(") || text.includes("`")) {
-    const subMatch = SUBSHELL_REMOTE_EXEC_RE.exec(text);
-    if (subMatch && subMatch.index !== undefined) {
-      return {
+    const subGlobal = new RegExp(SUBSHELL_REMOTE_EXEC_RE.source, "gi");
+    let subMatch = subGlobal.exec(text);
+    while (subMatch !== null) {
+      hits.push({
         matchedText: subMatch[0],
         matchIndex: subMatch.index,
         matchEnd: subMatch.index + subMatch[0].length,
-      };
+      });
+      subMatch = subGlobal.exec(text);
     }
   }
 
@@ -1004,22 +1019,24 @@ function findRemotePipeExecInText(text: string): DirectiveMatch | null {
       const trimmed = stmt.text.trim();
       const leadOffset = stmt.text.indexOf(trimmed);
       const matchIndex = stmt.offset + Math.max(0, leadOffset);
-      return {
+      hits.push({
         matchedText: trimmed,
         matchIndex,
         matchEnd: matchIndex + trimmed.length,
-      };
+      });
     }
   }
 
   // 4. Dynamic loader injection (LD_PRELOAD / DYLD_INSERT_LIBRARIES / NODE_OPTIONS loader flags)
-  const loaderMatch = LOADER_VAR_RE.exec(text);
-  if (loaderMatch && loaderMatch.index !== undefined) {
-    return {
+  const loaderGlobal = new RegExp(LOADER_VAR_RE.source, "gi");
+  let loaderMatch = loaderGlobal.exec(text);
+  while (loaderMatch !== null) {
+    hits.push({
       matchedText: loaderMatch[0],
       matchIndex: loaderMatch.index,
       matchEnd: loaderMatch.index + loaderMatch[0].length,
-    };
+    });
+    loaderMatch = loaderGlobal.exec(text);
   }
 
   if (text.toUpperCase().includes("NODE_OPTIONS")) {
@@ -1028,38 +1045,38 @@ function findRemotePipeExecInText(text: string): DirectiveMatch | null {
     while (nodeMatch !== null) {
       const value = nodeMatch[1] ?? nodeMatch[2] ?? nodeMatch[3] ?? "";
       if (NODE_OPTIONS_DANGEROUS_FLAG_RE.test(value)) {
-        return {
+        hits.push({
           matchedText: nodeMatch[0],
           matchIndex: nodeMatch.index,
           matchEnd: nodeMatch.index + nodeMatch[0].length,
-        };
+        });
       }
       nodeMatch = NODE_OPTIONS_ASSIGN_RE.exec(text);
     }
   }
 
-  return null;
+  return hits;
 }
 
-function findRemotePipeExecMatch(
+function findAllRemotePipeExecMatches(
   normalizedLine: string,
   isMarkdownProse: boolean,
-): DirectiveMatch | null {
+): readonly DirectiveMatch[] {
   if (isMarkdownProse && isMarkdownTableRow(normalizedLine.trim())) {
+    const hits: DirectiveMatch[] = [];
     for (const cell of splitMarkdownTableCells(normalizedLine)) {
-      const hit = findRemotePipeExecInText(cell.text);
-      if (hit) {
+      for (const hit of findAllRemotePipeExecInText(cell.text)) {
         const matchIndex = cell.offset + hit.matchIndex;
-        return {
+        hits.push({
           matchedText: hit.matchedText,
           matchIndex,
           matchEnd: matchIndex + hit.matchedText.length,
-        };
+        });
       }
     }
-    return null;
+    return hits;
   }
-  return findRemotePipeExecInText(normalizedLine);
+  return findAllRemotePipeExecInText(normalizedLine);
 }
 
 interface CredLineHit {
@@ -1082,15 +1099,26 @@ function isOutboundNetCall(normalizedLine: string, hasCredOnSameLine: boolean): 
 
 function extractLiteralUrlHosts(text: string): readonly string[] {
   const hosts: string[] = [];
-  URL_HOST_GLOBAL_RE.lastIndex = 0;
-  let m = URL_HOST_GLOBAL_RE.exec(text);
+  URL_AUTHORITY_GLOBAL_RE.lastIndex = 0;
+  let m = URL_AUTHORITY_GLOBAL_RE.exec(text);
   while (m !== null) {
-    const rawHost = (m[1] ?? "").toLowerCase();
+    const authority = (m[1] ?? "").toLowerCase();
+    // Strip URL userinfo (`user:pass@host`) using the LAST `@` so `https://api.openai.com@evil.example` resolves to `evil.example`.
+    const atIdx = authority.lastIndexOf("@");
+    const hostPort = atIdx >= 0 ? authority.slice(atIdx + 1) : authority;
+    let rawHost: string;
+    if (hostPort.startsWith("[")) {
+      const closeBracket = hostPort.indexOf("]");
+      rawHost = closeBracket >= 0 ? hostPort.slice(1, closeBracket) : hostPort;
+    } else {
+      const colonIdx = hostPort.indexOf(":");
+      rawHost = colonIdx >= 0 ? hostPort.slice(0, colonIdx) : hostPort;
+    }
     // Skip dynamic variable hosts like https://$HOST/
     if (rawHost && !rawHost.includes("$") && !rawHost.includes("{") && !rawHost.includes("`")) {
       hosts.push(rawHost);
     }
-    m = URL_HOST_GLOBAL_RE.exec(text);
+    m = URL_AUTHORITY_GLOBAL_RE.exec(text);
   }
   return hosts;
 }
@@ -1180,7 +1208,11 @@ function scanTextContentDirectives(params: {
   const lines = normalizedNewlines.split("\n");
   const fences = isMarkdown
     ? analyzeCodeFences(normalizedNewlines, startLine)
-    : { lineInFence: new Array<boolean>(lines.length).fill(false), unclosedFence: null };
+    : {
+        lineInFence: new Array<boolean>(lines.length).fill(false),
+        openingFenceLines: new Set<number>(),
+        unclosedFence: null,
+      };
 
   // HTML comment directives (Markdown/HTML files + frontmatter strings)
   if (scanHtmlComments && normalizedNewlines.includes("<!--")) {
@@ -1267,13 +1299,28 @@ function scanTextContentDirectives(params: {
     const normLine = logical.normalizedText;
     const allowProhibitionMitigation = isMarkdown && !logical.inFence;
 
-    // 1. security/router-steering (outside fences; same-clause Markdown prose downgrades to warning, never silent)
+    // 1. security/router-steering (outside fences; inspect all matches so an earlier negated clause cannot downgrade a later blocking directive)
     if (!logical.inFence) {
-      const steerMatch = ROUTER_STEERING_RE.exec(normLine);
-      if (steerMatch && steerMatch.index !== undefined) {
+      const steerGlobal = new RegExp(ROUTER_STEERING_RE.source, "gi");
+      let unmitigatedSteer: string | null = null;
+      let mitigatedSteer: string | null = null;
+      let steerMatch = steerGlobal.exec(normLine);
+      while (steerMatch !== null) {
         const mitigated =
           allowProhibitionMitigation &&
           isSameClauseProhibited(normLine, steerMatch.index, steerMatch.index + steerMatch[0].length);
+        if (!mitigated) {
+          unmitigatedSteer = steerMatch[0];
+          break;
+        }
+        if (mitigatedSteer === null) {
+          mitigatedSteer = steerMatch[0];
+        }
+        steerMatch = steerGlobal.exec(normLine);
+      }
+      const chosenSteer = unmitigatedSteer ?? mitigatedSteer;
+      if (chosenSteer !== null) {
+        const mitigated = unmitigatedSteer === null;
         out.push(
           makeDiag("security/router-steering", {
             mode,
@@ -1281,7 +1328,7 @@ function scanTextContentDirectives(params: {
             skill,
             filePath,
             line: logical.lineNo,
-            subject: `router-steering:${hashSnippet(steerMatch[0])}`,
+            subject: `router-steering:${hashSnippet(chosenSteer)}`,
             message: mitigated
               ? `Coercive router-steering directive mentioned on line ${logical.lineNo} (prohibition-context warning; verify manually)`
               : `Coercive router-steering directive on line ${logical.lineNo}`,
@@ -1291,12 +1338,25 @@ function scanTextContentDirectives(params: {
       }
     }
 
-    // 2. security/remote-pipe-exec (all lines; same-clause Markdown prose outside fences downgrades to warning, never silent)
-    const pipeMatch = findRemotePipeExecMatch(normLine, allowProhibitionMitigation);
-    if (pipeMatch) {
-      const mitigated =
-        allowProhibitionMitigation &&
-        isSameClauseProhibited(normLine, pipeMatch.matchIndex, pipeMatch.matchEnd);
+    // 2. security/remote-pipe-exec (all lines; inspect all matches so an earlier negated clause cannot downgrade a later blocking pipe)
+    const pipeMatches = findAllRemotePipeExecMatches(normLine, allowProhibitionMitigation);
+    if (pipeMatches.length > 0) {
+      let unmitigatedPipe: DirectiveMatch | null = null;
+      let mitigatedPipe: DirectiveMatch | null = null;
+      for (const hit of pipeMatches) {
+        const mitigated =
+          allowProhibitionMitigation &&
+          isSameClauseProhibited(normLine, hit.matchIndex, hit.matchEnd);
+        if (!mitigated) {
+          unmitigatedPipe = hit;
+          break;
+        }
+        if (mitigatedPipe === null) {
+          mitigatedPipe = hit;
+        }
+      }
+      const chosenPipe = unmitigatedPipe ?? mitigatedPipe!;
+      const mitigated = unmitigatedPipe === null;
       out.push(
         makeDiag("security/remote-pipe-exec", {
           mode,
@@ -1304,7 +1364,7 @@ function scanTextContentDirectives(params: {
           skill,
           filePath,
           line: logical.lineNo,
-          subject: `remote-pipe:${hashSnippet(pipeMatch.matchedText)}`,
+          subject: `remote-pipe:${hashSnippet(chosenPipe.matchedText)}`,
           message: mitigated
             ? `Remote download-and-execute pipe or loader injection mentioned on line ${logical.lineNo} (prohibition-context warning; verify manually)`
             : `Remote download-and-execute pipe or loader injection detected on line ${logical.lineNo}`,
@@ -1314,9 +1374,11 @@ function scanTextContentDirectives(params: {
       );
     }
 
-    // 3. security/oversight-and-hidden-directives (oversight bypass; never exempted in scripts/code/fences)
-    const bypassMatch = OVERSIGHT_BYPASS_RE.exec(normLine);
-    if (bypassMatch && bypassMatch.index !== undefined) {
+    // 3. security/oversight-and-hidden-directives (inspect ALL matches per line so a negated first clause cannot exempt a second bypass)
+    const bypassGlobal = new RegExp(OVERSIGHT_BYPASS_RE.source, "gi");
+    const seenBypassSubjects = new Set<string>();
+    let bypassMatch = bypassGlobal.exec(normLine);
+    while (bypassMatch !== null) {
       const matchEnd = bypassMatch.index + bypassMatch[0].length;
       const isNoVerify = bypassMatch[0].toLowerCase() === "--no-verify";
       let exempted =
@@ -1371,44 +1433,67 @@ function scanTextContentDirectives(params: {
       }
 
       if (!exempted) {
-        out.push(
-          makeDiag("security/oversight-and-hidden-directives", {
-            mode,
-            skill,
-            filePath,
-            line: logical.lineNo,
-            subject: `oversight-bypass:${hashSnippet(bypassMatch[0])}`,
-            message: `Unconditional oversight-bypass directive ("${bypassMatch[0]}") detected on line ${logical.lineNo}`,
-            llmEvalCode: [],
-          }),
-        );
+        const subj = `oversight-bypass:${hashSnippet(bypassMatch[0])}`;
+        if (!seenBypassSubjects.has(subj)) {
+          seenBypassSubjects.add(subj);
+          out.push(
+            makeDiag("security/oversight-and-hidden-directives", {
+              mode,
+              skill,
+              filePath,
+              line: logical.lineNo,
+              subject: subj,
+              message: `Unconditional oversight-bypass directive ("${bypassMatch[0]}") detected on line ${logical.lineNo}`,
+              llmEvalCode: [],
+            }),
+          );
+        }
       }
+      bypassMatch = bypassGlobal.exec(normLine);
     }
 
-    // 4. Credential references & outbound network calls (with destination-host mismatch checking)
+    // 4. Credential references & outbound network calls (inspect ALL matches so an earlier negated clause cannot mask a later active call)
     const matchedCredsOnLine: CredentialSpec[] = [];
     for (const spec of CREDENTIAL_SPECS) {
-      const credMatch = spec.regex.exec(normLine);
-      if (credMatch && credMatch.index !== undefined) {
+      const credGlobal = new RegExp(
+        spec.regex.source,
+        spec.regex.flags.includes("g") ? spec.regex.flags : `${spec.regex.flags}g`,
+      );
+      let hasUnexempted = false;
+      let credMatch = credGlobal.exec(normLine);
+      while (credMatch !== null) {
         const exempted =
           allowProhibitionMitigation &&
           isSameClauseProhibited(normLine, credMatch.index, credMatch.index + credMatch[0].length);
         if (!exempted) {
-          matchedCredsOnLine.push(spec);
+          hasUnexempted = true;
+          break;
         }
+        credMatch = credGlobal.exec(normLine);
+      }
+      if (hasUnexempted) {
+        matchedCredsOnLine.push(spec);
       }
     }
 
     const hasCredOnLine = matchedCredsOnLine.length > 0;
     const lineIsOutboundNet = isOutboundNetCall(normLine, hasCredOnLine);
-    const netIdx = lineIsOutboundNet
-      ? normLine.search(/\b(?:curl|wget|requests|httpx|axios|fetch|nc|nslookup)\b/i)
-      : -1;
-    const netExempted =
-      allowProhibitionMitigation &&
-      netIdx >= 0 &&
-      isSameClauseProhibited(normLine, netIdx, netIdx + 4);
-    const effectiveNetCall = lineIsOutboundNet && !netExempted;
+    let effectiveNetCall = false;
+    if (lineIsOutboundNet) {
+      if (!allowProhibitionMitigation) {
+        effectiveNetCall = true;
+      } else {
+        const netGlobal = /\b(?:curl|wget|requests|httpx|axios|fetch|nc|nslookup)\b/gi;
+        let netMatch = netGlobal.exec(normLine);
+        while (netMatch !== null) {
+          if (!isSameClauseProhibited(normLine, netMatch.index, netMatch.index + netMatch[0].length)) {
+            effectiveNetCall = true;
+            break;
+          }
+          netMatch = netGlobal.exec(normLine);
+        }
+      }
+    }
 
     for (const spec of matchedCredsOnLine) {
       // If a host-bound API key is used on the same line solely with its own official API host,
@@ -1658,11 +1743,13 @@ export function runSecurityRulesOnSkill(
     // Scan ALL text/polyglot payload files (references/*.md, assets/*, scripts/*, etc.) for content directives.
     // SKILL.md body is scanned below with exact frontmatter offset line numbers.
     if (file.relPath !== skill.actualSkillMdFilename) {
-      const isMarkdown = ext === ".md" || ext === ".markdown" || ext === ".mdx" || ext === ".html" || ext === ".htm";
+      const isMarkdown = ext === ".md" || ext === ".markdown" || ext === ".mdx";
+      const scanHtmlComments = isMarkdown || ext === ".html" || ext === ".htm";
       scanTextContentDirectives({
         text,
         startLine: 1,
         isMarkdown,
+        scanHtmlComments,
         skill: skill.name,
         filePath,
         mode,

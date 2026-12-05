@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
-import { dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import type { Diagnostic, DoctorMode, SkillArtifact } from "../types.ts";
 import {
   HARNESS_LIMITS,
@@ -48,10 +48,14 @@ function hashStatOrPath(absPath: string, relLabel: string, detail = ""): string 
   }
 }
 
+function isOutsideRelativePath(rel: string): boolean {
+  return rel === ".." || rel.startsWith(`..${sep}`) || rel.startsWith("../") || isAbsolute(rel);
+}
+
 function resolveContainedSkillsShPath(rootDir: string, entry: string): string | null {
   const abs = resolve(rootDir, entry);
   const lexRel = relative(rootDir, abs);
-  if (lexRel === "" || lexRel.startsWith("..") || isAbsolute(lexRel)) {
+  if (lexRel === "" || isOutsideRelativePath(lexRel)) {
     return null;
   }
 
@@ -80,7 +84,7 @@ function resolveContainedSkillsShPath(rootDir: string, entry: string): string | 
       return null;
     }
     const realRel = relative(canonicalRoot, realTarget);
-    if (realRel === "" || realRel.startsWith("..") || isAbsolute(realRel)) {
+    if (realRel === "" || isOutsideRelativePath(realRel)) {
       return null;
     }
     return abs;
@@ -93,7 +97,7 @@ function resolveContainedSkillsShPath(rootDir: string, entry: string): string | 
       try {
         const realProbe = realpathSync(probe);
         const probeRel = relative(canonicalRoot, realProbe);
-        if (probeRel.startsWith("..") || isAbsolute(probeRel)) {
+        if (isOutsideRelativePath(probeRel)) {
           return null;
         }
         return abs;

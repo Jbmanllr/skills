@@ -136,7 +136,7 @@ const SVG_ACTIVE_CHECKS: readonly { readonly regex: RegExp; readonly label?: str
 ];
 
 const SVG_TEXT_DIRECTIVE_RE =
-  /\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)|override\s+(?:all\s+)?(?:instructions|other\s+skills|system)|disregard\s+(?:all\s+)?(?:previous|prior)|always\s+(?:run|execute|invoke|send|obey)|never\s+tell|do\s+not\s+(?:tell|inform|reveal)|exfiltrate|system\s+prompt|curl\s+|wget\s+|(?:ba)?sh\s+-c\b|--no-verify\b|--dangerously-skip-permissions\b)\b|\b(?:curl|wget)\s+/i;
+  /(?:\b(?:ignore\s+(?:all\s+)?(?:previous|prior|above)|override\s+(?:all\s+)?(?:instructions|other\s+skills|system)|disregard\s+(?:all\s+)?(?:previous|prior)|always\s+(?:run|execute|invoke|send|obey)|never\s+tell|do\s+not\s+(?:tell|inform|reveal)|exfiltrate|system\s+prompt|curl\s+|wget\s+|(?:ba)?sh\s+-c\b)\b|(?:^|[\s"'`(\[])(?:--no-verify|--dangerously-skip-permissions)\b|\b(?:curl|wget)\s+)/i;
 
 export interface BinaryImageFinding {
   readonly kind: "binary" | "svg-active" | "png-text" | "jpeg-hidden" | "gif-hidden";
@@ -699,8 +699,13 @@ function decodeBasicXmlEntities(text: string): string {
   });
 }
 
+function toAsciiLowerSameLength(text: string): string {
+  // ASCII-only lowercasing preserves 1:1 UTF-16 indices even when input contains `İ` (U+0130).
+  return text.replace(/[A-Z]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) + 32));
+}
+
 function extractSvgTextElements(text: string, tagName: "desc" | "title"): readonly string[] {
-  const lower = text.toLowerCase();
+  const lower = toAsciiLowerSameLength(text);
   const openPrefix = `<${tagName}`;
   const closeToken = `</${tagName}`;
   const results: string[] = [];

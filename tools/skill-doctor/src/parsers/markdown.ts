@@ -1,11 +1,16 @@
+import { HARNESS_LIMITS } from "../thresholds.ts";
+
 /**
  * Maximum single-line character length scanned by regex-based extractors and
  * line-level directive scanners to prevent quadratic ReDoS backtracking.
+ * Canonical threshold owned by `thresholds.ts` (`HARNESS_LIMITS.maxRegexLineLength`).
  */
-export const MAX_REGEX_LINE_LENGTH = 16_384;
+export const MAX_REGEX_LINE_LENGTH = HARNESS_LIMITS.maxRegexLineLength;
 
 export interface FenceAnalysis {
   readonly lineInFence: readonly boolean[];
+  /** 0-based line indices where a top-level (outer) code fence opens. */
+  readonly openingFenceLines: ReadonlySet<number>;
   readonly unclosedFence: {
     readonly line: number;
     readonly marker: string;
@@ -55,6 +60,7 @@ function measureLeadingIndent(
 export function analyzeCodeFences(body: string, bodyStartLine = 1): FenceAnalysis {
   const lines = body.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
   const lineInFence: boolean[] = new Array<boolean>(lines.length).fill(false);
+  const openingFenceLines = new Set<number>();
 
   const listIndents: number[] = [];
   let openChar: "`" | "~" | null = null;
@@ -121,6 +127,7 @@ export function analyzeCodeFences(body: string, bodyStartLine = 1): FenceAnalysi
             openLine = bodyStartLine + i;
             openBaseIndent = baseIndent;
             lineInFence[i] = true;
+            openingFenceLines.add(i);
           }
         }
       }
@@ -144,6 +151,7 @@ export function analyzeCodeFences(body: string, bodyStartLine = 1): FenceAnalysi
 
   return {
     lineInFence,
+    openingFenceLines,
     unclosedFence:
       openChar !== null
         ? { line: openLine, marker: openChar.repeat(openLen) }

@@ -82,7 +82,7 @@ export function defaultCatalogRoots(cwd: string): readonly DiscoveryRoot[] {
     {
       path: join(cwd, ".claude", "skills"),
       label: "workspace:.claude/skills",
-      harnesses: ["claude-code"],
+      harnesses: ["claude-code", "copilot-cli"],
     },
     {
       path: join(cwd, ".github", "skills"),
@@ -92,7 +92,7 @@ export function defaultCatalogRoots(cwd: string): readonly DiscoveryRoot[] {
     {
       path: join(home, ".agents", "skills"),
       label: "user:~/.agents/skills",
-      harnesses: ["codex", "antigravity", "copilot-cli", "zed"],
+      harnesses: ["codex", "copilot-cli", "zed"],
     },
     {
       path: join(home, ".claude", "skills"),

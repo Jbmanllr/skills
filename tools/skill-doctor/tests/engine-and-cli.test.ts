@@ -1100,14 +1100,12 @@ test("catalog engine accuracy: per-harness root attribution, symlink union, phys
       expectedZedBytes,
       "zed budget must count only ~/.agents/skills",
     );
-    // Antigravity sees agy-only + shared-agents + sym-both (3 skills)
-    const expectedAgyTokens = Math.ceil(
-      (agyOnlyDesc.length + sharedDesc.length + symDesc.length + 3 * 40) / 4,
-    );
+    // Antigravity sees ~/.gemini/config/skills ONLY (does NOT natively scan ~/.agents/skills per docs/research/02:79)
+    const expectedAgyTokens = Math.ceil((agyOnlyDesc.length + 1 * 40) / 4);
     assert.equal(
       byHarness.get("antigravity")?.used,
       expectedAgyTokens,
-      "antigravity budget must count ~/.gemini/config/skills + ~/.agents/skills only",
+      "antigravity budget must count ~/.gemini/config/skills only (not unlinked ~/.agents/skills)",
     );
 
     // Paths under homedir() in --mode catalog MUST display as ~/... (not ../../fake-home/...)

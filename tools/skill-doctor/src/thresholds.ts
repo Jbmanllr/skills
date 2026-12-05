@@ -63,6 +63,8 @@ export const HARNESS_LIMITS = {
   acesModelInvokedSkillWarningCount: 50,
   /** Max file size read in full for Gate 0 scanning (2 MiB). */
   maxGate0ReadBytes: 2 * 1024 * 1024,
+  /** Max single-line (or logical continuation) character length scanned by regex extractors and directive scanners (16 KB) against quadratic ReDoS. */
+  maxRegexLineLength: 16_384,
   /** Max SKILL.md read cap before reporting an explicit oversize error (2 MiB). */
   maxSkillMdReadBytes: 2 * 1024 * 1024,
   /** Bounded zlib inflate ceiling for PNG zTXt chunks (aligned with llm-eval _gate0.py). */

@@ -19,12 +19,21 @@ function fingerprint(d: Diagnostic): string {
     .slice(0, 32);
 }
 
+function encodeSarifRelativeUri(rawPath: string): string {
+  const normalized = rawPath.replaceAll("\\", "/").replace(/^\/+/, "");
+  return normalized
+    .split("/")
+    .filter((seg) => seg.length > 0)
+    .map((seg) => encodeURIComponent(seg))
+    .join("/");
+}
+
 function resolveSarifUri(d: Diagnostic, fallbackCatalogUri: string): string {
-  const raw = d.filePath.replace(/^\/+/, "");
+  const raw = d.filePath.replaceAll("\\", "/").replace(/^\/+/, "");
   if (raw === "<catalog>" || raw.includes("<") || raw.includes(">")) {
-    return fallbackCatalogUri;
+    return encodeSarifRelativeUri(fallbackCatalogUri);
   }
-  return raw;
+  return encodeSarifRelativeUri(raw);
 }
 
 export function formatSarifReport(result: DoctorResult): string {
@@ -65,9 +74,6 @@ export function formatSarifReport(result: DoctorResult): string {
             })),
           },
         },
-        originalUriBaseIds: {
-          SRCROOT: { uri: "file:///" },
-        },
         properties: {
           staticLimitNotice: result.staticLimitNotice,
         },
@@ -85,7 +91,6 @@ export function formatSarifReport(result: DoctorResult): string {
                 physicalLocation: {
                   artifactLocation: {
                     uri: resolveSarifUri(d, fallbackCatalogUri),
-                    uriBaseId: "SRCROOT",
                   },
                   region: d.line
                     ? { startLine: d.line, startColumn: d.column ?? 1 }

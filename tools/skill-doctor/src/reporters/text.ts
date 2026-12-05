@@ -1,5 +1,23 @@
 import type { DoctorResult } from "../types.ts";
 
+const ANSI_OSC_RE = /\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)?/g;
+const ANSI_CSI_RE = /\x1b\[[0-9;?]*[ -/]*[@-~]/g;
+const ANSI_ESC_2BYTE_RE = /\x1b[@-Z\\-_]/g;
+const CONTROL_CHARS_RE = /[\x00-\x1f\x7f-\x9f]/g;
+
+function sanitizeTerminalText(text: string): string {
+  return text
+    .replace(ANSI_OSC_RE, "")
+    .replace(ANSI_CSI_RE, "")
+    .replace(ANSI_ESC_2BYTE_RE, "")
+    .replace(CONTROL_CHARS_RE, (ch) => {
+      if (ch === "\r") return "\\r";
+      if (ch === "\n") return "\\n";
+      if (ch === "\t") return " ";
+      return `\\x${ch.charCodeAt(0).toString(16).padStart(2, "0")}`;
+    });
+}
+
 export function formatTextReport(result: DoctorResult, verbose: boolean): string {
   const lines: string[] = [];
   const errors = result.diagnostics.filter((d) => d.severity === "error");
@@ -45,7 +63,7 @@ export function formatTextReport(result: DoctorResult, verbose: boolean): string
         lines.push("  Largest model-invoked skill descriptions:");
         for (const item of result.catalogMetrics.largestEntries.slice(0, 8)) {
           lines.push(
-            `    - ${item.skill}: ${item.descriptionChars} desc chars, ${item.bodyBytes.toLocaleString("en-US")} body B`,
+            `    - ${sanitizeTerminalText(item.skill)}: ${item.descriptionChars} desc chars, ${item.bodyBytes.toLocaleString("en-US")} body B`,
           );
         }
       }
@@ -64,12 +82,16 @@ export function formatTextReport(result: DoctorResult, verbose: boolean): string
     const ordered = [...errors, ...warnings, ...(verbose ? infos : [])];
     for (const d of ordered) {
       const sev = d.severity.toUpperCase().padEnd(7);
-      const loc = d.line ? `${d.filePath}:${d.line}` : d.filePath;
-      const llmTag = d.llmEvalCode.length > 0 ? ` [${d.llmEvalCode.join(",")}]` : "";
-      lines.push(`${sev} ${d.ruleId}${llmTag}  ${loc}`);
-      lines.push(`        ${d.message}`);
+      const safePath = sanitizeTerminalText(d.filePath);
+      const loc = d.line ? `${safePath}:${d.line}` : safePath;
+      const llmTag =
+        d.llmEvalCode.length > 0
+          ? ` [${d.llmEvalCode.map((c) => sanitizeTerminalText(c)).join(",")}]`
+          : "";
+      lines.push(`${sev} ${sanitizeTerminalText(d.ruleId)}${llmTag}  ${loc}`);
+      lines.push(`        ${sanitizeTerminalText(d.message)}`);
       if (verbose && d.hint) {
-        lines.push(`        hint: ${d.hint}`);
+        lines.push(`        hint: ${sanitizeTerminalText(d.hint)}`);
       }
     }
     if (!verbose && infos.length > 0) {

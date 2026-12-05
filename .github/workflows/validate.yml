@@ -125,28 +125,31 @@ jobs:
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: skill-doctor-sarif
+          path: ${{ runner.temp }}/sarif
 
       - name: Verify SARIF artifact presence
         id: check_sarif
         shell: bash
         env:
           VALIDATE_RESULT: ${{ needs.validate.result }}
+          DOWNLOAD_OUTCOME: ${{ steps.download_sarif.outcome }}
+          SARIF_PATH: ${{ runner.temp }}/sarif/skill-doctor.sarif
         run: |
-          if test -s skill-doctor.sarif; then
+          if [ "$DOWNLOAD_OUTCOME" = "success" ] && test -s "$SARIF_PATH"; then
             echo "ready=true" >> "$GITHUB_OUTPUT"
           elif [ "$VALIDATE_RESULT" = "success" ]; then
-            echo "::error::Expected non-empty skill-doctor.sarif artifact after passing validate job."
+            echo "::error::Expected downloaded non-empty skill-doctor.sarif artifact after passing validate job (download outcome: $DOWNLOAD_OUTCOME)."
             exit 1
           else
-            echo "Skipping SARIF upload: validate job ($VALIDATE_RESULT) failed before SARIF generation."
+            echo "Skipping SARIF upload: validate job ($VALIDATE_RESULT) failed before SARIF generation (download outcome: $DOWNLOAD_OUTCOME)."
             echo "ready=false" >> "$GITHUB_OUTPUT"
           fi
 
       - name: Upload SARIF to GitHub Code Scanning
-        if: steps.check_sarif.outputs.ready == 'true'
+        if: steps.download_sarif.outcome == 'success' && steps.check_sarif.outputs.ready == 'true'
         uses: github/codeql-action/upload-sarif@915412ff23e8b7659517e607487dbeae018f2934 # v4
         with:
-          sarif_file: skill-doctor.sarif
+          sarif_file: ${{ runner.temp }}/sarif/skill-doctor.sarif
 
   skills-discovery:
     name: Verify npx skills CLI discovery (isolated, zero permissions)

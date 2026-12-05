@@ -41,14 +41,20 @@ export function defaultCatalogRoots(cwd: string): readonly DiscoveryRoot[] {
   return [
     { path: join(cwd, ".agents", "skills"), label: "workspace:.agents/skills" },
     { path: join(cwd, ".claude", "skills"), label: "workspace:.claude/skills" },
+    { path: join(cwd, ".github", "skills"), label: "workspace:.github/skills" },
     { path: join(home, ".agents", "skills"), label: "user:~/.agents/skills" },
     { path: join(home, ".claude", "skills"), label: "user:~/.claude/skills" },
     { path: join(home, ".gemini", "config", "skills"), label: "user:~/.gemini/config/skills" },
+    {
+      path: join(home, ".gemini", "antigravity-cli", "skills"),
+      label: "user:~/.gemini/antigravity-cli/skills",
+    },
     { path: join(home, ".gemini", "skills"), label: "user:~/.gemini/skills" },
     { path: join(home, ".codex", "skills"), label: "user:~/.codex/skills" },
     { path: join(home, ".cursor", "skills"), label: "user:~/.cursor/skills" },
     { path: join(home, ".config", "opencode", "skills"), label: "user:~/.config/opencode/skills" },
     { path: join(home, ".copilot", "skills"), label: "user:~/.copilot/skills" },
+    { path: join(home, ".grok", "skills"), label: "user:~/.grok/skills" },
   ];
 }
 
@@ -143,21 +149,31 @@ function computeCatalogMetrics(
   let disabled = 0;
   let claudeDescChars = 0;
   let codexDescChars = 0;
-  const activeEntries: { skill: string; descriptionChars: number; bodyBytes: number }[] = [];
+  let zedCatalogBytes = 0;
+  const activeEntries: {
+    skill: string;
+    filePath: string;
+    descriptionChars: number;
+    bodyBytes: number;
+  }[] = [];
 
   for (const skill of skills) {
     const fm = skill.frontmatter.data;
     const isClaudeDisabled = fm?.["disable-model-invocation"] === true;
     const isCodexDisabled = isCodexImplicitlyDisabled(skill);
     const desc = typeof fm?.["description"] === "string" ? fm["description"] : "";
+    const canonicalName = typeof fm?.["name"] === "string" ? fm["name"] : skill.name;
 
     if (isClaudeDisabled) {
       disabled += 1;
     } else {
       modelInvoked += 1;
       claudeDescChars += desc.length;
+      zedCatalogBytes +=
+        Buffer.byteLength(canonicalName, "utf8") + Buffer.byteLength(desc, "utf8");
       activeEntries.push({
         skill: skill.name,
+        filePath: skill.skillMdRelPath,
         descriptionChars: desc.length,
         bodyBytes: skill.bodyByteLength,
       });
@@ -171,12 +187,13 @@ function computeCatalogMetrics(
 
   const estTokens = Math.ceil((claudeDescChars + modelInvoked * 40) / 4);
   const claudeBudgetChars = Math.round(contextTokens * 4 * HARNESS_LIMITS.claudeCatalogBudgetFraction);
-  const rawCodexChars =
-    contextTokens > 0
-      ? Math.round(contextTokens * 4 * HARNESS_LIMITS.codexCatalogBudgetFraction)
-      : HARNESS_LIMITS.codexCatalogFallbackChars;
-  const codexBudgetChars = Math.min(rawCodexChars, HARNESS_LIMITS.codexCatalogMaxTokens * 4);
+  const codexBudgetChars = Math.max(
+    HARNESS_LIMITS.codexCatalogFallbackChars,
+    Math.floor(contextTokens * HARNESS_LIMITS.codexCatalogBudgetFraction * 4),
+  );
   const agyBudgetTokens = HARNESS_LIMITS.antigravityAggregateBudgetTokens;
+  const copilotBudgetSkills = HARNESS_LIMITS.copilotCatalogFullDescSkills;
+  const zedBudgetBytes = HARNESS_LIMITS.zedCatalogBudgetBytes;
 
   activeEntries.sort((a, b) => b.descriptionChars - a.descriptionChars || b.bodyBytes - a.bodyBytes);
 
@@ -194,7 +211,7 @@ function computeCatalogMetrics(
         budget: claudeBudgetChars,
         utilizationPct: claudeBudgetChars > 0 ? Math.round((claudeDescChars / claudeBudgetChars) * 100) : 0,
         overBudget: claudeDescChars > claudeBudgetChars,
-        note: `1% of ${contextTokens.toLocaleString("en-US")}-token window (~4 chars/tok); evicts least-used descriptions first`,
+        note: `1% of ${contextTokens.toLocaleString("en-US")}-token window (~4 chars/tok; ${HARNESS_LIMITS.claudeCatalogFallbackChars.toLocaleString("en-US")}-char fallback per env-vars.md:536); evicts least-used descriptions first`,
       },
       {
         harness: "codex",
@@ -203,7 +220,7 @@ function computeCatalogMetrics(
         budget: codexBudgetChars,
         utilizationPct: codexBudgetChars > 0 ? Math.round((codexDescChars / codexBudgetChars) * 100) : 0,
         overBudget: codexDescChars > codexBudgetChars,
-        note: `2% of window (capped at 10k tok; ${HARNESS_LIMITS.codexCatalogFallbackChars.toLocaleString("en-US")}-char fallback); ignores disable-model-invocation without agents/openai.yaml`,
+        note: `2% of ${contextTokens.toLocaleString("en-US")}-token window (${HARNESS_LIMITS.codexCatalogFallbackChars.toLocaleString("en-US")}-char fallback; 10,000-token cap applies only to explicit [skills].max_context_tokens overrides); ignores disable-model-invocation without agents/openai.yaml`,
       },
       {
         harness: "antigravity",
@@ -213,6 +230,24 @@ function computeCatalogMetrics(
         utilizationPct: Math.round((estTokens / agyBudgetTokens) * 100),
         overBudget: estTokens > agyBudgetTokens,
         note: "20,000-token aggregate budget shared with subagents, workflows, and MCP; evicts largest first",
+      },
+      {
+        harness: "copilot-cli",
+        unit: "skills",
+        used: modelInvoked,
+        budget: copilotBudgetSkills,
+        utilizationPct: Math.round((modelInvoked / copilotBudgetSkills) * 100),
+        overBudget: modelInvoked > copilotBudgetSkills,
+        note: "First 32 skills receive full descriptions (dated NVIDIA/SkillEvaluator v1.0.105 probe CP-LIST-BUDGET)",
+      },
+      {
+        harness: "zed",
+        unit: "bytes",
+        used: zedCatalogBytes,
+        budget: zedBudgetBytes,
+        utilizationPct: Math.round((zedCatalogBytes / zedBudgetBytes) * 100),
+        overBudget: zedCatalogBytes > zedBudgetBytes,
+        note: "Zed v1.31.0 aggregate 50 KB (51,200 B) UTF-8 byte cap across skill name + description",
       },
     ],
     largestEntries: activeEntries.slice(0, 10),
@@ -363,7 +398,7 @@ export function runDoctor(options: DoctorOptions = {}): DoctorResult {
 
     diags.push(...runRepoVendorManifestRule(rootDir, mode));
     diags.push(...runSkillsShConfigRule(rootDir, knownNames, mode));
-    diags.push(...runCatalogRules({ skills: skillList, mode, catalogMetrics }));
+    diags.push(...runCatalogRules({ skills: skillList, mode, target, catalogMetrics }));
     return { diagnostics: diags, catalogMetrics, gitIndexModes };
   };
 

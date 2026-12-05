@@ -4,6 +4,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { runDoctor } from "../../src/engine.ts";
+import { runSpecRulesOnSkill } from "../../src/rules/spec.ts";
+import type { SkillArtifact } from "../../src/types.ts";
 
 function withTempRepo(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "skill-doctor-spec-"));
@@ -313,4 +315,165 @@ test("spec/fields-and-config: enforces string-only metadata (including quoted me
     assert.equal(res.skillCount, 1);
     assert.deepEqual(res.diagnostics.filter((d) => d.severity === "error"), []);
   });
+});
+
+test("spec/fields-and-config: validates $schema and schema in skills.sh.json as non-empty strings when present", () => {
+  withTempRepo((dir) => {
+    writeSkill(
+      dir,
+      "schema-skill",
+      '---\nname: schema-skill\ndescription: "Check skills.sh.json schema fields. Use when testing config."\n---\n\nRun checks cleanly.\n',
+    );
+    writeFileSync(
+      join(dir, "skills.sh.json"),
+      JSON.stringify({
+        $schema: 123,
+        schema: "   ",
+        groupings: [{ title: "Core", skills: ["schema-skill"] }],
+      }),
+      "utf8",
+    );
+
+    const invalidRes = runDoctor({ rootDir: dir, mode: "repo" });
+    const fieldFindings = invalidRes.diagnostics.filter((d) => d.ruleId === "spec/fields-and-config");
+    assert.ok(
+      fieldFindings.some((d) => d.severity === "error" && d.message.includes("$schema")),
+      "non-string $schema must emit a spec/fields-and-config error",
+    );
+    assert.ok(
+      fieldFindings.some((d) => d.severity === "error" && d.message.includes("`schema`")),
+      "whitespace-only schema must emit a spec/fields-and-config error",
+    );
+
+    writeFileSync(
+      join(dir, "skills.sh.json"),
+      JSON.stringify({
+        $schema: "https://skills.sh/schemas/skills.sh.schema.json",
+        schema: "https://skills.sh/schemas/skills.sh.schema.json",
+        groupings: [{ title: "Core", skills: ["schema-skill"] }],
+      }),
+      "utf8",
+    );
+    const validRes = runDoctor({ rootDir: dir, mode: "repo" });
+    assert.deepEqual(
+      validRes.diagnostics.filter((d) => d.ruleId === "spec/fields-and-config"),
+      [],
+      "valid non-empty string $schema and schema must pass cleanly",
+    );
+  });
+});
+
+test("spec/file-integrity: blocks forbidden-dir payloads (.git/node_modules) and broken symlinked SKILL.md cleanly", () => {
+  const baseArtifact: SkillArtifact = {
+    skillKey: "repo:skills:integrity-skill",
+    name: "integrity-skill",
+    dirName: "integrity-skill",
+    rootPath: "/tmp/repo/skills",
+    rootLabel: "repo:skills",
+    skillDir: "/tmp/repo/skills/integrity-skill",
+    skillMdRelPath: "skills/integrity-skill/SKILL.md",
+    skillMdAbsPath: "/tmp/repo/skills/integrity-skill/SKILL.md",
+    actualSkillMdFilename: "SKILL.md",
+    depth: 1,
+    dirIsSymlink: false,
+    skillMdIsSymlink: false,
+    skillMdTooLarge: false,
+    skillMdReadError: null,
+    rawBytes: Buffer.from(
+      '---\nname: integrity-skill\ndescription: "Integrity test skill. Use when testing."\n---\n\nRun checks.\n',
+      "utf8",
+    ),
+    utf8Text:
+      '---\nname: integrity-skill\ndescription: "Integrity test skill. Use when testing."\n---\n\nRun checks.\n',
+    invalidUtf8: false,
+    hasBom: false,
+    hasNul: false,
+    hasCrlf: false,
+    lineCount: 6,
+    bodyByteLength: 12,
+    frontmatter: {
+      ok: true,
+      data: {
+        name: "integrity-skill",
+        description: "Integrity test skill. Use when testing.",
+      },
+      rawScalarMap: new Map([["name", "integrity-skill"]]),
+      keyLines: new Map([
+        ["name", 2],
+        ["description", 3],
+      ]),
+      errors: [],
+      frontmatterEndLine: 4,
+      body: "Run checks.\n",
+      bodyStartLine: 5,
+    },
+    body: "Run checks.\n",
+    bodyStartLine: 5,
+    files: [
+      {
+        relPath: ".git",
+        absPath: "/tmp/repo/skills/integrity-skill/.git",
+        isSymlink: false,
+        isRegularFile: false,
+        sizeBytes: 0,
+        execBit: false,
+        rawBytes: null,
+        readSkipReason: "forbidden-dir",
+      },
+      {
+        relPath: "node_modules",
+        absPath: "/tmp/repo/skills/integrity-skill/node_modules",
+        isSymlink: false,
+        isRegularFile: false,
+        sizeBytes: 0,
+        execBit: false,
+        rawBytes: null,
+        readSkipReason: "forbidden-dir",
+      },
+    ],
+    openaiYaml: null,
+  };
+
+  const forbiddenDiags = runSpecRulesOnSkill(baseArtifact, "repo");
+  const gitDiag = forbiddenDiags.find(
+    (d) => d.ruleId === "spec/file-integrity" && d.filePath === "skills/integrity-skill/.git",
+  );
+  const nmDiag = forbiddenDiags.find(
+    (d) => d.ruleId === "spec/file-integrity" && d.filePath === "skills/integrity-skill/node_modules",
+  );
+  assert.ok(gitDiag, "expected spec/file-integrity error for nested .git directory");
+  assert.equal(gitDiag.severity, "error");
+  assert.ok(gitDiag.llmEvalCode.includes("G0_SYMLINK_OR_SPECIAL"));
+  assert.ok(nmDiag, "expected spec/file-integrity error for nested node_modules directory");
+  assert.equal(nmDiag.severity, "error");
+  assert.ok(nmDiag.llmEvalCode.includes("G0_SYMLINK_OR_SPECIAL"));
+
+  const brokenSymlinkArtifact: SkillArtifact = {
+    ...baseArtifact,
+    skillMdIsSymlink: true,
+    skillMdReadError: "ENOENT: no such file or directory",
+    frontmatter: {
+      ok: false,
+      data: null,
+      rawScalarMap: new Map(),
+      keyLines: new Map(),
+      errors: ["Unable to read SKILL.md: ENOENT: no such file or directory"],
+      frontmatterEndLine: 0,
+      body: "",
+      bodyStartLine: 1,
+    },
+    files: [],
+  };
+  const brokenDiags = runSpecRulesOnSkill(brokenSymlinkArtifact, "repo");
+  const symDiag = brokenDiags.find(
+    (d) => d.ruleId === "spec/file-integrity" && d.subject === "skill-md-symlink",
+  );
+  assert.ok(symDiag, "broken symlinked SKILL.md must emit spec/file-integrity skill-md-symlink");
+  assert.equal(symDiag.severity, "error");
+  assert.deepEqual(symDiag.llmEvalCode, ["SKILL_MD_SYMLINK", "G0_SYMLINK_OR_SPECIAL"]);
+  assert.deepEqual(
+    brokenDiags.filter((d) => d.ruleId === "spec/strict-yaml"),
+    [],
+    "unreadable broken symlink SKILL.md must not emit a spurious spec/strict-yaml parse error",
+  );
 });

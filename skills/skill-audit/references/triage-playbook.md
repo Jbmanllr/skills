@@ -10,7 +10,7 @@ Run a verbose scan for the requested surface:
 - Pre-commit regression: `npx --yes @jbmanllr/skill-doctor --scope changed --verbose`
 - Installed catalog audit (read-only): `npx --yes @jbmanllr/skill-doctor --catalog --verbose`
 
-Record the initial overall score, per-area scores, and error/warning counts.
+Record the initial overall score, per-area scores, and error/warning counts. Check non-zero exit codes before triaging: `1` = blocking error diagnostics, `64` = CLI usage error, `78` = config, missing `--root`/`--roots`, invalid `--base` ref, or baseline error.
 
 ## Phase 2 — Filter
 
@@ -25,19 +25,23 @@ Group findings into four buckets before touching any file:
 
 - For every `security/*` finding, inspect the exact file and line (including hidden dotfiles, `references/`, PNG/JPEG/GIF metadata, SVG markup, and Unicode codepoints). Never delete evidence silently; report malicious or suspicious third-party bundles immediately.
 - For `portability/no-harness-lock-in`, replace vendor tool names, body macros, and model slugs with capability-neutral verbs (*read the file*, *ask the user in plain text*, *run the command*, *spawn fresh-context subagents if supported, otherwise run sequentially*).
-- For `catalog/budget-overflow` on installed catalogs (>50 model-invoked skills or over budget), leave third-party `SKILL.md` files untouched and reduce active load via local harness overrides (per-harness skill override or exclude settings), starting from the largest rarely-used active entries reported by `--catalog`.
+- For `catalog/duplicate-name`, check whether duplicates are identical copies or divergent versions, and watch for precedence inversions (Claude Code prioritizes `Personal > Project`; Cline prioritizes `remote > global > project`).
+- For `catalog/trigger-collision` (Jaccard `> 0.40` or BM25 margin `< 0.15`; same-job sibling theft can cost `-19.9 pp`), disable the redundant installed sibling locally or rewrite repo `description` fields to front-load distinctive opening `60–220` characters without polluting lexical retrieval with rival negation keywords.
+- For `catalog/budget-overflow` (`<= 50` active heuristic, `<= 32` for Copilot CLI full descriptions, Zed `50 KB`), leave third-party `SKILL.md` files untouched and trim active load from the largest rarely-used entries reported by `--catalog` using harness-local controls: Claude Code `skillOverrides` or `/skill-doctor`, Antigravity `skills.json` `exclude`/`include_only` (literal paths only — no `~` or wildcards), Codex `[[skills.config]]` or `-c skills.bundled.enabled=false`, Gemini CLI `/skills disable <name>`, OpenCode `opencode.jsonc` `permissions`, or Hermes `skills.disabled`.
 
 ## Phase 4 — Fix (In-Memory Monotonic Boundary)
+
+`--fix` is forbidden in `--mode catalog` (exit `64`), respects `--scope changed`, evaluates every edit in memory before writing (never following symlinks or mutating invalid UTF-8), and commits changes only when aggregate `(errors, warnings)` strictly decreases.
 
 1. Preview mechanical fixes first:
    ```bash
    npx --yes @jbmanllr/skill-doctor --fix --dry-run
    ```
-2. Apply safe monotonic fixes (BOM strip, CRLF -> LF, verified Windows backslashes -> POSIX slashes; evaluated in memory before writing, never follows symlinks or invalid UTF-8):
+2. Apply safe monotonic fixes (BOM strip, CRLF -> LF, verified Windows backslashes -> POSIX slashes):
    ```bash
    npx --yes @jbmanllr/skill-doctor --fix
    ```
-3. Only pass `--unsafe` (`npx --yes @jbmanllr/skill-doctor --fix --unsafe`) when explicitly fixing missing executable bits on scripts.
+3. Only pass `--unsafe` (`npx --yes @jbmanllr/skill-doctor --fix --unsafe`) when explicitly fixing missing executable bits on shebang scripts (sets `0o755` and stages `git update-index --chmod=+x` on tracked scripts).
 4. Fix all remaining non-auto-fixable errors manually in the working tree.
 
 ## Phase 5 — Validate
@@ -51,3 +55,11 @@ npx --yes @jbmanllr/skill-doctor --verbose
 *(Inside repositories with typecheck/test suites, run those checks as well.)*
 
 Report the before/after scores, fixed findings, any manual security findings requiring review, and any remaining warnings.
+
+## Static Gate 0 Limits
+
+A clean `100/100` scan does not cover:
+- OCR or pixel-level image steganography (beyond structural and metadata chunk inspection).
+- Semantic prompt injection or subtle CORSA router manipulation that avoids explicit steering phrases.
+- Plain destructive shell commands outside remote download-pipe and oversight-bypass heuristics.
+- Packed, obfuscated, or dynamically fetched runtime payloads (hand off to offline `--network=none` Docker Gate 1 and planned `v0.2` Gate 3 in `Jbmanllr/llm-eval`).

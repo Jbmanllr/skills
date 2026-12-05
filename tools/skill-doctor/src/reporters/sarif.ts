@@ -28,8 +28,11 @@ function resolveSarifUri(d: Diagnostic, fallbackCatalogUri: string): string {
 }
 
 export function formatSarifReport(result: DoctorResult): string {
-  const largestSkill = result.catalogMetrics.largestEntries[0]?.skill;
-  const fallbackCatalogUri = largestSkill ? `skills/${largestSkill}/SKILL.md` : "README.md";
+  const largestFilePath = result.catalogMetrics.largestEntries[0]?.filePath;
+  const fallbackCatalogUri =
+    largestFilePath && !largestFilePath.includes("<") && !largestFilePath.includes(">")
+      ? largestFilePath.replace(/^\/+/, "")
+      : "README.md";
 
   const sarif = {
     $schema: "https://json.schemastore.org/sarif-2.1.0.json",
@@ -64,6 +67,9 @@ export function formatSarifReport(result: DoctorResult): string {
         },
         originalUriBaseIds: {
           SRCROOT: { uri: "file:///" },
+        },
+        properties: {
+          staticLimitNotice: result.staticLimitNotice,
         },
         results: result.diagnostics.map((d) => {
           const isCatalog = d.filePath === "<catalog>";

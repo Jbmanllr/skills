@@ -1,11 +1,22 @@
 import { readFileSync } from "node:fs";
-import type { BaselineEntry, BaselineFile, Diagnostic, DoctorResult } from "./types.ts";
+import type { BaselineEntry, BaselineFile, Diagnostic, DoctorResult, RuleArea } from "./types.ts";
 
 export class BaselineConfigError extends Error {
   constructor(message: string) {
     super(message);
     this.name = "BaselineConfigError";
   }
+}
+
+export function isSecurityGuardedDiagnostic(d: {
+  readonly area?: RuleArea;
+  readonly ruleId: string;
+}): boolean {
+  return (
+    d.area === "security" ||
+    d.ruleId.startsWith("security/") ||
+    d.ruleId === "spec/file-integrity"
+  );
 }
 
 function makeKey(entry: {
@@ -31,7 +42,7 @@ export function createBaselineFromResult(
   if (existingBaseline) {
     for (const prev of existingBaseline.entries) {
       if (prev.ruleId === "unexpected-error") continue;
-      if (!includeSecurity && prev.ruleId.startsWith("security/")) continue;
+      if (!includeSecurity && isSecurityGuardedDiagnostic(prev)) continue;
       const key = makeKey(prev);
       if (seen.has(key)) continue;
       seen.add(key);
@@ -41,7 +52,7 @@ export function createBaselineFromResult(
 
   for (const d of result.diagnostics) {
     if (d.ruleId === "unexpected-error") continue;
-    if (!includeSecurity && d.area === "security") continue;
+    if (!includeSecurity && isSecurityGuardedDiagnostic(d)) continue;
     const entry: BaselineEntry =
       d.subject !== undefined
         ? { skill: d.skill, ruleId: d.ruleId, filePath: d.filePath, subject: d.subject }
@@ -130,21 +141,24 @@ export function applyBaseline(
       active.push(d);
       continue;
     }
-    // Security findings are NEVER suppressed by a baseline unless explicitly opted in.
-    if (d.area === "security" && !allowSecurity) {
+    // Security & Gate 0 file-integrity findings are NEVER suppressed by a baseline unless explicitly opted in.
+    const guarded = isSecurityGuardedDiagnostic(d);
+    if (guarded && !allowSecurity) {
       active.push(d);
       continue;
     }
 
-    const exactKey = makeKey(d);
-    if (baselineKeys.has(exactKey)) {
-      matchedKeys.add(exactKey);
-      suppressedCount += 1;
-      continue;
+    if (!guarded || (d.subject !== undefined && d.subject.length > 0)) {
+      const exactKey = makeKey(d);
+      if (baselineKeys.has(exactKey)) {
+        matchedKeys.add(exactKey);
+        suppressedCount += 1;
+        continue;
+      }
     }
 
-    // Security entries ALWAYS require an exact content-hashed subject match (never broad suppression).
-    if (d.area !== "security") {
+    // Security & Gate 0 file-integrity entries ALWAYS require an exact subject match (never broad suppression).
+    if (!guarded) {
       const broadKey = makeKey({ skill: d.skill, ruleId: d.ruleId, filePath: d.filePath });
       if (baselineKeys.has(broadKey)) {
         matchedKeys.add(broadKey);

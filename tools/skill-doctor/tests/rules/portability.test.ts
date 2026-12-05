@@ -293,3 +293,140 @@ test("portability/body-size-caps, discovery-depth, optional-sidecar-health & roo
     );
   });
 });
+
+test("portability/optional-sidecar-health: blocks all 7 disallowed repo plugin manifests in repo mode and stays quiet in catalog mode", () => {
+  withTempRepo((dir) => {
+    writeSkill(
+      dir,
+      "clean-skill",
+      '---\nname: clean-skill\ndescription: "Check plugin manifest blocking. Use when validating repo hygiene."\n---\n\nRun checks cleanly.\n',
+    );
+    for (const dirManifest of [
+      ".claude-plugin",
+      ".codex-plugin",
+      ".antigravity-plugin",
+      ".cursor-plugin",
+      ".github/plugin",
+    ]) {
+      mkdirSync(join(dir, ...dirManifest.split("/")), { recursive: true });
+    }
+    writeFileSync(join(dir, "gemini-extension.json"), "{}\n", "utf8");
+    writeFileSync(join(dir, "plugin.json"), "{}\n", "utf8");
+
+    const repoRes = runDoctor({ rootDir: dir, mode: "repo" });
+    const manifestFindings = repoRes.diagnostics.filter(
+      (d) => d.ruleId === "portability/optional-sidecar-health" && d.skill === "<repo>",
+    );
+    const expectedPaths = [
+      ".claude-plugin",
+      ".codex-plugin",
+      ".antigravity-plugin",
+      ".cursor-plugin",
+      ".github/plugin",
+      "gemini-extension.json",
+      "plugin.json",
+    ];
+    for (const p of expectedPaths) {
+      assert.ok(
+        manifestFindings.some((d) => d.subject === `vendor-plugin-manifest:${p}` && d.severity === "error"),
+        `expected blocking error for disallowed repo manifest "${p}"`,
+      );
+    }
+    const rootPlugin = manifestFindings.find((d) => d.subject === "vendor-plugin-manifest:plugin.json");
+    assert.ok(
+      rootPlugin && /policy|Agent Plugins/i.test(rootPlugin.message),
+      "root plugin.json error should note repository policy / Agent Plugins Spec 1.0.0 conflict",
+    );
+
+    const catalogRes = runDoctor({ rootDir: dir, roots: [join(dir, "skills")], mode: "catalog" });
+    assert.deepEqual(
+      catalogRes.diagnostics.filter((d) => d.skill === "<repo>"),
+      [],
+      "repo-level manifest checks must not run in catalog mode",
+    );
+  });
+});
+
+test("portability/no-harness-lock-in: catches late-2026 vendor dirs, Claude ```! shell blocks, and pi /skill:<name> while keeping currency $N and prohibitions quiet", () => {
+  withTempRepo((dir) => {
+    writeSkill(
+      dir,
+      "late-2026-lockin",
+      [
+        "---",
+        "name: late-2026-lockin",
+        'description: "Audit late-2026 harness lock-in patterns. Use when checking portability."',
+        "---",
+        "",
+        "Read config from .grok/rules, .devin/settings, .windsurf/workflows, .opencode/skills, .roo/rules, .clinerules/main, .hermes/skills, and ~/.pi/agent.",
+        "Invoke /skill:code-review to validate changes.",
+        "```bash",
+        "echo normal fenced block",
+        "```",
+        "```!",
+        "git status --short",
+        "```",
+        "",
+      ].join("\n"),
+    );
+
+    writeSkill(
+      dir,
+      "late-2026-clean",
+      [
+        "---",
+        "name: late-2026-clean",
+        'description: "Verify false-positive exemptions for currency and prohibitions. Use when checking budgets."',
+        "---",
+        "",
+        "Keep session costs below $4.00 (or $1 per quick check and $12.50 max).",
+        "Never reference .grok/config, .devin/config, .windsurf/rules, .opencode/skills, .roo/rules, .clinerules/a, .hermes/config, or .pi/skills.",
+        "Avoid using /skill:other-skill in portable prose.",
+        "",
+        "````markdown",
+        "```!",
+        "echo nested example inside outer markdown fence",
+        "```",
+        "````",
+        "",
+      ].join("\n"),
+    );
+
+    const result = runDoctor({ rootDir: dir, mode: "repo" });
+    const lockFindings = result.diagnostics.filter(
+      (d) => d.ruleId === "portability/no-harness-lock-in" && d.skill === "late-2026-lockin",
+    );
+    for (const vendorDir of [
+      ".grok/",
+      ".devin/",
+      ".windsurf/",
+      ".opencode/",
+      ".roo/",
+      ".clinerules/",
+      ".hermes/",
+      ".pi/",
+    ]) {
+      assert.ok(
+        lockFindings.some((d) => d.message.includes(vendorDir)),
+        `expected vendor config path "${vendorDir}" to be flagged`,
+      );
+    }
+    assert.ok(
+      lockFindings.some((d) => d.message.includes("/skill:code-review")),
+      "expected pi /skill:<name> command to be flagged",
+    );
+    assert.ok(
+      lockFindings.some((d) => d.subject?.startsWith("dsl:fenced-shell-bang")),
+      "expected Claude Code ```! fenced shell block to be flagged",
+    );
+
+    const cleanFindings = result.diagnostics.filter(
+      (d) => d.ruleId === "portability/no-harness-lock-in" && d.skill === "late-2026-clean",
+    );
+    assert.deepEqual(
+      cleanFindings,
+      [],
+      `expected currency $4.00, prohibitions, and nested outer-fence examples to stay quiet, got: ${JSON.stringify(cleanFindings)}`,
+    );
+  });
+});

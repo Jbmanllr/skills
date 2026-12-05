@@ -2,9 +2,9 @@
 
 [![skills.sh](https://skills.sh/b/Jbmanllr/skills)](https://skills.sh/Jbmanllr/skills)
 
-Strictly harness- and agent-agnostic [Agent Skills](https://agentskills.io) compatible with [skills.sh](https://skills.sh), Antigravity, Claude Code, Codex, Cursor/Grok Build, GitHub Copilot, Gemini CLI, OpenCode, and other Agent Skills-compatible tools — paired with **`@jbmanllr/skill-doctor`**, a standalone deterministic zero-LLM linter, scaffolder, and catalog health auditor.
+Strictly harness- and agent-agnostic [Agent Skills](https://agentskills.io) compatible with [skills.sh](https://skills.sh), Antigravity, Claude Code, Codex, Cursor/Grok Build, GitHub Copilot, Gemini CLI, OpenCode, Zed, and other Agent Skills-compatible tools — paired with **`@jbmanllr/skill-doctor`**, a standalone deterministic zero-LLM linter, scaffolder, and catalog health auditor.
 
-> **Status:** `pre-release` — Behavioral multi-arm evaluation (`Absent` / `Available` / `Forced`), statistical inference, sealed holdouts, and isolated Docker Gate 1 / Gate 3 scanning live exclusively in sibling repository [Jbmanllr/llm-eval](https://github.com/Jbmanllr/llm-eval).
+> **Status:** `pre-release` — Behavioral multi-arm evaluation (`Absent` / `Available` / `Forced`), statistical inference, sealed holdouts, and offline Docker Gate 1 (`--network=none`) and planned v0.2 Gate 3 scanning live exclusively in sibling repository `Jbmanllr/llm-eval` *(private, `pre-release`)*.
 
 ## Install Skills
 
@@ -50,7 +50,7 @@ Inside a local checkout of this repository:
 npm install
 npm run build
 
-# Full repository validation (30 rules across 6 areas, 0-100 score)
+# Full repository validation (30 rules across 6 areas, 0-100 static score; does not certify behavioral Skill Lift or semantic security — see SECURITY.md)
 npm run validate
 npm run doctor -- --verbose
 

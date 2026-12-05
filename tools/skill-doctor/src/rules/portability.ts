@@ -14,7 +14,6 @@ import {
   SPEC_LIMITS,
 } from "../thresholds.ts";
 import {
-  analyzeCodeFences,
   countCodepoints,
   levenshtein,
 } from "../parsers/markdown.ts";
@@ -36,8 +35,10 @@ const SASS_CSS_VAR_PREFIX_RE =
   /^(?:primary|secondary|accent|neutral|surface|bg|background|fg|foreground|text|font|border|color|spacing|space|size|radius|shadow|z|breakpoint|grid|container|header|footer|nav|btn|button|input|link|card|modal|theme|brand)-/;
 
 function isPrecededByProhibition(lineText: string, matchIndex: number): boolean {
-  const prefix = lineText.slice(Math.max(0, matchIndex - 70), matchIndex);
-  return PRECEDING_PROHIBITION_RE.test(prefix);
+  const windowStart = Math.max(0, matchIndex - 200);
+  const rawPrefix = lineText.slice(windowStart, matchIndex);
+  const clause = rawPrefix.split(/(?:[.?!]\s+|;\s+|\binstead\b)/i).at(-1) ?? rawPrefix;
+  return PRECEDING_PROHIBITION_RE.test(clause);
 }
 
 const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
@@ -109,7 +110,7 @@ const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
   {
     id: "path:vendor-dir",
     label: "vendor config path",
-    regex: /(?:~\/|\$HOME\/|\$\{HOME\}\/|(?<=^|[\s(`'"/]))(?:\.claude\/|\.cursor\/|\.codex\/|\.gemini\/)|(?:^|[\s(`'"])[^\s`'"]+\.mdc\b/,
+    regex: /(?:~\/|\$HOME\/|\$\{HOME\}\/|(?<=^|[\s(`'"/]))(?:\.claude\/|\.cursor\/|\.codex\/|\.gemini\/|\.grok\/|\.devin\/|\.windsurf\/|\.opencode\/|\.roo\/|\.clinerules\/|\.hermes\/|\.pi\/)|(?:^|[\s(`'"])[^\s`'"]+\.mdc\b/,
     hint: "Use portable .agents/skills/ or capability-neutral project paths instead of vendor config paths.",
   },
   {
@@ -121,18 +122,36 @@ const HARNESS_LOCK_IN_PATTERNS: readonly LockInPattern[] = [
   {
     id: "slash:harness-cmd",
     label: "harness slash command",
-    regex: /(?:^|[\s(`])\/(?:clear|compact|skills\s+reload)\b/,
-    hint: 'Express context moves neutrally ("start a fresh session" or "summarize/compact context").',
+    regex: /(?:^|[\s(`])\/(?:clear|compact|skills\s+reload|skill:[a-zA-Z0-9][a-zA-Z0-9_-]*)\b/,
+    hint: 'Express context moves and skill references neutrally ("start a fresh session", "summarize/compact context", or "load the <name> skill").',
   },
 ];
 
+const HARNESS_LOCK_IN_PATTERNS_GLOBAL = HARNESS_LOCK_IN_PATTERNS.map((pat) => ({
+  ...pat,
+  globalRegex: new RegExp(
+    pat.regex.source,
+    pat.regex.flags.includes("g") ? pat.regex.flags : `${pat.regex.flags}g`,
+  ),
+}));
+
 const ALL_KNOWN_SPEC_KEYS = [...OPEN_PORTABLE_FRONTMATTER_KEYS, EXPERIMENTAL_SPEC_KEY];
 
-const VENDOR_PLUGIN_MANIFEST_DIRS = [
-  ".claude-plugin",
-  ".codex-plugin",
-  ".antigravity-plugin",
-  ".cursor-plugin",
+const FENCE_OPEN_RE = /^(?:[ ]{0,3}|[ ]{0,6}(?:[-*+]|\d+\.)[ ]+)(`{3,}|~{3,})(.*)$/;
+const FENCE_CLOSE_RE = /^(?:[ ]{0,3}|[ ]{0,6})(`{3,}|~{3,})[ \t]*$/;
+
+const DISALLOWED_REPO_PLUGIN_MANIFESTS = [
+  { path: ".claude-plugin", kind: "directory" as const, note: "vendor plugin manifest directory" },
+  { path: ".codex-plugin", kind: "directory" as const, note: "vendor plugin manifest directory" },
+  { path: ".antigravity-plugin", kind: "directory" as const, note: "vendor plugin manifest directory" },
+  { path: ".cursor-plugin", kind: "directory" as const, note: "vendor plugin manifest directory" },
+  { path: ".github/plugin", kind: "directory" as const, note: "vendor plugin manifest directory" },
+  { path: "gemini-extension.json", kind: "file" as const, note: "vendor extension manifest file" },
+  {
+    path: "plugin.json",
+    kind: "file" as const,
+    note: "root plugin manifest file (excluded by repository policy despite Agent Plugins Spec 1.0.0 due to cross-harness hook and validation conflicts)",
+  },
 ] as const;
 
 function findClosestKey(unknownKey: string): string | null {
@@ -157,33 +176,74 @@ function scanProseForHarnessLockIn(params: {
   readonly out: Diagnostic[];
 }): void {
   const { text, startLine, skill, filePath, mode, out } = params;
-  const fences = analyzeCodeFences(text, startLine);
   const bodyLines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+  let openChar: "`" | "~" | null = null;
+  let openLen = 0;
 
   for (let i = 0; i < bodyLines.length; i += 1) {
-    if (fences.lineInFence[i]) continue;
     const lineText = bodyLines[i] ?? "";
-    if (lineText.trim() === "") continue;
     const lineNo = startLine + i;
 
-    for (const pat of HARNESS_LOCK_IN_PATTERNS) {
-      const match = pat.regex.exec(lineText);
-      if (!match || match.index === undefined) continue;
-      if (pat.filter && !pat.filter(lineText, match)) continue;
-      if (isPrecededByProhibition(lineText, match.index)) continue;
-      const matchedToken = match[0].trim();
-      out.push(
-        makeDiag("portability/no-harness-lock-in", {
-          mode,
-          skill,
-          filePath,
-          line: lineNo,
-          subject: `${pat.id}:${matchedToken}`,
-          message: `Harness-specific syntax/reference "${matchedToken}" (${pat.label}) breaks agent- and harness-agnostic portability`,
-          hint: pat.hint,
-          llmEvalCode: [],
-        }),
-      );
+    if (openChar === null) {
+      const openMatch = FENCE_OPEN_RE.exec(lineText);
+      if (openMatch) {
+        const marker = openMatch[1] ?? "";
+        const info = openMatch[2] ?? "";
+        const markerChar = marker[0];
+        if (!(markerChar === "`" && info.includes("`")) && (markerChar === "`" || markerChar === "~")) {
+          // Catch Claude Code's top-level fenced shell block (```!) before skipping the fence body.
+          if (markerChar === "`" && info.startsWith("!")) {
+            out.push(
+              makeDiag("portability/no-harness-lock-in", {
+                mode,
+                skill,
+                filePath,
+                line: lineNo,
+                subject: "dsl:fenced-shell-bang",
+                message: `Harness-specific syntax/reference "${marker}!" (Claude Code fenced shell block) breaks agent- and harness-agnostic portability`,
+                hint: "Claude Code fenced shell blocks (```!) execute only in Claude Code and render verbatim elsewhere; instruct the agent to run a script instead.",
+                llmEvalCode: [],
+              }),
+            );
+          }
+          openChar = markerChar;
+          openLen = marker.length;
+          continue;
+        }
+      }
+    } else {
+      const closeMatch = FENCE_CLOSE_RE.exec(lineText);
+      if (closeMatch) {
+        const marker = closeMatch[1] ?? "";
+        if (marker[0] === openChar && marker.length >= openLen) {
+          openChar = null;
+          openLen = 0;
+        }
+      }
+      continue;
+    }
+
+    if (lineText.trim() === "") continue;
+
+    for (const pat of HARNESS_LOCK_IN_PATTERNS_GLOBAL) {
+      for (const match of lineText.matchAll(pat.globalRegex)) {
+        if (match.index === undefined) continue;
+        if (pat.filter && !pat.filter(lineText, match)) continue;
+        if (isPrecededByProhibition(lineText, match.index)) continue;
+        const matchedToken = match[0].trim();
+        out.push(
+          makeDiag("portability/no-harness-lock-in", {
+            mode,
+            skill,
+            filePath,
+            line: lineNo,
+            subject: `${pat.id}:${matchedToken}`,
+            message: `Harness-specific syntax/reference "${matchedToken}" (${pat.label}) breaks agent- and harness-agnostic portability`,
+            hint: pat.hint,
+            llmEvalCode: [],
+          }),
+        );
+      }
     }
   }
 }
@@ -194,18 +254,19 @@ export function runRepoVendorManifestRule(
 ): readonly Diagnostic[] {
   if (mode !== "repo") return [];
   const diagnostics: Diagnostic[] = [];
-  for (const dirName of VENDOR_PLUGIN_MANIFEST_DIRS) {
-    const abs = join(rootDir, dirName);
+  for (const entry of DISALLOWED_REPO_PLUGIN_MANIFESTS) {
+    const abs = join(rootDir, ...entry.path.split("/"));
     if (existsSync(abs)) {
+      const displayPath = entry.kind === "directory" ? `${entry.path}/` : entry.path;
       diagnostics.push(
         makeDiag("portability/optional-sidecar-health", {
           mode,
           severity: "error",
           skill: "<repo>",
-          filePath: dirName,
-          subject: `vendor-plugin-manifest:${dirName}`,
-          message: `Vendor plugin manifest directory "${dirName}/" violates the harness-agnostic repository contract`,
-          hint: "Remove vendor plugin manifests so this repository distributes pure agentskills.io skills.",
+          filePath: entry.path,
+          subject: `vendor-plugin-manifest:${entry.path}`,
+          message: `Disallowed ${entry.note} "${displayPath}" violates the harness-agnostic repository contract`,
+          hint: "Remove vendor or root plugin manifests so this repository distributes pure agentskills.io skills.",
           llmEvalCode: [],
         }),
       );

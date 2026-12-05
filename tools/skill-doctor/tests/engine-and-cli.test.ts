@@ -16,6 +16,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 import { runDoctor } from "../src/engine.ts";
 import { createBaselineFromResult } from "../src/baseline.ts";
+import { STATIC_LIMIT_NOTICE } from "../src/thresholds.ts";
 
 const CLI_PATH = resolve("tools/skill-doctor/src/cli.ts");
 const DIST_CLI_PATH = resolve("dist/cli.js");
@@ -336,6 +337,182 @@ test("CLI seam & Option B packaging: symlinked bin fails closed, init scaffolds,
         encoding: "utf8",
       }).status,
       78,
+    );
+  });
+});
+
+test("autofix reporting & chmod hardening: logs real before -> after reduction and preserves 0o600 private permissions on +x", () => {
+  withTempDir("skill-doctor-fix-detail-", (dir) => {
+    const sDir = join(dir, "skills", "private-fix");
+    mkdirSync(join(sDir, "scripts"), { recursive: true });
+    const skillMd = join(sDir, "SKILL.md");
+    writeFileSync(
+      skillMd,
+      Buffer.concat([
+        Buffer.from([0xef, 0xbb, 0xbf]),
+        Buffer.from(
+          '---\r\nname: private-fix\r\ndescription: "Verify autofix logging and chmod precision. Use when checking scripts."\r\n---\r\n\r\nRun [helper](scripts/private.sh).\r\n',
+          "utf8",
+        ),
+      ]),
+    );
+    const scriptPath = join(sDir, "scripts", "private.sh");
+    writeFileSync(scriptPath, "#!/usr/bin/env sh\necho ok\n", "utf8");
+    chmodSync(scriptPath, 0o600);
+
+    const res = runDoctor({ rootDir: dir, mode: "repo", fix: true, unsafeFix: true });
+    assert.ok(res.fixSummary);
+    const skillMdChange = res.fixSummary.changes.find(
+      (c) => c.applied && c.filePath === "skills/private-fix/SKILL.md",
+    );
+    assert.ok(skillMdChange, "expected applied SKILL.md fix change");
+    const match = /reduced \((\d+)E,(\d+)W\) -> \((\d+)E,(\d+)W\)/.exec(skillMdChange.reason);
+    assert.ok(match, `expected 'reduced (bE,bW) -> (aE,aW)' in reason, got: ${skillMdChange.reason}`);
+    const beforeE = Number(match[1]);
+    const beforeW = Number(match[2]);
+    const afterE = Number(match[3]);
+    const afterW = Number(match[4]);
+    assert.ok(
+      afterE < beforeE || (afterE === beforeE && afterW < beforeW),
+      `expected real reduction before -> after, got: ${skillMdChange.reason}`,
+    );
+
+    if (process.platform !== "win32") {
+      const modeBits = statSync(scriptPath).mode & 0o777;
+      assert.equal(
+        modeBits,
+        0o700,
+        `expected 0o600 script +x to become 0o700 (preserving private bits), got 0o${modeBits.toString(8)}`,
+      );
+    }
+  });
+});
+
+test("reporters & CLI help: SARIF uses actual custom filePath + exposes staticLimitNotice, GitHub appends plain Note, CLI --help mentions spec/file-integrity", () => {
+  withTempDir("skill-doctor-reporters-", (dir) => {
+    const customSkillDir = join(dir, "custom-skills", "custom-one");
+    mkdirSync(customSkillDir, { recursive: true });
+    writeFileSync(
+      join(customSkillDir, "SKILL.md"),
+      '---\nname: custom-one\ndescription: "Custom root skill for SARIF URI check. Use when validating reporters."\n---\n\nRun checks cleanly.\n',
+      "utf8",
+    );
+    writeFileSync(
+      join(dir, "skills.sh.json"),
+      JSON.stringify({
+        paths: ["./custom-skills"],
+        groupings: [{ title: "Custom", skills: ["custom-one"] }],
+      }),
+      "utf8",
+    );
+
+    const sarifRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--root", dir, "--context-tokens", "10", "--format", "sarif"],
+      { encoding: "utf8" },
+    );
+    const sarif = JSON.parse(sarifRun.stdout);
+    const catalogResult = sarif.runs[0].results.find(
+      (r: { ruleId: string }) => r.ruleId === "catalog/budget-overflow",
+    );
+    assert.ok(catalogResult, "expected catalog/budget-overflow result in SARIF");
+    assert.equal(
+      catalogResult.locations[0].physicalLocation.artifactLocation.uri,
+      "custom-skills/custom-one/SKILL.md",
+      "SARIF catalog fallback URI must use actual largestEntries[0].filePath instead of hardcoded skills/...",
+    );
+    assert.equal(
+      sarif.runs[0].properties?.staticLimitNotice,
+      STATIC_LIMIT_NOTICE,
+      "SARIF runs[0].properties.staticLimitNotice must expose staticLimitNotice",
+    );
+
+    const ghRun = spawnSync(
+      process.execPath,
+      [CLI_PATH, "--root", dir, "--format", "github"],
+      { encoding: "utf8" },
+    );
+    const ghLines = ghRun.stdout.trimEnd().split("\n");
+    const lastLine = ghLines.at(-1) ?? "";
+    assert.equal(
+      lastLine,
+      `Note: ${STATIC_LIMIT_NOTICE}`,
+      "GitHub reporter must append a plain non-annotation Note line with staticLimitNotice",
+    );
+    assert.ok(!lastLine.startsWith("::"), "GitHub staticLimitNotice line must not be a ::warning/::notice annotation");
+
+    const helpRun = spawnSync(process.execPath, [CLI_PATH, "--help"], { encoding: "utf8" });
+    assert.equal(helpRun.status, 0);
+    assert.ok(
+      helpRun.stdout.includes("security/* and spec/file-integrity"),
+      "CLI --help must document that --allow-security-baseline guards both security/* and spec/file-integrity",
+    );
+  });
+});
+
+test("structured baselines: guards spec/file-integrity identically to security/* (requires --allow-security-baseline + exact subject)", () => {
+  withTempDir("skill-doctor-base-integrity-", (dir) => {
+    const sDir = join(dir, "skills", "symlink-payload");
+    mkdirSync(join(sDir, "references"), { recursive: true });
+    const outside = join(dir, "outside.md");
+    writeFileSync(outside, "# Outside\n", "utf8");
+    symlinkSync(outside, join(sDir, "references", "escape.md"));
+    writeFileSync(
+      join(sDir, "SKILL.md"),
+      '---\nname: symlink-payload\ndescription: "Check baseline guard on spec/file-integrity. Use when testing."\n---\n\nSee [escape](references/escape.md).\n',
+      "utf8",
+    );
+
+    const initial = runDoctor({ rootDir: dir, mode: "repo" });
+    assert.ok(
+      initial.diagnostics.some((d) => d.ruleId === "spec/file-integrity"),
+      "expected spec/file-integrity error for payload symlink",
+    );
+
+    // Default baseline must exclude spec/file-integrity!
+    const defaultBase = createBaselineFromResult(initial);
+    assert.ok(
+      defaultBase.entries.every((e) => e.ruleId !== "spec/file-integrity"),
+      "default baseline must omit spec/file-integrity findings",
+    );
+
+    // Explicit security baseline refuses suppression unless allowSecurityBaseline: true
+    const secBase = createBaselineFromResult(initial, null, { includeSecurity: true });
+    assert.ok(secBase.entries.some((e) => e.ruleId === "spec/file-integrity"));
+
+    const withoutOptIn = runDoctor({ rootDir: dir, mode: "repo", baseline: secBase });
+    assert.ok(
+      withoutOptIn.diagnostics.some((d) => d.ruleId === "spec/file-integrity"),
+      "spec/file-integrity must stay active without allowSecurityBaseline: true",
+    );
+
+    // Broad subject-less entry must NOT suppress spec/file-integrity even with allowSecurityBaseline: true
+    const broadBase = {
+      version: 1 as const,
+      entries: secBase.entries.map(({ skill, ruleId, filePath }) => ({ skill, ruleId, filePath })),
+    };
+    const withBroad = runDoctor({
+      rootDir: dir,
+      mode: "repo",
+      baseline: broadBase,
+      allowSecurityBaseline: true,
+    });
+    assert.ok(
+      withBroad.diagnostics.some((d) => d.ruleId === "spec/file-integrity"),
+      "subject-less broad baseline entry must NOT suppress spec/file-integrity",
+    );
+
+    // Exact subject + allowSecurityBaseline: true suppresses it cleanly
+    const withExact = runDoctor({
+      rootDir: dir,
+      mode: "repo",
+      baseline: secBase,
+      allowSecurityBaseline: true,
+    });
+    assert.deepEqual(
+      withExact.diagnostics.filter((d) => d.ruleId === "spec/file-integrity"),
+      [],
+      "exact subject + allowSecurityBaseline: true should suppress spec/file-integrity",
     );
   });
 });

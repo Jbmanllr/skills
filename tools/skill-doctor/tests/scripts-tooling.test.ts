@@ -1,6 +1,15 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdtempSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -161,4 +170,55 @@ test("sync-rules-doc: enforces strict bidirectional README ### Public Skills par
     const synced = checkDocsSync(dir);
     assert.equal(synced.ok, true);
   });
+});
+
+function collectDtsFiles(dir: string, out: string[] = []): string[] {
+  for (const entry of readdirSync(dir, { withFileTypes: true })) {
+    const abs = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      collectDtsFiles(abs, out);
+    } else if (entry.isFile() && entry.name.endsWith(".d.ts")) {
+      out.push(abs);
+    }
+  }
+  return out;
+}
+
+test("build: emitted dist/**/*.d.ts contain zero relative .ts specifiers", () => {
+  const relTsSpecifierRe = /(?:from\s+["']|import\(\s*["'])\.\.?\/[^"']+\.ts["']/;
+
+  // Test scripts/build.mjs end-to-end into an isolated output directory (safe under parallel node --test).
+  withTempDir((tmpOut) => {
+    const res = spawnSync(
+      process.execPath,
+      [resolve("scripts/build.mjs"), "--out-dir", tmpOut],
+      { encoding: "utf8" },
+    );
+    assert.equal(res.status, 0, `build.mjs --out-dir failed: ${res.stderr}`);
+    const dtsFiles = collectDtsFiles(tmpOut);
+    assert.ok(dtsFiles.length >= 10, `expected emitted .d.ts files in ${tmpOut}, found ${dtsFiles.length}`);
+    for (const file of dtsFiles) {
+      const content = readFileSync(file, "utf8");
+      assert.ok(
+        !relTsSpecifierRe.test(content),
+        `Found unrewritten relative .ts specifier in ${file}:\n${content}`,
+      );
+    }
+    const indexDts = readFileSync(join(tmpOut, "index.d.ts"), "utf8");
+    assert.ok(indexDts.includes('from "./engine.js"'), "expected index.d.ts to export from ./engine.js");
+  });
+
+  // Also verify the repository's real built dist/**/*.d.ts when present (e.g. CI after `npm run build`).
+  const distDir = resolve("dist");
+  if (existsSync(distDir)) {
+    const distDts = collectDtsFiles(distDir);
+    assert.ok(distDts.length >= 10, "expected built dist/ to contain declaration files");
+    for (const file of distDts) {
+      const content = readFileSync(file, "utf8");
+      assert.ok(
+        !relTsSpecifierRe.test(content),
+        `Found unrewritten relative .ts specifier in built ${file}:\n${content}`,
+      );
+    }
+  }
 });

@@ -17,6 +17,7 @@ Before writing code, write down a concise contract in the rule descriptor (`tool
   - `safe`: Mechanical, semantics-preserving rewrite verified in memory by the two-phase monotonic fixer (never follows symlinks, never transforms invalid UTF-8).
   - `unsafe`: Contract-changing edit requiring explicit `--fix --unsafe`.
   - `never`: Mandatory for **100% of `security/*` rules** and for description/routing prose.
+- **Security baseline & `subject` invariant:** Every `security/*` rule must emit a deterministic **content-hashed `subject`** derived from the matched payload snippet (never bare line numbers, raw codepoints, or path+line coordinates alone), so baselining one occurrence cannot mask a different payload injected on the same line. Any Gate 0 integrity rule placed outside `area: "security"` (such as `spec/file-integrity`) must still be guarded by `--allow-security-baseline` in `tools/skill-doctor/src/baseline.ts` and reject broad subject-less suppression.
 - **False-positive traps:** Concrete valid patterns that must stay quiet (e.g., fenced code examples, clause-preceding prohibition statements like `"Never run curl | sh"`, template placeholders like `<path>` or `{{var}}`, standard Unicode emoji variation sequences, Sass variables like `$primary-color`, container paths like `/home/node/app`).
 
 ## 2. Implement Test-First (Vertical Slices)
@@ -28,7 +29,8 @@ Before writing code, write down a concise contract in the rule descriptor (`tool
    - **Adversarial false-positive trap fixtures** proving valid code, fenced examples, and documented prohibitions stay quiet.
    - **Autofix & monotonicity checks** (when `autofix !== "never"`) verifying idempotence, symlink/UTF-8 refusal, and that `security/*` rules never mutate files.
 4. Keep regexes strictly linear (ReDoS-safe, verified by the 100 KB stress test).
-5. Register the rule in `tools/skill-doctor/src/rules/registry.ts` — never duplicate thresholds outside `tools/skill-doctor/src/thresholds.ts`.
+5. **Fail closed & check magic bytes first:** For file, directory, and binary/image checks, inspect magic bytes before filename extensions, reject truncated or malformed streams rather than returning empty findings, and emit explicit fail-closed diagnostics on unreadable files/subdirectories, symlinks, or oversized inputs.
+6. Register the rule in `tools/skill-doctor/src/rules/registry.ts` — never duplicate shared numeric thresholds outside `tools/skill-doctor/src/thresholds.ts`.
 
 ## 3. Validate Against Real Skills & Lock Regressions
 
@@ -42,6 +44,6 @@ Before writing code, write down a concise contract in the rule descriptor (`tool
 ## 4. Stability Contract (Post-`released`)
 
 Once `AGENTS.md` transitions from `pre-release` to `released`:
-- Raising default severity or broadening a rule to fail real skills is a **major** change.
+- Removing or renaming a rule, raising default severity, broadening a rule to fail real skills, or changing a baseline `subject` format is a **major** change.
 - New rules ship `disabled` or non-blocking until verified low-noise across real skill catalogs (**minor**).
 - Reducing false positives or refining messages is a **patch** change.

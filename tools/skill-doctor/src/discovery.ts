@@ -84,13 +84,35 @@ function collectWholePayloadFiles(skillDir: string): readonly SkillFileRecord[] 
     try {
       entries = readdirSync(dir, { withFileTypes: true });
     } catch {
+      files.push({
+        relPath: toPosix(relative(skillDir, dir)) || ".",
+        absPath: dir,
+        isSymlink: false,
+        isRegularFile: false,
+        sizeBytes: 0,
+        execBit: false,
+        rawBytes: null,
+        readSkipReason: "read-error",
+      });
       return;
     }
     entries.sort((a, b) => a.name.localeCompare(b.name));
     for (const entry of entries) {
-      if (entry.name === ".git" || entry.name === "node_modules") continue;
       const absPath = join(dir, entry.name);
       const relPath = toPosix(relative(skillDir, absPath));
+      if (entry.name === ".git" || entry.name === "node_modules") {
+        files.push({
+          relPath,
+          absPath,
+          isSymlink: entry.isSymbolicLink(),
+          isRegularFile: false,
+          sizeBytes: 0,
+          execBit: false,
+          rawBytes: null,
+          readSkipReason: "forbidden-dir",
+        });
+        continue;
+      }
       let lstat;
       try {
         lstat = lstatSync(absPath);
@@ -213,7 +235,9 @@ export function buildSkillArtifact(params: LoadSkillParams): SkillArtifact {
   } else {
     try {
       const st = statSync(params.skillMdAbsPath);
-      if (st.size > HARNESS_LIMITS.maxSkillMdReadBytes) {
+      if (!st.isFile()) {
+        skillMdReadError = "SKILL.md is not a regular file";
+      } else if (st.size > HARNESS_LIMITS.maxSkillMdReadBytes) {
         skillMdTooLarge = true;
       } else {
         rawBytes = readFileSync(params.skillMdAbsPath);
@@ -349,21 +373,23 @@ export function discoverSkills(params: {
           if (isSym) {
             try {
               const targetStat = statSync(fileAbs);
-              if (!targetStat.isFile()) continue;
+              if (targetStat.isDirectory()) continue;
             } catch {
-              continue;
+              // Broken or cyclic SKILL.md symlink: fail closed by still constructing the artifact
+              // so spec/file-integrity [SKILL_MD_SYMLINK, G0_SYMLINK_OR_SPECIAL] fires.
             }
           } else if (!lst.isFile()) {
             continue;
           }
-          try {
-            const realFile = realpathSync(fileAbs);
-            if (params.mode === "catalog") {
-              if (seenSkillRealPaths.has(realFile)) continue;
-              seenSkillRealPaths.add(realFile);
+          if (params.mode === "catalog") {
+            let dedupKey = fileAbs;
+            try {
+              dedupKey = realpathSync(fileAbs);
+            } catch {
+              dedupKey = fileAbs;
             }
-          } catch {
-            continue;
+            if (seenSkillRealPaths.has(dedupKey)) continue;
+            seenSkillRealPaths.add(dedupKey);
           }
           dirHasSkillMd = true;
           artifacts.push(

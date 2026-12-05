@@ -186,7 +186,23 @@ export function runSpecRulesOnSkill(
           llmEvalCode: [],
         }),
       );
+    } else if (file.readSkipReason === "forbidden-dir") {
+      diagnostics.push(
+        makeDiag("spec/file-integrity", {
+          mode,
+          skill: skill.name,
+          filePath,
+          subject: `payload-forbidden-dir:${file.relPath}`,
+          message: `Forbidden directory "${file.relPath}/" inside skill payload (nested .git and node_modules directories are disallowed to prevent Gate 0 evasion)`,
+          hint: "Remove nested .git or node_modules directories from inside the skill directory.",
+          llmEvalCode: ["G0_SYMLINK_OR_SPECIAL"],
+        }),
+      );
     }
+  }
+
+  if (skill.skillMdTooLarge || skill.skillMdReadError !== null) {
+    return diagnostics;
   }
 
   // 3. spec/strict-yaml
@@ -622,6 +638,24 @@ export function runSkillsShConfigRule(
           llmEvalCode: [],
         }),
       );
+    }
+  }
+
+  for (const schemaKey of ["$schema", "schema"] as const) {
+    if (schemaKey in record) {
+      const val = record[schemaKey];
+      if (typeof val !== "string" || val.trim() === "") {
+        diagnostics.push(
+          makeDiag("spec/fields-and-config", {
+            mode,
+            skill: "skills.sh.json",
+            filePath: "skills.sh.json",
+            subject: `skills-sh-json-${schemaKey}`,
+            message: `skills.sh.json: \`${schemaKey}\` must be a non-empty string (got ${JSON.stringify(val)})`,
+            llmEvalCode: [],
+          }),
+        );
+      }
     }
   }
 

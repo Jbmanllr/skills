@@ -57,7 +57,12 @@ export interface StrictYamlResult {
   readonly bodyStartLine: number;
 }
 
-export type FileReadSkipReason = "symlink" | "special-file" | "oversize" | "read-error";
+export type FileReadSkipReason =
+  | "symlink"
+  | "special-file"
+  | "oversize"
+  | "read-error"
+  | "forbidden-dir";
 
 export interface SkillFileRecord {
   readonly relPath: string;
@@ -108,8 +113,8 @@ export interface SkillArtifact {
 }
 
 export interface HarnessBudgetReport {
-  readonly harness: "claude-code" | "codex" | "antigravity";
-  readonly unit: "chars" | "tokens";
+  readonly harness: "claude-code" | "codex" | "antigravity" | "copilot-cli" | "zed";
+  readonly unit: "chars" | "tokens" | "skills" | "bytes";
   readonly used: number;
   readonly budget: number;
   readonly utilizationPct: number;
@@ -126,6 +131,7 @@ export interface CatalogMetrics {
   readonly harnessBudgets: readonly HarnessBudgetReport[];
   readonly largestEntries: readonly {
     readonly skill: string;
+    readonly filePath: string;
     readonly descriptionChars: number;
     readonly bodyBytes: number;
   }[];

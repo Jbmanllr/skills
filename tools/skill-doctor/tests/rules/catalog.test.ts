@@ -3,7 +3,7 @@ import { mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
-import { runDoctor } from "../../src/engine.ts";
+import { defaultCatalogRoots, runDoctor } from "../../src/engine.ts";
 
 function withTempRepo(fn: (dir: string) => void): void {
   const dir = mkdtempSync(join(tmpdir(), "skill-doctor-cat-"));
@@ -80,9 +80,126 @@ test("catalog/budget-overflow: models per-harness budgets accurately (Codex igno
     );
 
     const budgetFindings = result.diagnostics.filter((d) => d.ruleId === "catalog/budget-overflow");
-    assert.ok(budgetFindings.some((d) => d.message.includes("50")));
+    assert.ok(
+      budgetFindings.some(
+        (d) =>
+          d.subject === "aces-50-skills" &&
+          d.message.includes("heuristic") &&
+          d.message.includes("Skill Shadowing") &&
+          d.message.includes("Lost in Implicit Routing"),
+      ),
+      "50-skill warning should use transparent heuristic wording citing ACES App. B, Skill Shadowing, and Lost in Implicit Routing",
+    );
     assert.ok(budgetFindings.some((d) => d.message.includes("Claude Code")));
+    assert.ok(
+      result.catalogMetrics.largestEntries[0]?.filePath.endsWith("/SKILL.md"),
+      "largestEntries must include filePath",
+    );
   });
+});
+
+test("catalog/budget-overflow: Codex default 2% budget is uncapped at 1M context (80,000 chars), Claude cites 8,000-char fallback, and Copilot CLI + Zed budgets work accurately", () => {
+  withTempRepo((dir) => {
+    const skillsRoot = join(dir, "skills");
+    for (let i = 0; i < 34; i += 1) {
+      writeSkillAt(
+        skillsRoot,
+        `skill-unit-${String(i).padStart(2, "0")}`,
+        `Domain workflow ${i} for module ${i}. Use when validating unit ${i}.`,
+      );
+    }
+
+    const res1M = runDoctor({
+      rootDir: dir,
+      mode: "repo",
+      contextTokens: 1_000_000,
+    });
+    const codex1M = res1M.catalogMetrics.harnessBudgets.find((b) => b.harness === "codex");
+    const claude1M = res1M.catalogMetrics.harnessBudgets.find((b) => b.harness === "claude-code");
+    const copilot1M = res1M.catalogMetrics.harnessBudgets.find((b) => b.harness === "copilot-cli");
+    const zed1M = res1M.catalogMetrics.harnessBudgets.find((b) => b.harness === "zed");
+
+    assert.ok(codex1M && claude1M && copilot1M && zed1M, "expected all 5 harnesses including copilot-cli and zed");
+    assert.equal(
+      codex1M.budget,
+      80_000,
+      "Codex default 2% budget at 1M context must be 80,000 chars (not clamped to 40,000)",
+    );
+    assert.ok(
+      codex1M.note.includes("max_context_tokens"),
+      "Codex note should clarify 10,000-token cap applies only to explicit max_context_tokens overrides",
+    );
+    assert.ok(
+      claude1M.note.includes("8,000") && claude1M.note.includes("env-vars.md:536"),
+      "Claude Code note should mention official 8,000-char fallback (env-vars.md:536)",
+    );
+
+    assert.equal(copilot1M.unit, "skills");
+    assert.equal(copilot1M.used, 34);
+    assert.equal(copilot1M.budget, 32);
+    assert.equal(copilot1M.overBudget, true);
+    assert.ok(copilot1M.note.includes("CP-LIST-BUDGET"));
+
+    // Default repo mode must stay clean of noisy copilot-cli secondary-probe warnings!
+    assert.ok(
+      !res1M.diagnostics.some((d) => d.subject === "budget:copilot-cli"),
+      "default repo mode must not emit copilot-cli > 32 warning unless --target copilot-cli or --mode catalog",
+    );
+
+    // Explicit --target copilot-cli and --mode catalog must emit budget:copilot-cli warning.
+    const resCopilotTarget = runDoctor({
+      rootDir: dir,
+      mode: "repo",
+      target: "copilot-cli",
+      contextTokens: 1_000_000,
+    });
+    assert.ok(
+      resCopilotTarget.diagnostics.some(
+        (d) => d.ruleId === "catalog/budget-overflow" && d.subject === "budget:copilot-cli" && d.severity === "warning",
+      ),
+    );
+    const resCatalog = runDoctor({
+      rootDir: dir,
+      roots: [skillsRoot],
+      mode: "catalog",
+      contextTokens: 1_000_000,
+    });
+    assert.ok(
+      resCatalog.diagnostics.some(
+        (d) => d.ruleId === "catalog/budget-overflow" && d.subject === "budget:copilot-cli" && d.severity === "warning",
+      ),
+    );
+  });
+
+  // Zed 50 KB (51,200 UTF-8 bytes) aggregate cap across name + description
+  withTempRepo((dir) => {
+    const root = join(dir, "installed");
+    // 30 skills * (~600 3-byte UTF-8 chars = ~1,800 B each) => ~54,000 B (> 51,200 B) while JS string chars < 20,000!
+    const multiByteDesc = `Use when checking UTF-8 budgets: ${"あ".repeat(580)}`;
+    for (let i = 0; i < 30; i += 1) {
+      writeSkillAt(root, `zed-item-${String(i).padStart(2, "0")}`, multiByteDesc);
+    }
+
+    const resZed = runDoctor({ rootDir: dir, roots: [root], mode: "catalog", contextTokens: 1_000_000 });
+    const zedBudget = resZed.catalogMetrics.harnessBudgets.find((b) => b.harness === "zed");
+    assert.ok(zedBudget);
+    assert.equal(zedBudget.unit, "bytes");
+    assert.equal(zedBudget.budget, 51_200);
+    assert.equal(zedBudget.overBudget, true);
+    assert.ok(zedBudget.used > 51_200, "Zed budget must measure UTF-8 bytes, not UTF-16 character length");
+    assert.ok(
+      resZed.diagnostics.some(
+        (d) => d.ruleId === "catalog/budget-overflow" && d.subject === "budget:zed" && d.severity === "warning",
+      ),
+    );
+  });
+
+  // defaultCatalogRoots includes workspace .github/skills and user ~/.gemini/antigravity-cli/skills + ~/.grok/skills
+  const roots = defaultCatalogRoots("/tmp/sample-workspace");
+  const labels = roots.map((r) => r.label);
+  assert.ok(labels.includes("workspace:.github/skills"));
+  assert.ok(labels.includes("user:~/.gemini/antigravity-cli/skills"));
+  assert.ok(labels.includes("user:~/.grok/skills"));
 });
 
 test("catalog/trigger-collision: flags Jaccard overlapping descriptions and unknown negative-trigger skill references", () => {

@@ -23,6 +23,7 @@ function collectTestFiles(dir, suffixRegex, out) {
 
 const files = [];
 collectTestFiles(join(repoRoot, "scripts"), /\.test\.mjs$/, files);
+collectTestFiles(join(repoRoot, "docs", "engineering-wiki", "_protocol", "scripts"), /\.test\.mjs$/, files);
 collectTestFiles(join(repoRoot, "tools", "skill-doctor", "tests"), /\.test\.ts$/, files);
 
 if (files.length === 0) {

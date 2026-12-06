@@ -81,6 +81,8 @@ npm run typecheck && npm run build && npm test && npm run docs:check
 ├── .out-of-scope/              # Recorded design rejections (vendor manifests, dialect maps, LLM evals)
 ├── docs/
 │   ├── adr/                    # Architecture Decision Records (incl. Gate 0 accord/divergence table)
+│   ├── engineering-wiki/
+│   │   └── _protocol/          # Multi-agent engineering research wiki protocol & read-only validator
 │   ├── research/               # Primary-source research archive (entry point: docs/research/README.md)
 │   ├── HOW-TO-WRITE-A-RULE.md  # Rule contract & false-positive discipline
 │   └── RULES.md                # Auto-generated 30-rule catalog (verified in CI)

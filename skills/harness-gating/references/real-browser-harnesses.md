@@ -1,0 +1,45 @@
+# Real-Browser Component and E2E Harnesses
+
+Use this reference when setting up or stabilizing browser component tests, end-to-end user journeys, visual snapshots, or network-boundary mocks.
+
+## 1. Real Browser vs. Synthetic DOM Boundary (`Law T3`)
+
+Synthetic DOM emulators miss layout geometry, CSS cascade, focus and keyboard trapping, real sanitization behavior, WebSocket framing, and browser security boundaries.
+
+- Run interactive component and journey tests in a **real browser engine** whenever behavior depends on layout, overflow, focus order, portals/modals, media, cookies/storage, or DOM sanitization.
+- Reserve lightweight in-process tests for pure state transitions, formatters, and protocol logic that have no DOM or rendering dependency.
+- Keep component harnesses focused on real user interaction and accessible roles/labels rather than internal component state or private DOM attributes.
+
+## 2. Deterministic Browser Environment
+
+Eliminate host-dependent flake sources at harness initialization:
+
+- **Fixed viewport and locale:** Pin viewport dimensions (for example `1024x768` desktop and an explicit mobile breakpoint), `TZ=UTC`, and explicit locale/language settings per test plan (never leave host timezone or locale implicit, and verify right-to-left plans do not accidentally inherit default `en`/`US` overrides).
+- **Settled waits over fixed sleeps:** Wait for observable UI or network quiescence (polling assertions, explicit `settled()` helpers, accessible element visibility/state) instead of fixed millisecond delays.
+- **Resting pointer reset:** Reset mouse/pointer coordinates to a neutral corner between tests so leftover hover tooltips or focus rings from test `N` do not obscure targets in test `N + 1`.
+- **Containerized visual baselines:** Generate and compare screenshot baselines inside a pinned Linux container image with locked browser binaries and font packages so macOS vs. Linux font rendering never creates false diffs.
+- **Stable dynamic inputs:** Freeze clocks, seeded random IDs, and toast/animation durations through test-harness hooks rather than waiting out real wall-clock timers.
+
+## 3. Port Isolation, Worker Budgets, and Pre-Bundling Stability
+
+- **Dynamic port offsets:** Assign each test worker or worktree slot a deterministic non-overlapping port block (`basePort + 1000 * slot`) or ephemeral OS port `0`, and pass resolved base URLs via config or environment variables rather than hardcoding `:3000` or `:3200`.
+- **Bound browser concurrency against local backends:** Cap browser workers (typically `workers <= 2` when backed by a single local dev server and database) to prevent SQL lock contention and CPU starvation that trigger cascading timeout flakes.
+- **Lock dependency pre-bundling:** In browser component runners that optimize dependencies on the fly, declare pre-bundled dependencies explicitly and disable surprise mid-suite discovery reloads; guard the list with a fast unit self-test so newly added UI packages do not trigger reload flakes.
+- **Failure-only traces and media:** Keep video, full DOM traces, and verbose logs disabled on passing runs and capture them only on failure so disk I/O and free space stay bounded (`>= 5 GiB` disk floor).
+- **Serialize multi-worktree browser runs:** Launch full browser suites via `node scripts/harness-gate.mjs --heavy-slot` to avoid CPU and RAM thrashing across concurrent agents.
+
+## 4. Wire-Level Network Interception
+
+- Intercept outbound browser/API requests at the **service-worker or loopback HTTP boundary** rather than monkey-patching internal client modules.
+- Configure strict fail-closed handling for unexpected traffic (`onUnhandledRequest: "error"`, and strict unhandled WebSocket frame checks where supported) so tests cannot silently reach live external hosts.
+- Reset per-test request overrides in an `afterEach` hook (`resetHandlers`) so a failure-injection stub in one test never leaks into subsequent tests.
+
+## 5. Harness Config Self-Tests and Seeded Probe
+
+- Keep a fast unit test verifying harness configuration invariants (browser binary/deps list, non-overlapping ports, active journey tags, non-zero timeout bounds, and no orphaned spec files excluded by runner globs).
+- **Seeded fault probe:** Break one visible user assertion or trigger one unmocked external request and verify the browser harness fails deterministically with a captured failure trace and non-zero exit code.
+
+## 6. Stack Delegation
+
+- If `stack-web-ui` is installed, load its `references/testing-and-perf.md` and its `references/a11y-rendering.md` for framework browser tooling, rendering checks, and accessibility automation; otherwise inspect the repository's browser test configuration and package scripts.
+- If `stack-typescript` is installed, load its `references/testing-and-perf.md` for TypeScript runner and module resolution settings; otherwise inspect `package.json` and `tsconfig.json`.

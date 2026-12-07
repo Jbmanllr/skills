@@ -5,7 +5,8 @@
     "codebase-design",
     "domain-modeling",
     "grilling",
-    "security-audit"
+    "security-audit",
+    "diagnosing-bugs"
   ],
   "plannedRepoPeers": {
     "evidence-review": [
@@ -31,6 +32,7 @@
       "scripts/weak-assert-scan.mjs"
     ],
     "harness-gating": [
+      "references/adaptive-execution-and-resume.md",
       "references/db-isolation-teardown.md",
       "references/real-browser-harnesses.md",
       "references/replay-dst-harnesses.md",
@@ -45,6 +47,11 @@
       "references/seam-removal-and-attribution.md",
       "references/diff-mutation-audit.md",
       "scripts/seam-scan.mjs"
+    ],
+    "exploratory-qa": [
+      "references/charters-tours-heuristics.md",
+      "references/telemetry-a11y-security-probes.md",
+      "references/agentic-protocol-and-graduation.md"
     ],
     "untangle-evolve": [
       "references/diagnostic-lens-and-hotspots.md",

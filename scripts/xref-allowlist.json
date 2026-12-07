@@ -1,0 +1,155 @@
+{
+  "version": 1,
+  "externalOptionalPeers": [
+    "writing-for-agents",
+    "codebase-design",
+    "domain-modeling",
+    "grilling",
+    "security-audit",
+    "diagnosing-bugs"
+  ],
+  "plannedRepoPeers": {
+    "evidence-review": [
+      "references/risk-routing-t0-t4.md",
+      "references/pass1-2d-and-journeys.md",
+      "references/pass2-seven-seams.md",
+      "references/lens-l1-l2-systems.md",
+      "references/lens-l3-l4-arch-design.md",
+      "references/lens-security-diff.md",
+      "references/pass3-refutation-and-preservation.md",
+      "scripts/diff-intake-and-route.mjs",
+      "scripts/pass0-ledger.mjs",
+      "scripts/pass3-verify-gate.mjs"
+    ],
+    "spec-tdd": [
+      "references/pack-a-oracles-and-doubles.md",
+      "references/pbt-fuzz-metamorphic.md",
+      "references/contracts-concurrency-abi.md",
+      "references/security-rls-authz.md",
+      "references/a11y-visual-journeys.md",
+      "references/app-llm-evals.md",
+      "references/scientific-debugging.md",
+      "scripts/weak-assert-scan.mjs"
+    ],
+    "harness-gating": [
+      "references/adaptive-execution-and-resume.md",
+      "references/db-isolation-teardown.md",
+      "references/real-browser-harnesses.md",
+      "references/replay-dst-harnesses.md",
+      "references/tiered-ci-and-economics.md",
+      "references/flakiness-and-ratchets.md",
+      "references/counted-work-and-load.md",
+      "scripts/floor-guard.mjs",
+      "scripts/harness-gate.mjs"
+    ],
+    "proof-pruning": [
+      "references/campaign-playbook.md",
+      "references/seam-removal-and-attribution.md",
+      "references/diff-mutation-audit.md",
+      "scripts/seam-scan.mjs"
+    ],
+    "exploratory-qa": [
+      "references/charters-tours-heuristics.md",
+      "references/telemetry-a11y-security-probes.md",
+      "references/agentic-protocol-and-graduation.md"
+    ],
+    "untangle-evolve": [
+      "references/diagnostic-lens-and-hotspots.md",
+      "references/release-switch-and-expand-contract.md",
+      "references/chesterton-two-tier-deletion.md",
+      "references/trunk-based-pr-batches.md",
+      "references/fitness-ratchet-and-adr.md",
+      "scripts/untangle-transition-gate.mjs"
+    ],
+    "system-architect": [
+      "references/specs-and-domain-modeling.md",
+      "references/l1-l2-system-architecture-design.md",
+      "references/l3-boundaries-and-contracts.md",
+      "references/threat-stpa-fmea-models.md",
+      "references/precode-cap-arid-review.md"
+    ],
+    "software-design": [
+      "references/deep-modules-and-types.md",
+      "references/functional-core-and-errors.md",
+      "references/premise-check-and-minimal-diff.md",
+      "references/safe-feature-migrations.md"
+    ],
+    "ops-readiness": [
+      "references/prr-orr-max-risk.md",
+      "references/overload-and-metastability.md",
+      "references/slo-telemetry-and-finops.md",
+      "references/iac-rollback-and-restore.md",
+      "references/gameday-and-postmortems.md"
+    ],
+    "stack-typescript": [
+      "references/v0-toolchain.md",
+      "references/design-and-idioms.md",
+      "references/review-footguns.md",
+      "references/testing-and-perf.md"
+    ],
+    "stack-postgres-data": [
+      "references/v0-toolchain.md",
+      "references/design-and-idioms.md",
+      "references/review-footguns.md",
+      "references/testing-and-perf.md",
+      "references/migrations-rls.md"
+    ],
+    "stack-web-ui": [
+      "references/v0-toolchain.md",
+      "references/design-and-idioms.md",
+      "references/review-footguns.md",
+      "references/testing-and-perf.md",
+      "references/a11y-rendering.md"
+    ],
+    "stack-python": [
+      "references/v0-toolchain.md",
+      "references/design-and-idioms.md",
+      "references/review-footguns.md",
+      "references/testing-and-perf.md"
+    ],
+    "stack-go": [
+      "references/v0-toolchain.md",
+      "references/design-and-idioms.md",
+      "references/review-footguns.md",
+      "references/testing-and-perf.md"
+    ],
+    "stack-rust": [
+      "references/v0-toolchain.md",
+      "references/design-and-idioms.md",
+      "references/review-footguns.md",
+      "references/testing-and-perf.md",
+      "references/unsafe-ffi-formal.md"
+    ],
+    "stack-c-cpp": [
+      "references/v0-toolchain.md",
+      "references/design-and-idioms.md",
+      "references/review-footguns.md",
+      "references/testing-and-perf.md",
+      "references/unsafe-ffi-formal.md"
+    ]
+  },
+  "stackOwnedTools": [
+    "oxlint",
+    "tsgolint",
+    "knip",
+    "dependency-cruiser",
+    "ruff",
+    "pyrefly",
+    "mutmut",
+    "golangci-lint",
+    "synctest",
+    "goroutineleak",
+    "gremlins",
+    "clippy",
+    "cargo-mutants",
+    "gungraun",
+    "clang-tidy",
+    "abidiff",
+    "frama-c",
+    "squawk",
+    "eugene",
+    "pgroll",
+    "axe-core",
+    "size-limit"
+  ]
+}

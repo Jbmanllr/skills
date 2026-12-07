@@ -6,6 +6,7 @@ import { RULE_REGISTRY } from "../tools/skill-doctor/src/rules/registry.ts";
 import { discoverSkills } from "../tools/skill-doctor/src/discovery.ts";
 import { extractValidSkillsShPaths } from "../tools/skill-doctor/src/rules/spec.ts";
 import { isMainModule } from "../tools/skill-doctor/src/fs-utils.ts";
+import { checkXrefContracts } from "./check-xref-contracts.ts";
 
 export function generateRulesMarkdown(): string {
   const lines: string[] = [
@@ -137,6 +138,11 @@ export function checkDocsSync(repoRoot: string): { readonly ok: boolean; readonl
     }
   }
 
+  const xref = checkXrefContracts(root);
+  for (const err of xref.errors) {
+    errors.push(err);
+  }
+
   return { ok: errors.length === 0, errors };
 }
 
@@ -151,7 +157,9 @@ if (isMainModule(import.meta.url, process.argv[1])) {
       }
       process.exit(1);
     }
-    process.stdout.write(`docs/RULES.md and README.md are in sync (${RULE_REGISTRY.length} rules).\n`);
+    process.stdout.write(
+      `docs/RULES.md, README.md, and cross-reference contracts are in sync (${RULE_REGISTRY.length} rules).\n`,
+    );
   } else {
     mkdirSync(join(repoRoot, "docs"), { recursive: true });
     const outPath = join(repoRoot, "docs", "RULES.md");

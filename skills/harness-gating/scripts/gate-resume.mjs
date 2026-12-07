@@ -4,6 +4,7 @@ import { createHash } from "node:crypto";
 import {
   closeSync,
   existsSync,
+  fstatSync,
   fsyncSync,
   lstatSync,
   mkdirSync,
@@ -21,10 +22,11 @@ import { hostname, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  flushAndExit,
+  inspectGitCleanTree,
   isMainModule,
   isPathInsideDir,
   isPidAlive,
-  listDirtyPaths,
   normalizeRepoPath,
   parseStrictNumber,
   runGit,
@@ -57,14 +59,17 @@ Options:
   --state-file <path>             Atomic .gate-state.json path for 2-stage resume persistence
   --step-id <id>                  Logical step identifier for Stage 2 reuse check
   --step-inputs <csv>             Comma-separated working-tree input paths (empty/unmapped fails open)
+  --declared-env <csv>            Comma-separated env var names folded into inputDigest and proofKey
+  --stamp-ttl-sec <n>             Freshness TTL in seconds for Stage 2 reuse and proof stamps
   --cmd <command>                 Command whose canonical argv is folded into Stage 2 inputDigest
   --shell                         Fold bash -euo pipefail -c <cmd> into Stage 2 inputDigest
-  --runner <name>                 auto|vitest|playwright|jest|nextest|pytest|go|xcodebuild
-  --parser <kind>                 auto|node|vitest|jest|playwright|pytest|nextest|go|swift|none (default: auto)
+  --runner <name>                 auto|vitest|playwright|jest|nextest|pytest|go|xcodebuild|ctest
+  --parser <kind>                 auto|node|vitest|jest|playwright|pytest|nextest|go|swift|ctest|none (default: auto)
   --min-tests <n>                 Minimum executed tests required for Stage 2 reuse (default: 1)
   --vitest-version <semver>       Installed Vitest version (enables --last-failed on >= 5.1 with --vitest-cache)
   --vitest-cache                  Indicate Vitest failure cache is present
   --last-failed-file <path>       Playwright last-run JSON file (verified non-empty before --last-failed)
+  --playwright-project <name>     Optional Playwright project name to verify against .last-run.json metadata
   --pytest-last-failed-file <p>   pytest lastfailed JSON file (default: <repo>/.pytest_cache/v/cache/lastfailed)
   --regime <kind>                 Fail-fast regime: preflight | local | ci
   --max-failures <n>              CI regime circuit-breaker failure threshold (default: 15)
@@ -76,6 +81,8 @@ Options:
   --tests-file <path>             Newline-delimited or JSON array file of planned/active test IDs
   --boot-sec <n>                  Per-shard boot overhead in seconds for 2*K*boot break-even check (default: 0)
   --shard-junits <csv>            Comma-separated JUnit XML files for completeness check and/or duration update
+  --shard-exit-codes <csv>        Comma-separated integer shard exit codes matching --shard-junits
+  --allow-missing-shard-exits     Opt in to --shard-junits verification without --shard-exit-codes
   --junit-file <path>             Single JUnit XML file for --update-durations
   --full-run                      Mark duration update as a full suite run (prunes missing keys immediately)
   --stalled                       Mark run as stalled (skips EWMA update to prevent outlier poisoning)
@@ -101,6 +108,7 @@ export const VALID_STAGE1_RUNNERS = new Set([
   "pytest",
   "go",
   "xcodebuild",
+  "ctest",
 ]);
 
 export const VALID_PARSERS = new Set([
@@ -113,16 +121,39 @@ export const VALID_PARSERS = new Set([
   "nextest",
   "go",
   "swift",
+  "ctest",
   "none",
 ]);
 
 export const VALID_REGIMES = new Set(["preflight", "local", "ci"]);
 export const DEFAULT_STAMP_TTL_SEC = 86400;
 
-const DEFAULT_DOCS_PATTERNS = [
-  /^(?:README|LICENSE|CHANGELOG|CONTRIBUTING|SECURITY|CODE_OF_CONDUCT)(?:\.[a-z0-9]+)?$/i,
-  /\.(?:md|mdx|txt|rst|adoc)$/i,
+export const DEFAULT_DOCS_PATTERNS = [
+  /^(?:README|LICENSE|CHANGELOG|CONTRIBUTING|SECURITY|CODE_OF_CONDUCT)(?:\.(?:md|rst|adoc))?$/i,
+  /\.(?:md|rst|adoc)$/i,
 ];
+
+const DOCS_DENY_BASENAMES = new Set([
+  "testing.md",
+  "agents.md",
+  "claude.md",
+  "skill.md",
+  "cmakelists.txt",
+]);
+
+const DOCS_DENY_BASENAME_PATTERNS = [
+  /^requirements[^/]*\.txt$/i,
+  /^constraints[^/]*\.txt$/i,
+];
+
+const DOCS_DENY_DIR_SEGMENTS = new Set([
+  "test",
+  "tests",
+  "fixture",
+  "fixtures",
+  "__fixtures__",
+  "testdata",
+]);
 
 export function writeFileAtomic(targetPath, content) {
   const dir = resolve(targetPath, "..");
@@ -201,7 +232,7 @@ export function resolveCommandArgv(cmd, useShell) {
 }
 
 // ============================================================================
-// Linear Zero-ReDoS JUnit XML Parser & 2-Stage Post-Fix Resume (CAP-41)
+// Linear Zero-ReDoS JUnit XML Parser & 2-Stage Post-Fix Resume
 // ============================================================================
 
 function decodeXmlEntities(value) {
@@ -292,6 +323,7 @@ export function parseJunitXml(rawText) {
   const len = rawText.length;
   let pos = 0;
   let hasRootMarker = false;
+  const openContainers = [];
   let skipElement = null;
   let currentCase = null;
   let activeFailureTag = null;
@@ -411,6 +443,9 @@ export function parseJunitXml(rawText) {
       if (activeFailureTag !== null && closeName === activeFailureTag) {
         activeFailureTag = null;
       } else if (closeName === "testcase" && currentCase !== null) {
+        if (activeFailureTag !== null) {
+          throw new Error(`Truncated JUnit XML: unclosed <${activeFailureTag}> element`);
+        }
         const tc = finalizeParsedTestcase(
           currentCase.attrs,
           currentCase.status,
@@ -419,6 +454,18 @@ export function parseJunitXml(rawText) {
         if (tc) cases.push(tc);
         currentCase = null;
         activeFailureTag = null;
+      } else if (closeName === "testsuite" || closeName === "testsuites") {
+        if (currentCase !== null) {
+          throw new Error("Truncated JUnit XML: unclosed <testcase> element");
+        }
+        if (openContainers.length === 0 || openContainers.at(-1) !== closeName) {
+          throw new Error(
+            openContainers.length > 0
+              ? `Truncated JUnit XML: unclosed <${openContainers.at(-1)}> before </${closeName}>`
+              : `Malformed JUnit XML: unexpected closing </${closeName}> tag`,
+          );
+        }
+        openContainers.pop();
       }
       pos = closeGt + 1;
       continue;
@@ -472,6 +519,9 @@ export function parseJunitXml(rawText) {
     if (lowerName === "testsuites" || lowerName === "testsuite" || lowerName === "testcase") {
       hasRootMarker = true;
     }
+    if ((lowerName === "testsuites" || lowerName === "testsuite") && !selfClosing) {
+      openContainers.push(lowerName);
+    }
 
     if (lowerName === "system-out" || lowerName === "system-err") {
       if (!selfClosing) {
@@ -506,10 +556,16 @@ export function parseJunitXml(rawText) {
   }
 
   if (skipElement !== null) {
-    throw new Error(`Malformed JUnit XML: unclosed <${skipElement}> element`);
+    throw new Error(`Truncated JUnit XML: unclosed <${skipElement}> element`);
+  }
+  if (activeFailureTag !== null) {
+    throw new Error(`Truncated JUnit XML: unclosed <${activeFailureTag}> element`);
   }
   if (currentCase !== null) {
-    throw new Error("Malformed JUnit XML: unclosed <testcase> element");
+    throw new Error("Truncated JUnit XML: unclosed <testcase> element");
+  }
+  if (openContainers.length > 0) {
+    throw new Error(`Truncated JUnit XML: unclosed <${openContainers.at(-1)}> element`);
   }
   if (!hasRootMarker) {
     throw new Error("Invalid JUnit XML: missing <testsuites>, <testsuite>, or <testcase> element");
@@ -595,17 +651,56 @@ function isVitest51OrNewer(versionStr) {
   return major > 5 || (major === 5 && minor >= 1);
 }
 
-function isPlaywrightLastFailedFileNonEmpty(filePath) {
+export function isPlaywrightLastFailedFileNonEmpty(filePath, options = {}) {
   if (typeof filePath !== "string" || !filePath.trim()) return false;
   if (!existsSync(filePath)) return false;
   try {
     const raw = readFileSync(filePath, "utf8").trim();
     if (!raw) return false;
     const parsed = JSON.parse(raw);
-    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
-      return Array.isArray(parsed.failedTests) && parsed.failedTests.length > 0;
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+      return false;
     }
-    return false;
+    if (parsed.status === "passed") {
+      return false;
+    }
+    if (!Array.isArray(parsed.failedTests) || parsed.failedTests.length === 0) {
+      return false;
+    }
+    const expectedProject =
+      typeof options === "string"
+        ? options.trim()
+        : typeof options?.project === "string"
+          ? options.project.trim()
+          : "";
+    if (expectedProject) {
+      const recordedProjects = [];
+      if (typeof parsed.project === "string" && parsed.project.trim()) {
+        recordedProjects.push(parsed.project.trim());
+      }
+      if (Array.isArray(parsed.projects)) {
+        for (const p of parsed.projects) {
+          if (typeof p === "string" && p.trim()) recordedProjects.push(p.trim());
+          else if (p && typeof p === "object" && typeof p.name === "string" && p.name.trim()) {
+            recordedProjects.push(p.name.trim());
+          }
+        }
+      }
+      if (parsed.metadata && typeof parsed.metadata === "object") {
+        if (typeof parsed.metadata.project === "string" && parsed.metadata.project.trim()) {
+          recordedProjects.push(parsed.metadata.project.trim());
+        }
+        if (Array.isArray(parsed.metadata.projects)) {
+          for (const p of parsed.metadata.projects) {
+            if (typeof p === "string" && p.trim()) recordedProjects.push(p.trim());
+          }
+        }
+      }
+      if (recordedProjects.length > 0 && !recordedProjects.includes(expectedProject)) {
+        return false;
+      }
+    }
+    return true;
   } catch {
     return false;
   }
@@ -706,6 +801,7 @@ export function buildStage1Plan(params) {
     vitestCachePresent = false,
     playwrightLastFailedFile = null,
     playwrightLastFailedNonEmpty = false,
+    playwrightProject = null,
     pytestCachePresent = false,
     pytestLastFailedFile = null,
     repoDir = null,
@@ -795,22 +891,33 @@ export function buildStage1Plan(params) {
         commands = [argv];
       }
     } else if (runner === "playwright") {
+      const hasLastFailedPath =
+        typeof playwrightLastFailedFile === "string" && playwrightLastFailedFile.trim().length > 0;
+      const projectOpt =
+        typeof playwrightProject === "string" && playwrightProject.trim().length > 0
+          ? playwrightProject.trim()
+          : null;
       const verifiedNonEmpty =
-        typeof playwrightLastFailedFile === "string" &&
-        playwrightLastFailedFile.trim().length > 0 &&
-        (playwrightLastFailedNonEmpty || isPlaywrightLastFailedFileNonEmpty(playwrightLastFailedFile));
+        hasLastFailedPath &&
+        ((playwrightLastFailedNonEmpty && !projectOpt) ||
+          isPlaywrightLastFailedFileNonEmpty(playwrightLastFailedFile, { project: projectOpt }));
+      if (hasLastFailedPath && projectOpt && !verifiedNonEmpty && isPlaywrightLastFailedFileNonEmpty(playwrightLastFailedFile)) {
+        warnings.push("playwright_last_failed_project_mismatch");
+      }
       if (verifiedNonEmpty) {
         mode = "native-last-failed";
-        commands = [
-          [
-            "playwright",
-            "test",
-            "--last-failed",
-            "--last-failed-file",
-            playwrightLastFailedFile,
-            "--max-failures=1",
-          ],
+        const argv = [
+          "playwright",
+          "test",
+          "--last-failed",
+          "--last-failed-file",
+          playwrightLastFailedFile,
         ];
+        if (projectOpt) {
+          argv.push("--project", projectOpt);
+        }
+        argv.push("--max-failures=1");
+        commands = [argv];
       } else {
         const files = [];
         const fileSet = new Set();
@@ -828,6 +935,9 @@ export function buildStage1Plan(params) {
           }
         }
         const argv = ["playwright", "test", ...files];
+        if (projectOpt) {
+          argv.push("--project", projectOpt);
+        }
         if (names.length > 0) {
           argv.push("--grep", names.join("|"));
         }
@@ -835,7 +945,7 @@ export function buildStage1Plan(params) {
         commands = [argv];
       }
     } else if (runner === "jest") {
-      // Never use --onlyFailures (empty cache runs the full suite)
+      // Never use --onlyFailures (in Jest 30 non-watch CLI selects 0 tests without prior failure history, unlike watch mode)
       const files = [];
       const fileSet = new Set();
       const names = [];
@@ -958,6 +1068,7 @@ export function buildStage1Plan(params) {
           commands.push([
             "go",
             "test",
+            "-json",
             "-count=1",
             "-failfast",
             pkg,
@@ -968,6 +1079,7 @@ export function buildStage1Plan(params) {
           commands.push([
             "go",
             "test",
+            "-json",
             "-count=1",
             "-failfast",
             pkg,
@@ -979,7 +1091,7 @@ export function buildStage1Plan(params) {
           const segments = sub.split("/").filter((seg) => seg.length > 0);
           if (segments.length === 0) continue;
           const subPattern = segments.map((seg) => `^${escapeGoRunSegment(seg)}$`).join("/");
-          commands.push(["go", "test", "-count=1", "-failfast", pkg, "-run", subPattern]);
+          commands.push(["go", "test", "-json", "-count=1", "-failfast", pkg, "-run", subPattern]);
         }
       }
     } else if (runner === "xcodebuild") {
@@ -1026,6 +1138,9 @@ export function buildStage1Plan(params) {
           ["xcodebuild", "test-without-building", ...specs.map((s) => `-only-testing:${s}`)],
         ];
       }
+    } else if (runner === "ctest") {
+      mode = "native-rerun-failed";
+      commands = [["ctest", "--rerun-failed", "--output-on-failure", "--stop-on-failure"]];
     } else {
       warnings.push(`unsupported_stage1_runner: ${runner}`);
     }
@@ -1053,7 +1168,7 @@ export function buildStage1Plan(params) {
 }
 
 // ============================================================================
-// Working-Tree Input Digest, Stage 2 Reuse & 3-Regime Fail-Fast (REF-14/CAP-40)
+// Working-Tree Input Digest, Stage 2 Reuse & 3-Regime Fail-Fast
 // ============================================================================
 
 const GLOBAL_INVALIDATION_BASENAMES = new Set([
@@ -1141,12 +1256,13 @@ function isExcludedAbs(absPath, excludedAbsList) {
   return false;
 }
 
-function shouldSkipDigestFilename(name) {
+export function shouldSkipDigestFilename(name) {
   return (
     name === ".gate-state.json" ||
     name.endsWith(".tmp") ||
-    name.includes(".gate-state.json.lock") ||
-    /\.lock(?:\.reclaim(?:-guard)?-.*)?$/.test(name)
+    name.startsWith(".gate-state.json.lock") ||
+    /^harness-gate-slot-.*\.lock(?:\.reclaim(?:-guard)?-.*)?$/.test(name) ||
+    /\.lock\.reclaim(?:-guard)?-/.test(name)
   );
 }
 
@@ -1158,17 +1274,80 @@ function hasSkippedDirSegment(relPosix, skipSet) {
   return false;
 }
 
-function hashFileInto(hash, absPath, chunkBuf) {
+function hashLengthPrefixedString(hash, str) {
+  const buf = Buffer.from(String(str), "utf8");
+  hash.update(`${buf.length}:`);
+  hash.update(buf);
+  hash.update("\0");
+}
+
+function hashFileLengthPrefixed(hash, rel, absPath, chunkBuf) {
+  const relBuf = Buffer.from(rel, "utf8");
   const fd = openSync(absPath, "r");
   try {
-    while (true) {
-      const bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+    const st = fstatSync(fd);
+    const fileSize = Number(st.size) || 0;
+    hash.update(`${relBuf.length}:`);
+    hash.update(relBuf);
+    hash.update(`\0${fileSize}:`);
+    let remaining = fileSize;
+    while (remaining > 0) {
+      const toRead = Math.min(chunkBuf.length, remaining);
+      const bytesRead = readSync(fd, chunkBuf, 0, toRead, null);
       if (bytesRead <= 0) break;
       hash.update(bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead));
+      remaining -= bytesRead;
     }
+    hash.update("\0");
   } finally {
     closeSync(fd);
   }
+}
+
+export function parseDeclaredEnvNames(raw) {
+  if (Array.isArray(raw)) {
+    return [...new Set(raw.map((s) => String(s ?? "").trim()).filter(Boolean))].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+  }
+  if (typeof raw === "string") {
+    return [...new Set(raw.split(",").map((s) => s.trim()).filter(Boolean))].sort((a, b) =>
+      a < b ? -1 : a > b ? 1 : 0,
+    );
+  }
+  return [];
+}
+
+export function extractDeclaredEnvMap(envNames, envObj = process.env) {
+  const names = parseDeclaredEnvNames(envNames);
+  const map = {};
+  for (const key of names) {
+    const val = envObj && typeof envObj === "object" ? envObj[key] : undefined;
+    map[key] = typeof val === "string" ? val : null;
+  }
+  return map;
+}
+
+export function computeDeclaredEnvDigest(envNames, envObj = process.env) {
+  const names = parseDeclaredEnvNames(envNames);
+  if (names.length === 0) return null;
+  const hash = createHash("sha256");
+  hash.update("declared-env-v1\0");
+  for (const key of names) {
+    const hasVal = envObj && typeof envObj === "object" && typeof envObj[key] === "string";
+    const keyBuf = Buffer.from(key, "utf8");
+    hash.update(`${keyBuf.length}:`);
+    hash.update(keyBuf);
+    if (hasVal) {
+      const valBuf = Buffer.from(envObj[key], "utf8");
+      hash.update(`=1:${valBuf.length}:`);
+      hash.update(valBuf);
+      hash.update("\0");
+    } else {
+      hash.update("=0:\0");
+    }
+  }
+  return hash.digest("hex");
 }
 
 function collectDirImmediateGlobals(repoDir, dirAbs, collector, excludedAbsList) {
@@ -1489,26 +1668,36 @@ export function computeWorkingTreeDigest(params) {
   const globalFilesIncluded = [...globalSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
 
   const hash = createHash("sha256");
-  hash.update("gate-step-v1\0");
-  hash.update(`${stepId}\0`);
-  hash.update(`${JSON.stringify(Array.isArray(argv) ? argv : [String(argv)])}\0`);
-  hash.update(`${hostFingerprint}\0`);
+  hash.update("gate-step-v2\0");
+  hashLengthPrefixedString(hash, stepId);
+  hashLengthPrefixedString(hash, JSON.stringify(Array.isArray(argv) ? argv : [String(argv)]));
+  hashLengthPrefixedString(hash, hostFingerprint);
 
   const envKeys =
     declaredEnv && typeof declaredEnv === "object"
       ? Object.keys(declaredEnv).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
       : [];
+  hash.update(`env:${envKeys.length}\0`);
   for (const k of envKeys) {
-    hash.update(`${k}=${String(declaredEnv[k] ?? "")}\0`);
+    const keyBuf = Buffer.from(k, "utf8");
+    hash.update(`${keyBuf.length}:`);
+    hash.update(keyBuf);
+    const val = declaredEnv[k];
+    if (typeof val === "string") {
+      const valBuf = Buffer.from(val, "utf8");
+      hash.update(`=1:${valBuf.length}:`);
+      hash.update(valBuf);
+      hash.update("\0");
+    } else {
+      hash.update("=0:\0");
+    }
   }
-  hash.update("\0");
+  hash.update(`files:${filesHashed.length}\0`);
 
   const chunkBuf = Buffer.allocUnsafe(HASH_CHUNK_SIZE);
   for (const rel of filesHashed) {
     const abs = resolve(repoDir, rel);
-    hash.update(`${rel}\0`);
-    hashFileInto(hash, abs, chunkBuf);
-    hash.update("\0");
+    hashFileLengthPrefixed(hash, rel, abs, chunkBuf);
   }
 
   return {
@@ -1714,6 +1903,40 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
     }
 
     if (acquired) {
+      const assertLockOwned = () => {
+        const currentOwner = readStateLockOwner(lockDir);
+        if (
+          !currentOwner ||
+          currentOwner.hostname !== hostname() ||
+          currentOwner.pid !== process.pid ||
+          currentOwner.token !== token
+        ) {
+          throw new Error(`Lost gate state lock ownership before write: ${lockDir}`);
+        }
+      };
+      const writeAtomicFenced = (targetPath, content) => {
+        const dir = resolve(targetPath, "..");
+        mkdirSync(dir, { recursive: true });
+        const tmpPath = `${targetPath}.${process.pid}.${Date.now()}.${Math.random().toString(16).slice(2, 8)}.tmp`;
+        const fd = openSync(tmpPath, "w");
+        try {
+          writeSync(fd, content, undefined, "utf8");
+          fsyncSync(fd);
+        } finally {
+          closeSync(fd);
+        }
+        try {
+          assertLockOwned();
+          renameSync(tmpPath, targetPath);
+        } catch (err) {
+          try {
+            rmSync(tmpPath, { force: true });
+          } catch {
+            // Best effort cleanup of orphaned temp file
+          }
+          throw err;
+        }
+      };
       try {
         writeFileAtomic(
           ownerPath,
@@ -1728,7 +1951,7 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
             2,
           )}\n`,
         );
-        return await fn();
+        return await fn({ lockDir, token, assertLockOwned, writeAtomicFenced });
       } finally {
         releaseStateLock(lockDir, process.pid, token);
       }
@@ -1748,14 +1971,20 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
     const lockAgeMs = stat ? now - Number(stat.mtimeMs) : 0;
     const ownerAgeMs =
       owner && Number.isFinite(owner.acquiredAtMs) ? now - owner.acquiredAtMs : lockAgeMs;
+    const isAliveLocalPid =
+      owner &&
+      owner.hostname === hostname() &&
+      Number.isInteger(owner.pid) &&
+      isPidAlive(owner.pid);
     const isDeadLocalPid =
       owner &&
       owner.hostname === hostname() &&
       Number.isInteger(owner.pid) &&
       !isPidAlive(owner.pid);
     const isExpiredByAge =
-      (owner !== null && ownerAgeMs > effectiveStaleMs) ||
-      (owner === null && lockAgeMs > Math.min(5_000, effectiveStaleMs));
+      !isAliveLocalPid &&
+      ((owner !== null && ownerAgeMs > effectiveStaleMs) ||
+        (owner === null && lockAgeMs > Math.min(5_000, effectiveStaleMs)));
 
     if (stat && (isDeadLocalPid || isExpiredByAge)) {
       const guardDir = `${lockDir}.reclaim-guard-${stat.ino ?? 0n}`;
@@ -1782,7 +2011,17 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
           } catch {
             curIno = null;
           }
-          if (curIno !== null && (stat.ino === 0n || curIno === stat.ino)) {
+          const curOwner = curIno !== null ? readStateLockOwner(lockDir) : null;
+          const curAliveLocal =
+            curOwner &&
+            curOwner.hostname === hostname() &&
+            Number.isInteger(curOwner.pid) &&
+            isPidAlive(curOwner.pid);
+          if (
+            curIno !== null &&
+            !curAliveLocal &&
+            (stat.ino === 0n || curIno === stat.ino)
+          ) {
             reclaimSeq += 1;
             const reclaimDir = `${lockDir}.reclaim-${process.pid}-${Date.now()}-${reclaimSeq}`;
             try {
@@ -1942,51 +2181,68 @@ export function computeLptShards(params) {
         : defaultDuration,
   }));
 
-  const totalDuration = weighted.reduce((acc, item) => acc + item.duration, 0);
-  const maxItemDuration = weighted.reduce((max, item) => Math.max(max, item.duration), 0);
-  let stragglerCap = Math.max(1, weighted.length);
-  if (maxItemDuration > 0) {
-    const rawRatio = totalDuration / maxItemDuration;
-    const rounded = Math.round(rawRatio);
-    const stableRatio = Math.abs(rawRatio - rounded) < 1e-9 ? rounded : rawRatio;
-    stragglerCap = Math.max(1, Math.ceil(stableRatio));
-  }
-  const minBreakEvenDuration = 2 * requestedShards * safeBootSec;
-  const breakEvenMet = requestedShards <= 1 || safeBootSec <= 0 || totalDuration >= minBreakEvenDuration;
-  const effectiveShards = breakEvenMet
-    ? Math.max(1, Math.min(requestedShards, stragglerCap, Math.max(1, weighted.length)))
-    : 1;
-  const stragglerCapped = breakEvenMet && requestedShards > stragglerCap;
-
   // Graham LPT: sort descending by estimated duration (deterministic tie-break by ID)
   weighted.sort((a, b) => {
     if (b.duration !== a.duration) return b.duration - a.duration;
     return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
   });
 
-  const buckets = Array.from({ length: effectiveShards }, (_, index) => ({
-    index,
-    totalDuration: 0,
-    tests: [],
-  }));
+  const totalDuration = weighted.reduce((acc, item) => acc + item.duration, 0);
+  const maxItemDuration = weighted.reduce((max, item) => Math.max(max, item.duration), 0);
 
-  for (const item of weighted) {
-    let best = buckets[0];
-    for (let i = 1; i < buckets.length; i += 1) {
-      if (buckets[i].totalDuration < best.totalDuration) {
-        best = buckets[i];
+  const bootCap =
+    safeBootSec > 0 ? Math.floor(totalDuration / (2 * safeBootSec)) : requestedShards;
+  const breakEvenMet = requestedShards <= 1 || safeBootSec <= 0 || bootCap >= 2;
+  const maxCandidateK = Math.max(
+    1,
+    Math.min(requestedShards, Math.max(1, bootCap), Math.max(1, weighted.length)),
+  );
+
+  const runLpt = (k) => {
+    const candidateBuckets = Array.from({ length: k }, (_, index) => ({
+      index,
+      totalDuration: 0,
+      tests: [],
+    }));
+    for (const item of weighted) {
+      let best = candidateBuckets[0];
+      for (let i = 1; i < candidateBuckets.length; i += 1) {
+        if (candidateBuckets[i].totalDuration < best.totalDuration) {
+          best = candidateBuckets[i];
+        }
       }
+      best.tests.push(item.id);
+      best.totalDuration += item.duration;
     }
-    best.tests.push(item.id);
-    best.totalDuration += item.duration;
+    const candidateMakespan = candidateBuckets.reduce((max, b) => Math.max(max, b.totalDuration), 0);
+    return { buckets: candidateBuckets, makespan: candidateMakespan };
+  };
+
+  let bestK = 1;
+  let bestResult = runLpt(1);
+  let bestWall = bestResult.makespan + safeBootSec;
+  for (let k = 2; k <= maxCandidateK; k += 1) {
+    const res = runLpt(k);
+    const wall = res.makespan + safeBootSec;
+    if (wall < bestWall - 1e-9) {
+      bestK = k;
+      bestResult = res;
+      bestWall = wall;
+    }
   }
 
-  const makespan = buckets.reduce((max, b) => Math.max(max, b.totalDuration), 0);
+  const effectiveShards = bestK;
+  const buckets = bestResult.buckets;
+  const makespan = bestResult.makespan;
+  const minBreakEvenDuration = 2 * requestedShards * safeBootSec;
+  const stragglerCap = bestK;
+  const stragglerCapped = breakEvenMet && bestK < maxCandidateK;
 
   return {
     requestedShards,
     effectiveShards,
     bootSec: safeBootSec,
+    bootCap,
     totalDuration: Number(totalDuration.toFixed(4)),
     maxItemDuration: Number(maxItemDuration.toFixed(4)),
     stragglerCap,
@@ -2010,6 +2266,7 @@ export function updateDurationEwma(params) {
     observed = {},
     activeTests = null,
     exitCode = 0,
+    failedTestCount = 0,
     stalled = false,
     criticalPressure = false,
     fullRun = false,
@@ -2020,13 +2277,15 @@ export function updateDurationEwma(params) {
   const durations = { ...store.durations };
   const missedFullRuns = { ...store.missedFullRuns };
 
-  if (exitCode !== 0 || stalled || criticalPressure) {
+  if (exitCode !== 0 || failedTestCount > 0 || stalled || criticalPressure) {
     const skippedReason =
       exitCode !== 0
         ? `non_zero_exit_${exitCode}`
-        : stalled
-          ? "run_stalled"
-          : "critical_pressure";
+        : failedTestCount > 0
+          ? "failed_testcases_in_junit"
+          : stalled
+            ? "run_stalled"
+            : "critical_pressure";
     return {
       updated: false,
       skippedReason,
@@ -2114,19 +2373,27 @@ export function updateDurationEwma(params) {
 }
 
 export function verifyShardCompleteness(params) {
-  const { plannedTests = [], junitFiles = [] } = params ?? {};
+  const {
+    plannedTests = [],
+    junitFiles = [],
+    shardExitCodes = null,
+    requireShardExitCodes = false,
+  } = params ?? {};
   const plannedSet = new Set(
     (Array.isArray(plannedTests) ? plannedTests : [])
       .map((t) => String(t ?? "").trim())
       .filter(Boolean),
   );
+  const normalizedJunitFiles = (Array.isArray(junitFiles) ? junitFiles : [])
+    .filter((f) => typeof f === "string" && f.trim().length > 0);
 
   const seenCounts = new Map();
+  const failedSet = new Set();
   const observedDurations = {};
   const unreadableFiles = [];
+  const truncatedFiles = [];
 
-  for (const filePath of Array.isArray(junitFiles) ? junitFiles : []) {
-    if (typeof filePath !== "string" || !filePath.trim()) continue;
+  for (const filePath of normalizedJunitFiles) {
     if (!existsSync(filePath)) {
       unreadableFiles.push(filePath);
       continue;
@@ -2137,35 +2404,83 @@ export function verifyShardCompleteness(params) {
       for (const tc of cases) {
         if (tc.status === "skipped") continue;
         seenCounts.set(tc.id, (seenCounts.get(tc.id) ?? 0) + 1);
+        if (tc.status === "fail" || tc.status === "error") {
+          failedSet.add(tc.id);
+        }
         if (tc.timeSec !== null) {
           observedDurations[tc.id] = tc.timeSec;
         }
       }
-    } catch {
+    } catch (err) {
       unreadableFiles.push(filePath);
+      if (/truncated|unclosed|unterminated/i.test(String(err?.message ?? ""))) {
+        truncatedFiles.push(filePath);
+      }
     }
   }
 
+  let shardExitCodesVerified = false;
+  let failedShardIndices = [];
+  let missingShardExits = false;
+  let invalidShardExitCodes = false;
+
+  if (shardExitCodes !== null && shardExitCodes !== undefined) {
+    if (
+      !Array.isArray(shardExitCodes) ||
+      shardExitCodes.length !== normalizedJunitFiles.length ||
+      !shardExitCodes.every((c) => typeof c === "number" && Number.isInteger(c))
+    ) {
+      invalidShardExitCodes = true;
+    } else {
+      shardExitCodesVerified = true;
+      failedShardIndices = shardExitCodes
+        .map((c, idx) => (c !== 0 ? idx : -1))
+        .filter((idx) => idx >= 0);
+    }
+  } else if (requireShardExitCodes) {
+    missingShardExits = true;
+  }
+
+  const failedIds = [...failedSet].sort();
   const notRun = [...plannedSet].filter((id) => !seenCounts.has(id)).sort();
   const runTwice = [...seenCounts.entries()]
     .filter(([, count]) => count > 1)
     .map(([id]) => id)
     .sort();
   const notSelected = [...seenCounts.keys()].filter((id) => !plannedSet.has(id)).sort();
-  const ok =
-    unreadableFiles.length === 0 &&
-    notRun.length === 0 &&
-    runTwice.length === 0 &&
-    notSelected.length === 0;
+
+  let reason = null;
+  if (missingShardExits) {
+    reason = "missing_shard_exit_codes";
+  } else if (invalidShardExitCodes) {
+    reason = "invalid_shard_exit_codes";
+  } else if (failedShardIndices.length > 0) {
+    reason = "nonzero_shard_exit_code";
+  } else if (truncatedFiles.length > 0) {
+    reason = "truncated_junit_xml";
+  } else if (unreadableFiles.length > 0) {
+    reason = "unreadable_junit_xml";
+  } else if (failedIds.length > 0) {
+    reason = "failed_testcases";
+  } else if (notRun.length > 0 || runTwice.length > 0 || notSelected.length > 0) {
+    reason = "shard_completeness_mismatch";
+  }
+
+  const ok = reason === null;
 
   return {
     ok,
+    reason,
     plannedCount: plannedSet.size,
     observedCount: seenCounts.size,
+    failedIds,
     notRun,
     runTwice,
     notSelected,
     unreadableFiles,
+    truncatedFiles,
+    shardExitCodesVerified,
+    failedShardIndices,
     observedDurations,
   };
 }
@@ -2197,7 +2512,18 @@ export function computeProofStampKey(params) {
     parser = "auto",
     minTests = 1,
     hostFingerprint = computeDefaultHostFingerprint(),
+    inputDigest = null,
+    declaredEnvDigest = null,
+    coveragePolicy = null,
   } = params ?? {};
+  const normalizedCoveragePolicy =
+    coveragePolicy && typeof coveragePolicy === "object"
+      ? {
+          metric: String(coveragePolicy.metric || "line"),
+          baseline: Number(coveragePolicy.baseline),
+          maxDropPp: Number(coveragePolicy.maxDropPp),
+        }
+      : null;
   const payload = JSON.stringify({
     schemaVersion: 2,
     treeHash: String(treeHash),
@@ -2206,8 +2532,33 @@ export function computeProofStampKey(params) {
     parser: String(parser || "auto"),
     minTests: Number(minTests),
     hostFingerprint: String(hostFingerprint),
+    inputDigest: typeof inputDigest === "string" && inputDigest.length > 0 ? inputDigest : null,
+    declaredEnvDigest:
+      typeof declaredEnvDigest === "string" && declaredEnvDigest.length > 0
+        ? declaredEnvDigest
+        : null,
+    coveragePolicy: normalizedCoveragePolicy,
   });
   return createHash("sha256").update(payload).digest("hex");
+}
+
+export function supersedeProofStamp(stampPath, meta = {}) {
+  if (typeof stampPath !== "string" || !stampPath.trim()) return null;
+  const record = {
+    schemaVersion: 2,
+    outcome: "fail",
+    ok: false,
+    failedAt: meta.failedAt ?? new Date().toISOString(),
+    proofKey: meta.proofKey ?? null,
+    treeHash: meta.treeHash ?? null,
+    headSha: meta.headSha ?? null,
+    gateId: meta.gateId ?? "default",
+    exitCode: typeof meta.exitCode === "number" ? meta.exitCode : 1,
+    ...(meta.cmd ? { cmd: meta.cmd } : {}),
+    ...(meta.reason ? { reason: meta.reason } : {}),
+  };
+  writeFileAtomic(stampPath, `${JSON.stringify(record, null, 2)}\n`);
+  return stampPath;
 }
 
 export function validateProofStamp(stamp, expected) {
@@ -2228,6 +2579,9 @@ export function validateProofStamp(stamp, expected) {
 
   if (stamp.schemaVersion !== 2) {
     return { valid: false, reason: "unsupported_stamp_schema" };
+  }
+  if (stamp.outcome === "fail") {
+    return { valid: false, reason: "superseded_by_failure" };
   }
   if (typeof stamp.proofKey !== "string" || stamp.proofKey !== proofKey) {
     return { valid: false, reason: "proof_key_mismatch" };
@@ -2355,8 +2709,22 @@ function detectBaseRef(repoDir, explicitBase, configBase) {
   return null;
 }
 
-function isDocsPath(filePath, docsPatterns) {
+export function isDocsPath(filePath, docsPatterns = DEFAULT_DOCS_PATTERNS) {
   const norm = normalizeRepoPath(filePath);
+  if (!norm) return false;
+  const parts = norm.split("/");
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (DOCS_DENY_DIR_SEGMENTS.has(parts[i].toLowerCase())) {
+      return false;
+    }
+  }
+  const baseLower = basename(norm).toLowerCase();
+  if (DOCS_DENY_BASENAMES.has(baseLower)) {
+    return false;
+  }
+  if (DOCS_DENY_BASENAME_PATTERNS.some((re) => re.test(baseLower))) {
+    return false;
+  }
   if (/\.(?:[cm]?[jt]sx?|py|rs|go|swift|sh|bash|zsh|json|ya?ml|toml|sql)$/i.test(norm)) {
     return false;
   }
@@ -2369,6 +2737,8 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
   const requestedParser = planCtx.parser ?? opts.parser ?? "auto";
   const minTests = planCtx.minTests ?? 1;
   const stampTtlSec = planCtx.stampTtlSec ?? null;
+  const coveragePolicy = planCtx.coveragePolicy ?? null;
+  const envObj = planCtx.envObj ?? process.env;
   const { config, configUsed } = loadGatePlanConfig(repoDir, opts.config ?? null);
 
   const headRes = runGit(repoDir, ["rev-parse", "HEAD"]);
@@ -2387,17 +2757,20 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
 
   const baseRef = detectBaseRef(repoDir, opts.base ?? null, config?.baseRef ?? null);
   const changedSet = new Set();
+  let diffFailed = false;
 
   if (baseRef) {
-    let diffRes = runGit(repoDir, ["diff", "--name-only", `${baseRef}...HEAD`]);
+    let diffRes = runGit(repoDir, ["-c", "core.quotepath=false", "diff", "--name-only", `${baseRef}...HEAD`]);
     if (diffRes.status !== 0) {
-      diffRes = runGit(repoDir, ["diff", "--name-only", `${baseRef}..HEAD`]);
+      diffRes = runGit(repoDir, ["-c", "core.quotepath=false", "diff", "--name-only", `${baseRef}..HEAD`]);
     }
     if (diffRes.status === 0) {
       for (const line of diffRes.stdout.split(/\r?\n/)) {
         const norm = normalizeRepoPath(line);
         if (norm) changedSet.add(norm);
       }
+    } else {
+      diffFailed = true;
     }
   }
 
@@ -2407,12 +2780,20 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
       isAbsolute(opts["log-dir"]) ? opts["log-dir"] : resolve(repoDir, opts["log-dir"]),
     );
   }
-  if (typeof opts["state-file"] === "string" && opts["state-file"].trim()) {
-    const sf = resolveStateFilePath(repoDir, opts["state-file"]);
-    excludedForClean.push(sf, `${sf}.lock`);
+  const stateFileForExcludes =
+    typeof opts["state-file"] === "string" && opts["state-file"].trim()
+      ? resolveStateFilePath(repoDir, opts["state-file"])
+      : null;
+  if (stateFileForExcludes) {
+    excludedForClean.push(stateFileForExcludes, `${stateFileForExcludes}.lock`);
   }
-  const dirtyPaths = listDirtyPaths(repoDir, excludedForClean);
-  const dirty = dirtyPaths.length > 0;
+  const cleanTree = inspectGitCleanTree(repoDir, excludedForClean);
+  const cleanTreeVerified = cleanTree.ok === true;
+  if (!cleanTreeVerified && cleanTree.reason !== "dirty_working_tree") {
+    diffFailed = true;
+  }
+  const dirtyPaths = cleanTree.dirtyPaths;
+  const dirty = !cleanTreeVerified;
   for (const norm of dirtyPaths) {
     changedSet.add(norm);
   }
@@ -2425,24 +2806,31 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
       : DEFAULT_DOCS_PATTERNS;
 
   const docsOnly =
-    changedFiles.length > 0 && changedFiles.every((filePath) => isDocsPath(filePath, docsPatterns));
+    !diffFailed &&
+    changedFiles.length > 0 &&
+    changedFiles.every((filePath) => isDocsPath(filePath, docsPatterns));
 
   let selectedTiers = [];
   if (config && config.tiers && typeof config.tiers === "object" && !Array.isArray(config.tiers)) {
     const allTierNames = Object.keys(config.tiers);
+    const compiledTiers = Object.entries(config.tiers).map(([tierName, patterns]) => ({
+      tierName,
+      regexes: Array.isArray(patterns) ? patterns.map((p) => new RegExp(p)) : [],
+    }));
     const matchedTiers = new Set();
-    let hasUnmatched = changedFiles.length === 0 || baseRef === null;
+    let hasUnmatched = diffFailed || changedFiles.length === 0 || baseRef === null;
 
-    for (const filePath of changedFiles) {
-      let fileMatched = false;
-      for (const [tierName, patterns] of Object.entries(config.tiers)) {
-        if (!Array.isArray(patterns)) continue;
-        if (patterns.some((p) => new RegExp(p).test(filePath))) {
-          matchedTiers.add(tierName);
-          fileMatched = true;
+    if (!hasUnmatched) {
+      for (const filePath of changedFiles) {
+        let fileMatched = false;
+        for (const { tierName, regexes } of compiledTiers) {
+          if (regexes.some((re) => re.test(filePath))) {
+            matchedTiers.add(tierName);
+            fileMatched = true;
+          }
         }
+        if (!fileMatched) hasUnmatched = true;
       }
-      if (!fileMatched) hasUnmatched = true;
     }
 
     selectedTiers = hasUnmatched ? allTierNames : allTierNames.filter((t) => matchedTiers.has(t));
@@ -2455,6 +2843,33 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
       : "default";
   const hasGateCmd = typeof opts.cmd === "string" && opts.cmd.trim().length > 0;
   const canonicalArgv = hasGateCmd ? resolveCommandArgv(opts.cmd, Boolean(opts.shell)) : [];
+  const stepInputs =
+    typeof opts["step-inputs"] === "string"
+      ? opts["step-inputs"]
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean)
+      : [];
+  const declaredEnvMap = extractDeclaredEnvMap(opts["declared-env"], envObj);
+  const declaredEnvDigest = computeDeclaredEnvDigest(opts["declared-env"], envObj);
+  const stateFileIfActive =
+    typeof opts["state-file"] === "string" || typeof opts["step-id"] === "string"
+      ? resolveStateFilePath(repoDir, opts["state-file"])
+      : null;
+
+  let computedDigestInfo = null;
+  if (hasGateCmd) {
+    computedDigestInfo = computeWorkingTreeDigest({
+      repoDir,
+      stepId: gateId,
+      argv: canonicalArgv,
+      hostFingerprint,
+      inputPaths: stepInputs,
+      declaredEnv: declaredEnvMap,
+      excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFileIfActive, stampDir),
+    });
+  }
+
   const proofKey = hasGateCmd
     ? computeProofStampKey({
         treeHash,
@@ -2463,6 +2878,9 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
         parser: requestedParser,
         minTests,
         hostFingerprint,
+        inputDigest: computedDigestInfo?.digest ?? null,
+        declaredEnvDigest,
+        coveragePolicy,
       })
     : null;
   const stampPath = proofKey
@@ -2472,8 +2890,8 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
   let resumeHit = false;
   let resumeReason = null;
   if (opts.resume) {
-    if (dirty) {
-      resumeReason = "dirty_working_tree";
+    if (!cleanTreeVerified) {
+      resumeReason = cleanTree.reason || "dirty_working_tree";
     } else if (!hasGateCmd || !proofKey) {
       resumeReason = "missing_gate_cmd";
     } else if (requestedParser === "none") {
@@ -2509,6 +2927,7 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
     headSha,
     treeHash,
     dirty,
+    ...(diffFailed ? { diffFailed: true } : {}),
     changedFiles,
     docsOnly,
     resumeHit,
@@ -2520,7 +2939,7 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
   };
 
   if (opts.resume && (typeof opts["state-file"] === "string" || typeof opts["step-id"] === "string")) {
-    const stateFile = resolveStateFilePath(repoDir, opts["state-file"]);
+    const stateFile = stateFileIfActive ?? resolveStateFilePath(repoDir, opts["state-file"]);
     const state = loadGateState(stateFile, hostFingerprint);
     payload.stateFile = stateFile;
     payload.stage1Plan = buildStage1Plan({
@@ -2529,61 +2948,79 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
       vitestVersion: opts["vitest-version"] ?? null,
       vitestCachePresent: Boolean(opts["vitest-cache"]),
       playwrightLastFailedFile: opts["last-failed-file"] ?? null,
+      playwrightProject: opts["playwright-project"] ?? null,
       pytestLastFailedFile: opts["pytest-last-failed-file"] ?? null,
       repoDir,
     });
     if (typeof opts["step-id"] === "string" && opts["step-id"].trim()) {
       const stepId = opts["step-id"].trim();
-      const inputPaths =
-        typeof opts["step-inputs"] === "string"
-          ? opts["step-inputs"]
-              .split(",")
-              .map((s) => s.trim())
-              .filter(Boolean)
-          : [];
-      const argv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
-      const digestInfo = computeWorkingTreeDigest({
-        repoDir,
-        stepId,
-        argv,
-        hostFingerprint,
-        inputPaths,
-        excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile, stampDir),
-      });
       const existingRecord = state.steps[stepId] ?? null;
-      const reuseCheck = evaluateStepReuse(existingRecord, {
-        inputDigest: digestInfo.digest,
-        hostFingerprint,
-        requestedParser,
-        minTests,
-      });
-      payload.stepReuse = {
-        stepId,
-        reusable: reuseCheck.reusable,
-        reason: reuseCheck.reason,
-        inputDigest: digestInfo.digest,
-        failOpen: digestInfo.failOpen,
-        cachedRecord: existingRecord,
-      };
+      if (!hasGateCmd) {
+        payload.stepReuse = {
+          stepId,
+          reusable: false,
+          reason: "missing_gate_cmd",
+          inputDigest: null,
+          failOpen: true,
+          cachedRecord: existingRecord,
+        };
+      } else {
+        const digestInfo =
+          computedDigestInfo ??
+          computeWorkingTreeDigest({
+            repoDir,
+            stepId,
+            argv: canonicalArgv,
+            hostFingerprint,
+            inputPaths: stepInputs,
+            declaredEnv: declaredEnvMap,
+            excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile, stampDir),
+          });
+        const reuseCheck = evaluateStepReuse(existingRecord, {
+          inputDigest: digestInfo.digest,
+          hostFingerprint,
+          requestedParser,
+          minTests,
+          ttlSeconds: stampTtlSec,
+        });
+        payload.stepReuse = {
+          stepId,
+          reusable: reuseCheck.reusable,
+          reason: reuseCheck.reason,
+          inputDigest: digestInfo.digest,
+          failOpen: digestInfo.failOpen,
+          cachedRecord: existingRecord,
+        };
+      }
     }
   }
 
   if (format === "json") {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      [
-        `harness-gate --plan: base=${baseRef ?? "none"} tree=${treeHash} dirty=${dirty}`,
-        `  changedFiles=${changedFiles.length} docsOnly=${docsOnly} resumeHit=${resumeHit}`,
-        `  stampPath=${stampPath ?? "none"}`,
-      ].join("\n") + "\n",
-    );
+    return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, 0);
   }
-  process.exit(0);
+  return flushAndExit(
+    [
+      `harness-gate --plan: base=${baseRef ?? "none"} tree=${treeHash} dirty=${dirty}`,
+      `  changedFiles=${changedFiles.length} docsOnly=${docsOnly} resumeHit=${resumeHit}`,
+      `  stampPath=${stampPath ?? "none"}`,
+    ].join("\n") + "\n",
+    0,
+  );
 }
 
 export async function persistGateStepState(params) {
-  const { repoDir, opts, logFile, runnerOpt, baseResult, runStartedAt } = params;
+  const {
+    repoDir,
+    opts,
+    logFile,
+    runnerOpt,
+    baseResult,
+    runStartedAt,
+    stampTtlSec: explicitTtlParam = null,
+    envObj = process.env,
+    junitFresh = true,
+    precomputedDigestInfo = null,
+  } = params;
   const hostFingerprint = computeDefaultHostFingerprint();
   const stateFile = resolveStateFilePath(repoDir, opts["state-file"]);
   const stepId =
@@ -2598,24 +3035,39 @@ export async function persistGateStepState(params) {
           .filter(Boolean)
       : [];
   const argv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
-  const digestInfo = computeWorkingTreeDigest({
-    repoDir,
-    stepId,
-    argv,
-    hostFingerprint,
-    inputPaths,
-    excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile, logFile),
-  });
+  const declaredEnvMap = extractDeclaredEnvMap(opts["declared-env"], envObj);
+  const digestInfo =
+    precomputedDigestInfo ??
+    computeWorkingTreeDigest({
+      repoDir,
+      stepId,
+      argv,
+      hostFingerprint,
+      inputPaths,
+      declaredEnv: declaredEnvMap,
+      excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile, logFile),
+    });
+
+  let effectiveStampTtl = explicitTtlParam;
+  if (effectiveStampTtl === null && typeof opts["stamp-ttl-sec"] === "string") {
+    const parsedTtl = parseStrictNumber(opts["stamp-ttl-sec"], { integer: true, min: 1 });
+    if (parsedTtl !== null) {
+      effectiveStampTtl = parsedTtl;
+    }
+  }
+
   const treeRes = runGit(repoDir, ["rev-parse", "HEAD^{tree}"]);
   const treeOid = treeRes.status === 0 ? treeRes.stdout.trim() : null;
   const stepFailedEntries = [];
-  if (!baseResult.ok && typeof opts["junit-file"] === "string") {
+  let parsedFreshJunit = false;
+  if (!baseResult.ok && junitFresh !== false && typeof opts["junit-file"] === "string") {
     const junitPath = isAbsolute(opts["junit-file"])
       ? opts["junit-file"]
       : resolve(repoDir, opts["junit-file"]);
     if (existsSync(junitPath)) {
       try {
         const cases = parseJunitXml(readFileSync(junitPath, "utf8"));
+        parsedFreshJunit = true;
         const runnerName =
           runnerOpt ||
           (baseResult.parser && baseResult.parser !== "auto" && baseResult.parser !== "none"
@@ -2635,12 +3087,12 @@ export async function persistGateStepState(params) {
           }
         }
       } catch {
-        // Unreadable JUnit does not crash state persistence
+        // Unreadable JUnit does not crash state persistence; keep parsedFreshJunit = false
       }
     }
   }
 
-  await withGateStateLock(stateFile, () => {
+  await withGateStateLock(stateFile, (lockCtx) => {
     const state = loadGateState(stateFile, hostFingerprint);
     const nowIso = new Date().toISOString();
     state.hostFingerprint = hostFingerprint;
@@ -2651,7 +3103,7 @@ export async function persistGateStepState(params) {
       status: baseResult.ok ? "pass" : "fail",
       exitCode: baseResult.exitCode,
       durationMs: Math.max(0, Date.now() - runStartedAt),
-      retried: Boolean(opts.retried),
+      retried: Boolean(opts.retried) || Boolean(baseResult.retried),
       stochastic: Boolean(opts.stochastic),
       requestedParser: typeof opts.parser === "string" ? opts.parser : "auto",
       parser: baseResult.parser ?? null,
@@ -2661,12 +3113,16 @@ export async function persistGateStepState(params) {
           ? baseResult.executedTests
           : null,
       cachedAt: nowIso,
-      ttlSeconds: state.ttlSeconds ?? 86400,
+      ttlSeconds: effectiveStampTtl ?? state.ttlSeconds ?? DEFAULT_STAMP_TTL_SEC,
       hostFingerprint,
     };
-    const remainingFailed = state.failedTests.filter((t) => t && t.stepId !== stepId);
-    state.failedTests = [...remainingFailed, ...stepFailedEntries];
-    writeFileAtomic(stateFile, `${JSON.stringify(state, null, 2)}\n`);
+    if (baseResult.ok) {
+      state.failedTests = state.failedTests.filter((t) => t && t.stepId !== stepId);
+    } else if (parsedFreshJunit) {
+      const remainingFailed = state.failedTests.filter((t) => t && t.stepId !== stepId);
+      state.failedTests = [...remainingFailed, ...stepFailedEntries];
+    }
+    lockCtx.writeAtomicFenced(stateFile, `${JSON.stringify(state, null, 2)}\n`);
   });
 
   return { stateFile, stepInputDigest: digestInfo.digest };
@@ -2714,13 +3170,12 @@ export function handleShardPlanMode(opts, ctx) {
   const plan = computeLptShards({ tests, durations, shards: shardsCount, bootSec });
   const payload = { ok: true, exitCode: 0, ...plan };
   if (format === "json") {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      `${cliName} --shard-plan: requested=${plan.requestedShards} effective=${plan.effectiveShards} breakEvenMet=${plan.breakEvenMet} makespan=${plan.makespan}s\n`,
-    );
+    return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, 0);
   }
-  process.exit(0);
+  return flushAndExit(
+    `${cliName} --shard-plan: requested=${plan.requestedShards} effective=${plan.effectiveShards} breakEvenMet=${plan.breakEvenMet} makespan=${plan.makespan}s\n`,
+    0,
+  );
 }
 
 export function handleUpdateDurationsMode(opts, ctx) {
@@ -2779,6 +3234,7 @@ export function handleUpdateDurationsMode(opts, ctx) {
   }
 
   const observed = {};
+  const failedIdsSet = new Set();
   const unreadableFiles = [];
   for (const jf of junitFiles) {
     if (!existsSync(jf)) {
@@ -2789,6 +3245,9 @@ export function handleUpdateDurationsMode(opts, ctx) {
       const cases = parseJunitXml(readFileSync(jf, "utf8"));
       for (const tc of cases) {
         if (tc.status === "skipped") continue;
+        if (tc.status === "fail" || tc.status === "error") {
+          failedIdsSet.add(tc.id);
+        }
         if (tc.timeSec !== null) {
           observed[tc.id] = tc.timeSec;
         }
@@ -2800,20 +3259,21 @@ export function handleUpdateDurationsMode(opts, ctx) {
   if (unreadableFiles.length > 0) {
     const payload = { ok: false, exitCode: 1, unreadableFiles };
     if (format === "json") {
-      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    } else {
-      process.stdout.write(
-        `${cliName} --update-durations: FAIL unreadable JUnit files: ${unreadableFiles.join(", ")}\n`,
-      );
+      return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, 1);
     }
-    process.exit(1);
+    return flushAndExit(
+      `${cliName} --update-durations: FAIL unreadable JUnit files: ${unreadableFiles.join(", ")}\n`,
+      1,
+    );
   }
 
+  const failedIds = [...failedIdsSet].sort();
   const updated = updateDurationEwma({
     existing,
     observed,
     activeTests,
     exitCode: runExitCode,
+    failedTestCount: failedIds.length,
     stalled: Boolean(opts.stalled),
     criticalPressure: Boolean(opts["critical-pressure"]),
     fullRun: Boolean(opts["full-run"]),
@@ -2833,15 +3293,20 @@ export function handleUpdateDurationsMode(opts, ctx) {
       )}\n`,
     );
   }
-  const payload = { ok: true, exitCode: 0, durationsFile: durFile, ...updated };
+  const payload = {
+    ok: true,
+    exitCode: 0,
+    durationsFile: durFile,
+    ...(failedIds.length > 0 ? { failedIds } : {}),
+    ...updated,
+  };
   if (format === "json") {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      `${cliName} --update-durations: updated=${updated.updated} pruned=${updated.prunedKeys.length} file=${durFile}\n`,
-    );
+    return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, 0);
   }
-  process.exit(0);
+  return flushAndExit(
+    `${cliName} --update-durations: updated=${updated.updated} pruned=${updated.prunedKeys.length} file=${durFile}\n`,
+    0,
+  );
 }
 
 export function handleShardJunitsMode(opts, ctx) {
@@ -2865,17 +3330,45 @@ export function handleShardJunitsMode(opts, ctx) {
     .map((p) => p.trim())
     .filter(Boolean)
     .map((p) => (isAbsolute(p) ? p : resolve(repoDir, p)));
-  const check = verifyShardCompleteness({ plannedTests, junitFiles });
+
+  let shardExitCodes = null;
+  if (typeof opts["shard-exit-codes"] === "string") {
+    const rawParts = opts["shard-exit-codes"]
+      .split(",")
+      .map((s) => s.trim())
+      .filter((s) => s.length > 0);
+    if (rawParts.length !== junitFiles.length) {
+      process.stderr.write(
+        `Usage error: --shard-exit-codes count (${rawParts.length}) must match --shard-junits count (${junitFiles.length})\n`,
+      );
+      process.exit(2);
+    }
+    shardExitCodes = [];
+    for (const part of rawParts) {
+      const code = parseStrictNumber(part, { integer: true });
+      if (code === null) {
+        process.stderr.write(`Usage error: invalid integer in --shard-exit-codes: "${part}"\n`);
+        process.exit(2);
+      }
+      shardExitCodes.push(code);
+    }
+  }
+
+  const check = verifyShardCompleteness({
+    plannedTests,
+    junitFiles,
+    shardExitCodes,
+    requireShardExitCodes: !opts["allow-missing-shard-exits"],
+  });
   const exitCode = check.ok ? 0 : 1;
   const payload = { ...check, exitCode };
   if (format === "json") {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      `${cliName} --shard-junits: ${check.ok ? "PASS" : "FAIL"} planned=${check.plannedCount} observed=${check.observedCount} notRun=${check.notRun.length} runTwice=${check.runTwice.length} notSelected=${check.notSelected.length} unreadable=${check.unreadableFiles.length}\n`,
-    );
+    return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, exitCode);
   }
-  process.exit(exitCode);
+  return flushAndExit(
+    `${cliName} --shard-junits: ${check.ok ? "PASS" : "FAIL"} planned=${check.plannedCount} observed=${check.observedCount} failed=${check.failedIds.length} notRun=${check.notRun.length} runTwice=${check.runTwice.length} notSelected=${check.notSelected.length} unreadable=${check.unreadableFiles.length} truncated=${check.truncatedFiles.length} shardExitsVerified=${check.shardExitCodesVerified}\n`,
+    exitCode,
+  );
 }
 
 export function handleResumePlanMode(opts, ctx) {
@@ -2885,6 +3378,8 @@ export function handleResumePlanMode(opts, ctx) {
     regime = null,
     parser: ctxParser = null,
     minTests: ctxMinTests = null,
+    stampTtlSec = null,
+    envObj = process.env,
     format,
     cliName = "gate-resume",
   } = ctx;
@@ -2901,6 +3396,14 @@ export function handleResumePlanMode(opts, ctx) {
     process.stderr.write("Usage error: --min-tests must be a non-negative integer\n");
     process.exit(2);
   }
+  let effectiveTtl = stampTtlSec;
+  if (effectiveTtl === null && typeof opts["stamp-ttl-sec"] === "string") {
+    effectiveTtl = parseStrictNumber(opts["stamp-ttl-sec"], { integer: true, min: 1 });
+    if (effectiveTtl === null) {
+      process.stderr.write("Usage error: --stamp-ttl-sec must be a positive integer\n");
+      process.exit(2);
+    }
+  }
   const hostFingerprint = computeDefaultHostFingerprint();
   const stateFile = resolveStateFilePath(repoDir, opts["state-file"]);
   const state = loadGateState(stateFile, hostFingerprint);
@@ -2910,49 +3413,65 @@ export function handleResumePlanMode(opts, ctx) {
     vitestVersion: opts["vitest-version"] ?? null,
     vitestCachePresent: Boolean(opts["vitest-cache"]),
     playwrightLastFailedFile: opts["last-failed-file"] ?? null,
+    playwrightProject: opts["playwright-project"] ?? null,
     pytestLastFailedFile: opts["pytest-last-failed-file"] ?? null,
     repoDir,
   });
   let stepReuse = null;
   if (typeof opts["step-id"] === "string" && opts["step-id"].trim()) {
     const stepId = opts["step-id"].trim();
-    const inputPaths =
-      typeof opts["step-inputs"] === "string"
-        ? opts["step-inputs"]
-            .split(",")
-            .map((s) => s.trim())
-            .filter(Boolean)
-        : [];
-    let argv;
-    try {
-      argv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
-    } catch (err) {
-      process.stderr.write(`Usage error: ${err.message}\n`);
-      process.exit(2);
-    }
-    const digestInfo = computeWorkingTreeDigest({
-      repoDir,
-      stepId,
-      argv,
-      hostFingerprint,
-      inputPaths,
-      excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile),
-    });
     const existingRecord = state.steps[stepId] ?? null;
-    const reuseCheck = evaluateStepReuse(existingRecord, {
-      inputDigest: digestInfo.digest,
-      hostFingerprint,
-      requestedParser,
-      minTests,
-    });
-    stepReuse = {
-      stepId,
-      reusable: reuseCheck.reusable,
-      reason: reuseCheck.reason,
-      inputDigest: digestInfo.digest,
-      failOpen: digestInfo.failOpen,
-      cachedRecord: existingRecord,
-    };
+    const hasGateCmd = typeof opts.cmd === "string" && opts.cmd.trim().length > 0;
+    if (!hasGateCmd) {
+      stepReuse = {
+        stepId,
+        reusable: false,
+        reason: "missing_gate_cmd",
+        inputDigest: null,
+        failOpen: true,
+        cachedRecord: existingRecord,
+      };
+    } else {
+      const inputPaths =
+        typeof opts["step-inputs"] === "string"
+          ? opts["step-inputs"]
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      let argv;
+      try {
+        argv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
+      } catch (err) {
+        process.stderr.write(`Usage error: ${err.message}\n`);
+        process.exit(2);
+      }
+      const declaredEnvMap = extractDeclaredEnvMap(opts["declared-env"], envObj);
+      const digestInfo = computeWorkingTreeDigest({
+        repoDir,
+        stepId,
+        argv,
+        hostFingerprint,
+        inputPaths,
+        declaredEnv: declaredEnvMap,
+        excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile),
+      });
+      const reuseCheck = evaluateStepReuse(existingRecord, {
+        inputDigest: digestInfo.digest,
+        hostFingerprint,
+        requestedParser,
+        minTests,
+        ttlSeconds: effectiveTtl,
+      });
+      stepReuse = {
+        stepId,
+        reusable: reuseCheck.reusable,
+        reason: reuseCheck.reason,
+        inputDigest: digestInfo.digest,
+        failOpen: digestInfo.failOpen,
+        cachedRecord: existingRecord,
+      };
+    }
   }
   const payload = {
     ok: true,
@@ -2964,13 +3483,12 @@ export function handleResumePlanMode(opts, ctx) {
     stepReuse,
   };
   if (format === "json") {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      `${cliName} --resume-plan: stateFile=${stateFile} failedTests=${stage1Plan.totalFailedTests} plans=${stage1Plan.plans.length}\n`,
-    );
+    return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, 0);
   }
-  process.exit(0);
+  return flushAndExit(
+    `${cliName} --resume-plan: stateFile=${stateFile} failedTests=${stage1Plan.totalFailedTests} plans=${stage1Plan.plans.length}\n`,
+    0,
+  );
 }
 
 function main() {
@@ -2988,6 +3506,8 @@ function main() {
         "state-file": { type: "string" },
         "step-id": { type: "string" },
         "step-inputs": { type: "string" },
+        "declared-env": { type: "string" },
+        "stamp-ttl-sec": { type: "string" },
         cmd: { type: "string" },
         shell: { type: "boolean", default: false },
         parser: { type: "string", default: "auto" },
@@ -2996,6 +3516,7 @@ function main() {
         "vitest-version": { type: "string" },
         "vitest-cache": { type: "boolean", default: false },
         "last-failed-file": { type: "string" },
+        "playwright-project": { type: "string" },
         "pytest-last-failed-file": { type: "string" },
         regime: { type: "string" },
         "max-failures": { type: "string", default: "15" },
@@ -3007,6 +3528,8 @@ function main() {
         "tests-file": { type: "string" },
         "boot-sec": { type: "string", default: "0" },
         "shard-junits": { type: "string" },
+        "shard-exit-codes": { type: "string" },
+        "allow-missing-shard-exits": { type: "boolean", default: false },
         "junit-file": { type: "string" },
         "full-run": { type: "boolean", default: false },
         stalled: { type: "boolean", default: false },
@@ -3025,8 +3548,7 @@ function main() {
 
   const opts = parsed.values;
   if (opts.help) {
-    process.stdout.write(HELP_TEXT);
-    process.exit(0);
+    return flushAndExit(HELP_TEXT, 0);
   }
 
   const format = opts.format;
@@ -3145,13 +3667,12 @@ function main() {
     });
     const payload = { ok: !decision.halt, exitCode: 0, regime, ...decision };
     if (format === "json") {
-      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-    } else {
-      process.stdout.write(
-        `gate-resume --regime ${regime}: halt=${decision.halt} reason=${decision.reason ?? "none"} preserveGreenRecords=${decision.preserveGreenRecords}\n`,
-      );
+      return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, 0);
     }
-    process.exit(0);
+    return flushAndExit(
+      `gate-resume --regime ${regime}: halt=${decision.halt} reason=${decision.reason ?? "none"} preserveGreenRecords=${decision.preserveGreenRecords}\n`,
+      0,
+    );
   }
 
   process.stderr.write(

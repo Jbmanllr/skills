@@ -4,7 +4,7 @@ Use this reference when establishing implementation-blind test oracles (derived 
 
 ## 1. Pack A Implementation-Blind Oracle Protocol
 
-Viewing buggy or candidate implementation code before writing assertions anchors the author to the implementation's mistakes (empirical fault recall drops roughly in half, and bug-confirming assertions surge up to `8.4x`). Separate oracle derivation from implementation inspection:
+Viewing buggy or candidate implementation code before writing assertions anchors the author to the implementation's mistakes: in LLM studies (Zhao et al.), exposing buggy code increases bug-confirming assertions up to `8.4x` relative to fixed code and lowers fault detection by `13%–44%` relative to spec-only baselines (with `>50%` recall loss in code-first agentic loops). Separate oracle derivation from implementation inspection:
 
 1. **Fresh-Context Subagent Path (Preferred):** Spawn a read-only oracle worker in a **fresh context window** containing ONLY:
    - The requirement, issue description, domain glossary, and public type/wire/SQL schema contracts.
@@ -16,10 +16,10 @@ Viewing buggy or candidate implementation code before writing assertions anchors
 ## 2. Anti-Tautology and TOGA Attribution
 
 - **Never derive `expected` from the SUT:** Calling `const expected = sut(args)` or copying the production arithmetic expression into the test makes the test pass by construction on buggy code. Use known-good literals, independent worked examples, or inverse/metamorphic laws.
-- **TOGA Prefix-vs-Assertion Check:** In benchmark replications, `38/57` bug detections fired from uncaught exceptions during test setup/execution rather than from the written assertion. For critical regression tests, verify:
-  1. Running the test against the unfixed code fails on the **explicit assertion** (or intended typed error), not an incidental crash earlier in setup.
-  2. Weakening or removing the explicit assertion turns the buggy run green (proving the assertion does the catching).
-- **Exact failure contracts:** Assert exact HTTP status codes (`401`, `403`, `422`), exact domain error codes, and exact response payload shapes. Replace weak negative checks (`not.toBe(200)`) and wildcards (`expect.anything()`, `toBeDefined()`) because they pass on `500` crashes and corrupted payloads.
+- **TOGA Prefix-vs-Assertion Check:** In benchmark replications, `38/57` bug detections fired from uncaught exceptions during execution rather than from the written assertion. An uncaught crash inside the SUT call itself can remain a valid implicit crash reproducer, whereas an incidental setup crash masks whether the assertion ever exercised the contract. For critical regression tests, verify:
+  1. Running the test against the unfixed code fails on the **explicit assertion** (or intended typed SUT error/crash), not an incidental crash earlier in fixture setup.
+  2. During **prefix ablation** (weakening or removing the explicit assertion to prove it catches the bug), first **hoist any inline SUT call out of the assertion expression** (`const actual = sut(args); expect(actual).toBe(expected)`) so deleting the assertion still executes the SUT; then confirm the buggy run turns green.
+- **Exact failure contracts:** Assert exact HTTP status codes (`401`, `403`, `422`), exact domain error codes, and exact response payload shapes. Replace weak negative checks (`not.toBe(200)`) and wildcards (`expect.anything()`, `toBeDefined()`, `toBeTruthy()`) because they pass on `500` crashes and corrupted payloads.
 
 ## 3. Risk-Shaped Layers (SMURF, Not Fixed Ratios)
 
@@ -37,7 +37,7 @@ Rule of thumb: push pure domain rules and state machines to fast unit seams; kee
 
 Apply doubles strictly in descending order of fidelity:
 
-1. **Real implementation (default):** Real pure modules, real disposable database engine, real HTTP router/serializer, real browser engine for DOM/CSS/sanitization.
+1. **Real implementation (default):** Real pure modules, real disposable database engine, real HTTP router/serializer, real browser engine for browser DOM/CSS/layout/client-side sanitization, and the **actual deployed server execution runtime** for server-side HTML sanitizers (for example, pinned updated `jsdom` for server-side DOMPurify rather than `happy-dom`, paired with real-browser verification whenever consumer rendering is part of the contract).
 2. **Contract-verified fake:** In-memory or local wire fake for an expensive external boundary (payment gateway, LLM provider, object store), backed by contract tests proving the fake matches the real service's error codes, pagination, and edge cases.
 3. **Boundary stub:** Canned deterministic response at an explicit injected port (`Clock`, `IdGenerator`, `HttpTransport`, `Mailer`) passed via dependency injection rather than global monkey-patching.
 4. **Interaction mock (last resort):** Only when the external side effect itself is the contract (for example, proving an outbound webhook was sent once with an idempotency key) and no higher-fidelity fake exists.
@@ -46,7 +46,7 @@ Apply doubles strictly in descending order of fidelity:
 
 - **Assert durable owner state, not call counts:** Verify persisted records, emitted wire payloads, or observable outputs through the public interface rather than asserting internal collaborator call order.
 - **Preserve real side-effect boundaries:** Cooperative mocks hide blocking main-thread I/O, uncaught migration failures, post-commit deadline errors, and missing auth wrappers on server actions. Never mock the module or middleware whose contract you claim to verify.
-- **Stack-specific authoring gotchas:** Delegate language-specific test-authoring rules (async UI flushing, mock autospec enforcement, child-goroutine fatal traps, strict test macros) to the matching stack pack when installed (`stack-typescript`'s `references/testing-and-perf.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`), or inspect the repo's existing boundary tests when absent.
+- **Stack-specific authoring gotchas:** Delegate language- and runtime-specific test-authoring rules (async UI flushing, server sanitizer runtime vs. browser mode, disposable Postgres pooling, mock autospec enforcement, child-goroutine fatal traps, strict test macros, native ABI/sanitizers) to the matching stack pack when installed (`stack-typescript`'s `references/testing-and-perf.md`, `stack-web-ui`'s `references/testing-and-perf.md`, `stack-postgres-data`'s `references/testing-and-perf.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`, `stack-c-cpp`'s `references/testing-and-perf.md`), or inspect the repo's existing boundary tests when absent.
 
 ## 5. Feature and Side-Effect Inventory Matrix
 

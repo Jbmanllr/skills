@@ -24,6 +24,11 @@ const GATE_RESUME = resolve(REPO_ROOT, "skills/harness-gating/scripts/gate-resum
 const HARNESS_GATE_URL = pathToFileURL(HARNESS_GATE).href;
 const GATE_RESUME_URL = pathToFileURL(GATE_RESUME).href;
 
+function slotTmpNamespace(baseTmp) {
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  return join(baseTmp, `harness-gate-${uid}`);
+}
+
 function withTempDir(prefix, fn) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   try {
@@ -754,12 +759,31 @@ test("harness-gate detects tampered core.hooksPath=/dev/null or missing dir (exi
 
 test("harness-gate enforces FreshBrew coverage floor on lcov.info and coverage-summary.json (exit 8)", () => {
   withTempDir("hg-cov-", (dir) => {
-    const okTest = join(dir, "ok.test.mjs");
-    writeFileSync(okTest, `import test from "node:test";\ntest("ok", () => {});\n`, "utf8");
-
     const lcovFile = join(dir, "lcov.info");
-    // 80 / 100 = 80.0%
-    writeFileSync(lcovFile, `TN:\nSF:src/a.js\nLF:100\nLH:80\nend_of_record\n`, "utf8");
+    const summaryFile = join(dir, "coverage-summary.json");
+    // Write coverage report during wrapped command execution (stale pre-existing coverage files are rejected).
+    const lcovRunner = join(dir, "run-lcov.mjs");
+    writeFileSync(
+      lcovRunner,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(lcovFile)}, "TN:\\nSF:src/a.js\\nLF:100\\nLH:80\\nend_of_record\\n", "utf8");
+console.log("# tests 1");
+console.log("# pass 1");
+console.log("# fail 0");
+`,
+      "utf8",
+    );
+    const summaryRunner = join(dir, "run-summary.mjs");
+    writeFileSync(
+      summaryRunner,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(summaryFile)}, JSON.stringify({ total: { lines: { total: 100, covered: 86, pct: 86.0 } } }), "utf8");
+console.log("# tests 1");
+console.log("# pass 1");
+console.log("# fail 0");
+`,
+      "utf8",
+    );
 
     const lcovFail = runNodeScript(HARNESS_GATE, [
       "--repo",
@@ -767,7 +791,7 @@ test("harness-gate enforces FreshBrew coverage floor on lcov.info and coverage-s
       "--log-dir",
       join(dir, "logs"),
       "--cmd",
-      `"${process.execPath}" --test "${okTest}"`,
+      `"${process.execPath}" "${lcovRunner}"`,
       "--baseline-coverage",
       "85.0",
       "--coverage-file",
@@ -788,7 +812,7 @@ test("harness-gate enforces FreshBrew coverage floor on lcov.info and coverage-s
       "--log-dir",
       join(dir, "logs"),
       "--cmd",
-      `"${process.execPath}" --test "${okTest}"`,
+      `"${process.execPath}" "${lcovRunner}"`,
       "--baseline-coverage",
       "82.0",
       "--coverage-file",
@@ -800,19 +824,13 @@ test("harness-gate enforces FreshBrew coverage floor on lcov.info and coverage-s
     ]);
     assert.equal(lcovPass.status, 0, lcovPass.stdout + lcovPass.stderr);
 
-    const summaryFile = join(dir, "coverage-summary.json");
-    writeFileSync(
-      summaryFile,
-      JSON.stringify({ total: { lines: { total: 100, covered: 86, pct: 86.0 } } }),
-      "utf8",
-    );
     const summaryFail = runNodeScript(HARNESS_GATE, [
       "--repo",
       dir,
       "--log-dir",
       join(dir, "logs"),
       "--cmd",
-      `"${process.execPath}" --test "${okTest}"`,
+      `"${process.execPath}" "${summaryRunner}"`,
       "--baseline-coverage",
       "90.0",
       "--coverage-file",
@@ -886,8 +904,9 @@ test("harness-gate heavy-slot handles contention (exit 75), stale-PID recovery (
     const okTest = join(dir, "ok.test.mjs");
     writeFileSync(okTest, `import test from "node:test";\ntest("ok", () => {});\n`, "utf8");
 
-    // 1. Live lock held by current PID -> exit 75
-    const busyLockDir = join(fakeTmp, "harness-gate-slot-busy.lock");
+    // 1. Live lock held by current PID -> exit 75 (heavy-slot locks live under UID-namespaced tmpdir)
+    const slotBase = slotTmpNamespace(fakeTmp);
+    const busyLockDir = join(slotBase, "harness-gate-slot-busy.lock");
     mkdirSync(busyLockDir, { recursive: true });
     writeFileSync(
       join(busyLockDir, "owner.json"),
@@ -922,7 +941,7 @@ test("harness-gate heavy-slot handles contention (exit 75), stale-PID recovery (
     const exitedChild = spawnSync(process.execPath, ["-e", "process.exit(0)"]);
     const deadPid = exitedChild.pid;
     assert.ok(deadPid && deadPid > 0);
-    const staleLockDir = join(fakeTmp, "harness-gate-slot-stale.lock");
+    const staleLockDir = join(slotBase, "harness-gate-slot-stale.lock");
     mkdirSync(staleLockDir, { recursive: true });
     writeFileSync(
       join(staleLockDir, "owner.json"),
@@ -1450,7 +1469,8 @@ test("harness-gate heavy-slot reclaims stale lock atomically under concurrent co
     });
     assert.ok(holderProc.pid && holderProc.pid > 0);
     const slotName = "stale-race";
-    const lockDir = join(fakeTmp, `harness-gate-slot-${slotName}.lock`);
+    const slotBase = slotTmpNamespace(fakeTmp);
+    const lockDir = join(slotBase, `harness-gate-slot-${slotName}.lock`);
     mkdirSync(lockDir, { recursive: true });
     writeFileSync(
       join(lockDir, "owner.json"),
@@ -1517,7 +1537,7 @@ console.log("# pass 1");
     }
     assert.equal(reclaimCount, 1, `Expected exactly 1 atomic stale-lock reclaimer, got ${reclaimCount}`);
     assert.equal(existsSync(lockDir), false, "Lock directory must be cleaned up after all workers exit");
-    const leftovers = readdirSync(fakeTmp).filter((name) => name.includes(".reclaim-"));
+    const leftovers = readdirSync(slotBase).filter((name) => name.includes(".reclaim-"));
     assert.deepEqual(leftovers, [], "No temporary .reclaim-* directories may remain");
   } finally {
     if (holderProc && holderProc.pid) {
@@ -1541,7 +1561,7 @@ test("harness-gate heavy-slot terminates child process group before releasing lo
     mkdirSync(logDir, { recursive: true });
 
     const runSignalCase = async ({ slotName, ignoreSigterm }) => {
-      const lockDir = join(fakeTmp, `harness-gate-slot-${slotName}.lock`);
+      const lockDir = join(slotTmpNamespace(fakeTmp), `harness-gate-slot-${slotName}.lock`);
       const pidsFile = join(dir, `${slotName}-pids.json`);
       const signalSeenFile = join(dir, `${slotName}-sigterm-seen.json`);
       const childScript = join(dir, `${slotName}-child.mjs`);
@@ -1734,7 +1754,7 @@ setTimeout(() => {}, 30_000);
     // Also verify SIGINT + --heavy-slot + --drain-ms 200 exits 130 and releases lock after child termination
     const fakeTmp = join(dir, "slot-tmp");
     mkdirSync(fakeTmp, { recursive: true });
-    const lockDir = join(fakeTmp, "harness-gate-slot-sigint-slot.lock");
+    const lockDir = join(slotTmpNamespace(fakeTmp), "harness-gate-slot-sigint-slot.lock");
     const pidsFile = join(dir, "sigint-slot-pids.json");
     const childScript = join(dir, "sigint-slot-child.mjs");
     writeFileSync(
@@ -1812,7 +1832,7 @@ test("harness-gate kills SIGTERM-trapping grandchild after fast-exiting parent c
     mkdirSync(logDir, { recursive: true });
 
     const slotName = "orphan-gc";
-    const lockDir = join(fakeTmp, `harness-gate-slot-${slotName}.lock`);
+    const lockDir = join(slotTmpNamespace(fakeTmp), `harness-gate-slot-${slotName}.lock`);
     const pidsFile = join(dir, "pids.json");
     const gcReadyFile = join(dir, "gc-ready");
     const gcScript = join(dir, "grandchild.mjs");
@@ -2442,10 +2462,11 @@ test("buildStage1Plan generates safe failed-first commands for all 7 runners (RE
       { runner: "go", packageName: "./pkg/vat", name: "TestVat/sub/nested+1", testId: "./pkg/vat::TestVat/sub/nested+1" },
     ],
   });
+  // Go Stage 1 commands include -json for structured execution parsing
   assert.deepEqual(goPlan.plans[0].commands, [
-    ["go", "test", "-count=1", "-failfast", "./pkg/vat", "-run", "^(TestTopA|TestTopB)$"],
-    ["go", "test", "-count=1", "-failfast", "./pkg/vat", "-run", "^TestVat$/^half_up$"],
-    ["go", "test", "-count=1", "-failfast", "./pkg/vat", "-run", "^TestVat$/^sub$/^nested\\+1$"],
+    ["go", "test", "-json", "-count=1", "-failfast", "./pkg/vat", "-run", "^(TestTopA|TestTopB)$"],
+    ["go", "test", "-json", "-count=1", "-failfast", "./pkg/vat", "-run", "^TestVat$/^half_up$"],
+    ["go", "test", "-json", "-count=1", "-failfast", "./pkg/vat", "-run", "^TestVat$/^sub$/^nested\\+1$"],
   ]);
 
   // 7. xcodebuild -> Target/Class/Method, suite fallback on parameterized @Test args/parens, minExpectedTests
@@ -2551,11 +2572,16 @@ test("buildStage1Plan and JUnit round-trip fix nextest comma escape, xcodebuild 
     ]);
 
     // End-to-end JUnit -> exec -> --resume-plan round-trip for pytest & jest without file attr
+    // (JUnit XML is emitted during wrapped command execution because stale pre-existing JUnit files are rejected.)
     const stateFile = join(dir, ".gate-state.json");
     const pytestJunit = join(dir, "pytest.xml");
+    const pyFailScript = join(dir, "py-fail.mjs");
     writeFileSync(
-      pytestJunit,
-      `<testsuite><testcase classname="tests.test_auth" name="test_login"><failure message="bad">err</failure></testcase></testsuite>`,
+      pyFailScript,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(pytestJunit)}, '<testsuite><testcase classname="tests.test_auth" name="test_login"><failure message="bad">err</failure></testcase></testsuite>', "utf8");
+process.exit(1);
+`,
       "utf8",
     );
     const pyExec = runNodeScript(HARNESS_GATE, [
@@ -2576,7 +2602,7 @@ test("buildStage1Plan and JUnit round-trip fix nextest comma escape, xcodebuild 
       "--min-tests",
       "0",
       "--cmd",
-      `"${process.execPath}" -e "process.exit(1)"`,
+      `"${process.execPath}" "${pyFailScript}"`,
       "--format",
       "json",
     ]);
@@ -2588,9 +2614,13 @@ test("buildStage1Plan and JUnit round-trip fix nextest comma escape, xcodebuild 
 
     const jestJunit = join(dir, "jest.xml");
     const jestState = join(dir, ".gate-state-jest.json");
+    const jestFailScript = join(dir, "jest-fail.mjs");
     writeFileSync(
-      jestJunit,
-      `<testsuite><testcase classname="MathSuite" name="adds numbers"><failure message="bad">err</failure></testcase></testsuite>`,
+      jestFailScript,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(jestJunit)}, '<testsuite><testcase classname="MathSuite" name="adds numbers"><failure message="bad">err</failure></testcase></testsuite>', "utf8");
+process.exit(1);
+`,
       "utf8",
     );
     const jestExec = runNodeScript(HARNESS_GATE, [
@@ -2611,7 +2641,7 @@ test("buildStage1Plan and JUnit round-trip fix nextest comma escape, xcodebuild 
       "--min-tests",
       "0",
       "--cmd",
-      `"${process.execPath}" -e "process.exit(1)"`,
+      `"${process.execPath}" "${jestFailScript}"`,
       "--format",
       "json",
     ]);
@@ -3385,12 +3415,14 @@ test("verifyShardCompleteness verifies exact planned==union(junits), catches gap
     assert.equal(planJson.effectiveShards, 2);
     assert.equal(planJson.breakEvenMet, true);
 
-    // Verify exact shards CLI -> exit 0
+    // Verify exact shards CLI -> exit 0 (CLI --shard-junits requires all-zero --shard-exit-codes)
     const verifyOk = runNodeScript(HARNESS_GATE, [
       "--tests-file",
       testsFile,
       "--shard-junits",
       `${j1},${j2}`,
+      "--shard-exit-codes",
+      "0,0",
       "--format",
       "json",
     ]);
@@ -3501,16 +3533,30 @@ test("JUnit parser ignores CDATA/system-out/comments, unescapes XML entities, an
 `,
       "utf8",
     );
+    // trickyXml includes a real <failure> (pkg::real_fail), so ok is false with failedIds=["pkg::real_fail"],
+    // while completeness sets (notRun, runTwice, notSelected, unreadableFiles) are empty.
     const trickyCheck = verifyShardCompleteness({
       plannedTests: ['pkg::checks <a> & "b" \'c\'', "pkg::real_fail"],
       junitFiles: [trickyXml],
     });
-    assert.equal(trickyCheck.ok, true, JSON.stringify(trickyCheck));
+    assert.equal(trickyCheck.ok, false, JSON.stringify(trickyCheck));
+    assert.deepEqual(trickyCheck.failedIds, ["pkg::real_fail"]);
     assert.deepEqual(trickyCheck.notRun, []);
     assert.deepEqual(trickyCheck.notSelected, []);
 
     // Verify exec mode --junit-file does NOT record passing test with <system-out><![CDATA[<failure/>]]></system-out> as failed!
+    // Emit trickyXml fresh during the wrapped command so stale-JUnit protection accepts it.
     const stateFile = join(dir, ".gate-state.json");
+    const trickyFreshXml = join(dir, "tricky-fresh.xml");
+    const trickyFailScript = join(dir, "tricky-fail.mjs");
+    writeFileSync(
+      trickyFailScript,
+      `import { copyFileSync } from "node:fs";
+copyFileSync(${JSON.stringify(trickyXml)}, ${JSON.stringify(trickyFreshXml)});
+process.exit(1);
+`,
+      "utf8",
+    );
     const execFail = runNodeScript(HARNESS_GATE, [
       "--repo",
       dir,
@@ -3523,13 +3569,13 @@ test("JUnit parser ignores CDATA/system-out/comments, unescapes XML entities, an
       "--runner",
       "vitest",
       "--junit-file",
-      trickyXml,
+      trickyFreshXml,
       "--parser",
       "none",
       "--min-tests",
       "0",
       "--cmd",
-      `"${process.execPath}" -e "process.exit(1)"`,
+      `"${process.execPath}" "${trickyFailScript}"`,
       "--format",
       "json",
     ]);
@@ -4439,17 +4485,19 @@ test("parseGoTests handles mixed multi-package [no test files], go test -json te
       },
     ],
   });
+  // Go Stage 1 commands include -json for structured execution parsing
   assert.deepEqual(goEscPlan.plans[0].commands, [
     [
       "go",
       "test",
+      "-json",
       "-count=1",
       "-failfast",
       "./pkg/price",
       "-run",
       "^TestFormat$/^price_\\(USD\\)_\\[a\\|b\\]_\\+\\$1\\.00$",
     ],
-    ["go", "test", "-count=1", "-failfast", "./pkg/price", "-run", "^TestSlash$/^nested$"],
+    ["go", "test", "-json", "-count=1", "-failfast", "./pkg/price", "-run", "^TestSlash$/^nested$"],
   ]);
 });
 

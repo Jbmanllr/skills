@@ -10,25 +10,25 @@ Use this reference when designing automated CI accessibility, visual baseline, a
 
 ## 2. Cross-Platform Automated CI Oracles Beyond Scanners
 
-Automated accessibility rule engines detect roughly `30%–57%` of distinct WCAG barriers — `0` automated scanner findings NEVER certifies WCAG 2.2 AA compliance alone. Pair rule scans with behavioral CI oracles across Web and native mobile:
+Automated accessibility rule engines detect roughly `20%–32%` of distinct WCAG 2.1 A/AA criteria (Deque's `57.38%` figure is raw issue volume, not distinct WCAG 2.2 criteria) — `0` automated scanner findings NEVER certifies WCAG 2.2 AA compliance alone. Pair rule scans with behavioral CI oracles across Web and native mobile:
 
 1. **Keyboard / switch traversal and focus contract:**
    - Every interactive control is reachable and activatable via keyboard (`Tab`, `Shift+Tab`, `Enter`, `Space`, `Escape`) or platform switch control — no pointer-only handlers on non-interactive elements.
-   - **Modal dialogs/sheets** move focus inside and trap focus while open; **nonmodal popovers/menus** do not trap focus and dismiss cleanly on `Escape`, outside click, or focus-out. On dismissal of any overlay, restore focus to the triggering control (or to the surviving neighbor when the action deletes the trigger) and assert `document.body` is not left with residual CSS `pointer-events: none` (`Radix #1241`), `inert`, `aria-hidden="true"`, or stuck scroll-lock.
+   - **Modal dialogs/sheets** move focus inside and trap focus while open; **nonmodal popovers/menus** do not trap focus and dismiss cleanly on `Escape`, outside click, or focus-out. On dismissal of any overlay, restore focus to the triggering control (or to the surviving neighbor when the action deletes the trigger, or into a **newly added row/item** when an insertion workflow intentionally moves focus to the created entry). Assert `document.body` is not left with residual CSS `pointer-events: none` (`Radix #1241`), `inert`, `aria-hidden="true"`, or stuck scroll-lock when closing the **outermost** modal (for nested inner modals, the outer modal's lock MUST persist until the outermost modal closes).
    - Verify visible focus indicators remain non-obscured by sticky headers, footers, or floating bars.
-2. **Accessible roles, names, and programmatic errors:**
-   - Assert semantic role and computed accessible name/label (web ARIA or native iOS/Android accessibility labels, traits, and hints) rather than brittle internal selectors or test IDs alone.
+2. **Accessible roles, names, intermediate states, and programmatic errors:**
+   - Assert semantic role, computed accessible name/label (web ARIA or native iOS/Android accessibility labels, traits, and hints), and **intermediate toggle states** (`aria-pressed`, `aria-expanded`, `aria-checked`, `aria-selected`) across interactions rather than brittle internal selectors or test IDs alone.
    - Bind form validation errors programmatically to their inputs and announce dynamic status updates cleanly without stealing focus unexpectedly.
-3. **Interactive states, themes, and target sizes:**
+3. **Interactive states, themes, and WCAG 2.2 SC 2.5.8 target sizes:**
    - Run contrast and structure checks across **both light and dark themes** and across interactive states (open overlays, validation errors, empty/loading views) after animations and async data settle — never only on static initial loads.
-   - Enforce minimum touch/pointer target sizes (`>= 24x24` CSS px on web; platform touch minimums on iOS/Android) on compact controls.
+   - Enforce WCAG 2.2 SC 2.5.8 minimum target sizes (`>= 24x24` CSS px on web; platform touch minimums on iOS/Android) on compact controls, honoring only the five normative SC 2.5.8 exceptions: **Spacing** (undersized targets positioned so 24px-diameter circles centered on each do not intersect another target or circle), **Inline** (within a sentence/text block), **Equivalent** (compliant alternative control on the same page), **User Agent Control** (unmodified browser defaults), and **Essential** (presentation is legally or functionally essential).
 4. **Irreducible human assistive-tech check:** Real screen-reader ergonomics (VoiceOver, TalkBack, NVDA, JAWS), reading-order nuance, and cognitive clarity remain `UNVERIFIED_RUNTIME` until verified with real assistive technology; record that boundary explicitly instead of claiming full conformance from headless runs.
 
 ## 3. Dynamic Text Scaling, Viewport Overflow, and RTL / Locale Oracles
 
 Layout defects hide at default desktop English viewports and break under localization or accessibility scaling:
 
-- **No horizontal overflow or clipping under scaling:** Assert zero unintended horizontal overflow (`scrollWidth <= clientWidth` on web; zero clipped controls on native) across narrow mobile viewports (`320px`/`375px`), desktop (`1024x768`), `200%` text zoom / `400%` reflow, and iOS Dynamic Type / Android large font scales.
+- **No horizontal overflow or clipping under scaling (WCAG 2.2 SC 1.4.10 Reflow):** Assert zero unintended 2D scrolling (`scrollWidth <= clientWidth` on vertically scrolling web views at `320 CSS px` width, and `scrollHeight <= clientHeight` on horizontally scrolling views at `256 CSS px` height; zero clipped controls on native) across narrow mobile viewports (`320px`/`375px`), desktop (`1024x768`), `200%` text zoom / `400%` reflow, and iOS Dynamic Type / Android large font scales. Apply the SC 1.4.10 **essential-2D-layout exemption** strictly to content requiring two-dimensional layout for usage or meaning (data tables, maps, diagrams, toolbars, games).
 - **RTL mirroring and locale isolation:** Run an explicit right-to-left (`dir="rtl"`, Arabic/Hebrew) plan without leaking default `en`/`US` locale overrides into the RTL runner. Verify logical spacing, directional icons, and bidirectional number/currency formatting.
 - **Deterministic locale and timezone:** Pin viewport, locale, timezone (`UTC`), and reduced-motion preferences in test setup so assertions never drift across laptops and CI runners.
 
@@ -50,5 +50,5 @@ Tag each end-to-end journey guarding a core user capability with a stable identi
 
 ## 6. Delegation and Standalone Fallback
 
-- For Web/CSS/ARIA/Playwright WCAG 2.2 AA rules and rendering specifics load `stack-web-ui`'s `references/a11y-rendering.md`, for real-browser harnesses load `harness-gating`'s `references/real-browser-harnesses.md`, and for live post-build unscripted probes load `exploratory-qa`'s `references/telemetry-a11y-security-probes.md` if installed.
-- *Standalone fallback:* execute UI tests in a real browser engine or native simulator (avoiding synthetic DOM shims for layout, focus, or sanitization), pair automated accessibility rule scans with explicit keyboard/focus and scaling/RTL assertions, and record real screen-reader verification as `UNVERIFIED_RUNTIME`.
+- For Web/CSS/ARIA/Playwright WCAG 2.2 AA rules and rendering specifics load `stack-web-ui`'s `references/a11y-rendering.md`, for real-browser component/E2E testing load `stack-web-ui`'s `references/testing-and-perf.md`, for real-browser harnesses load `harness-gating`'s `references/real-browser-harnesses.md`, and for live post-build unscripted probes load `exploratory-qa`'s `references/telemetry-a11y-security-probes.md` if installed.
+- *Standalone fallback:* execute UI tests in a real browser engine or native simulator (avoiding synthetic DOM shims for layout, focus, or client-side sanitization), pair automated accessibility rule scans with explicit keyboard/focus and scaling/RTL assertions, and record real screen-reader verification as `UNVERIFIED_RUNTIME`.

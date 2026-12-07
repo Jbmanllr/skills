@@ -7,7 +7,7 @@ When the `diagnosing-bugs` skill is installed, load it first for deep root-cause
 Every failing observation tests a bundle: `(H ∧ A ∧ M) => P`, where `H` is the suspected defect hypothesis, `A` are auxiliary environment/data assumptions, and `M` is the measurement/test harness. A failing prediction can falsify `A` or `M` instead of `H` — never jump straight to leaf-patching production code on the first plausible guess.
 
 1. **Establish a deterministic RED loop first:** Run the exact failing command and capture raw stdout, stderr, and exit code before forming a theory.
-2. **Prove pre-existing vs. introduced (`merge-base` check):** Never dismiss a failure as "pre-existing" from memory. Reproduce the exact command on `merge-base` (or clean baseline commit) before attributing origin.
+2. **Prove pre-existing vs. introduced (`merge-base` & `git bisect run`):** Never dismiss a failure as "pre-existing" from memory. Reproduce the exact command on `merge-base` (or clean baseline commit). When bisecting a regression with `git bisect run`, verify **monotonicity** first (clean good base, failing bad head, non-flaky predicate), return exit **`125`** to skip unbuildable or untriable commits, and ensure the script never emits exit **`> 127`** (which aborts `git bisect run` immediately).
 3. **List at least two rival hypotheses (`H1`, `H2`, ...):** Competing-hypothesis framing prevents confirmation bias and leaf-patching (patching symptoms at one call site while the shared root cause remains broken).
 
 ## 2. Hypothesis -> Falsifier Loop
@@ -20,25 +20,27 @@ For each active hypothesis `H_i`, state **before running any experiment**:
 
 Stop guessing when a probe refutes `H_i`: record the refuting evidence, prune `H_i`, and refine the remaining hypotheses. Keep temporary diagnostic probes cleanly tagged (or outside committed files) and remove them before finalizing the fix.
 
-## 3. Delta Debugging (Minimal Reproducer)
+## 3. Delta Debugging (`ddmin` / `HDD*`) to Minimal Reproducer
 
-Once the bug reproduces reliably, shrink the failing input, fixture, or test sequence using binary-split **Delta Debugging (`ddmin`)** before fixing:
+Once the bug reproduces reliably, shrink the failing input, fixture, or test sequence using **3-valued Delta Debugging** (`PASS` / `FAIL` / `UNRESOLVED`) before fixing:
 
-1. Split the failing input/steps in half; test each half independently.
-2. If either half still reproduces the exact same failure signature, discard the other half and repeat.
-3. If neither half reproduces alone, split into smaller subsets (`n = 4, 8, ...`) and test complements (removing one subset at a time) until removing *any* remaining piece makes the failure disappear.
-4. Confirm the minimized reproducer is **1-minimal** and preserves the original root cause (verify the stack trace, error code, or wrong output matches the full bug — not a newly introduced syntax or fixture error).
+1. **Classify outcomes strictly (`PASS` / `FAIL` / `UNRESOLVED`):** Treat a candidate as `FAIL` ONLY when it reproduces the **exact target failure signature** (same error type, stack/location, or wrong output). Classify malformed/unbuildable candidates or unrelated crashes as **`UNRESOLVED`** (discarding them rather than treating them as `PASS` or `FAIL`).
+2. **Apply `ddmin` (or `HDD*` for hierarchical inputs):** Split into `n` subsets (starting at `n = 2`). First test each subset (`ddmin` reduces to subset and resets `n = 2` on `FAIL`); if no subset fails, test complements and on complement `FAIL` reduce to that complement with `n = max(n - 1, 2)`; otherwise double granularity (`min(2n, |c|)`) until `1-minimal`. For structured syntax trees (ASTs, JSON, SQL, HTML), prefer hierarchical reduction (`HDD*`) over raw line splitting to minimize `UNRESOLVED` probes.
+3. **Separate 1-minimality from causal identity:** `1-minimality` proves only that removing any single remaining element stops triggering `FAIL` — it does **not** prove the reduced witness shares the original root cause if the failure predicate was too loose. Confirm the minimized reproducer preserves the exact root-cause signature of the unreduced failure.
 
 ## 4. Handling Order-Dependent or Timing Failures
 
 Before assuming a failure is random or adding sleeps/retries:
 
-- **Isolated vs. suite-order check:** Run the failing test alone vs. after its predecessor file; if it passes alone and fails in-suite, hunt for leaked global state, shared DB rows, uncleared module singletons, or unawaited timers.
+- **Bidirectional isolated vs. suite-order check:**
+  - **Passes alone / fails in-suite:** Hunt for leaked global state, shared DB rows, uncleared module singletons, or unawaited timers left behind by an earlier test.
+  - **Fails alone / passes in-suite:** Hunt for hidden dependence on initialization, seeded fixtures, environment variables, or caches populated as a side effect of an earlier test (make the test self-contained).
 - **Contention replay:** Run the minimal reproducer under deterministic scheduling or parallel worker load (`N` repeated runs) to expose races. For quarantine policy, retry caps (`retries = 0`), and host admission, load `harness-gating`'s `references/flakiness-and-ratchets.md` if installed (otherwise never mask a flake with unconditional retries or fixed `sleep` calls).
 
-## 5. Promote Reproducer to Permanent RED Test
+## 5. Promote Reproducer to Permanent RED Test & Post-Fix Falsification
 
 1. Translate the 1-minimal reproducer into a focused regression test at the **owning public seam** (with independent expected values derived from the specification, not from the buggy code).
 2. Run the test and confirm **RED** on the exact defect assertion (verify TOGA attribution — the assertion fails, not an unrelated setup crash).
 3. Implement the smallest root-cause fix (never a leaf patch hiding the symptom), confirm **GREEN**, and verify a temporary revert of the fix turns the new test **RED** again.
-4. Run `node scripts/weak-assert-scan.mjs --files <regression-test-file> --format json` and confirm `0` findings.
+4. **DBGBENCH post-fix falsification gate:** Do not stop once the minimized test passes — replay the **original unreduced failing witness** AND test **symmetric/sibling edge cases** (adjacent boundaries, dual inputs, alternate callers of the same defect class) to prove the root cause rather than only the shrunk witness is fixed.
+5. Run `node <skill-dir>/scripts/weak-assert-scan.mjs --files <regression-test-file> --format json` and require **exit `0`** (`0` blocking findings; review any advisory heuristics manually).

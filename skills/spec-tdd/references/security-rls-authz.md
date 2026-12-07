@@ -4,13 +4,15 @@ Use this reference when designing deterministic automated CI specs for multi-ten
 
 ## 1. Engine-Agnostic Multi-Tenant Non-Superuser Isolation Oracles
 
-Row-Level Security (RLS) or tenant-isolation tests executed as a database superuser or privileged bypass role pass vacuously. Always execute tenant-isolation specs through a dedicated **non-superuser, non-bypass application role** across two seeded tenants (`tenant_a`, `tenant_b`) plus an unauthenticated/unset session context:
+Row-Level Security (RLS) or tenant-isolation tests executed as a database superuser, bypass role, or table owner (without `FORCE ROW LEVEL SECURITY`) pass vacuously. Always execute tenant-isolation specs through a dedicated effective serving role that is **non-superuser, non-bypass (`NOBYPASSRLS`), AND non-owner** (or explicitly verify `FORCE ROW LEVEL SECURITY` on every protected table) across two seeded tenants (`tenant_a`, `tenant_b`) plus an unauthenticated/unset session context:
 
+- **Positive same-tenant CRUD controls (mandatory anti-deny-all guard):** Prove that while scoped to `tenant_a`, every promised same-tenant operation (`SELECT`, `INSERT`, `UPDATE`, `DELETE` on `tenant_a` rows) succeeds and persists the expected durable state — preventing a broken deny-all policy from making every negative cross-tenant test pass vacuously.
 - **Cross-tenant `SELECT`:** Scoped to `tenant_a`, queries return `tenant_a` rows and zero `tenant_b` rows without relying solely on application `WHERE` clauses.
 - **Cross-tenant `INSERT`:** Inserting a row carrying `tenant_b`'s tenant ID while scoped to `tenant_a` fails with a policy violation error.
 - **Cross-tenant `UPDATE`:** Updating a `tenant_b` row affects `0` rows, and attempting to rewrite `tenant_id` from `tenant_a` to `tenant_b` fails.
 - **Cross-tenant `DELETE`:** Deleting a `tenant_b` row by primary key affects `0` rows and leaves `tenant_b`'s record intact.
 - **Missing or empty tenant context:** Leaving the session tenant context unset or empty returns `0` rows and denies writes (fail-closed, never leaking all rows or falling back to a default tenant).
+- **Dirty-session baseline & savepoint-rollback tenant binding:** Start tests from a **dirty pooled session** (pre-populated with a prior session-level tenant setting) and assert the next transaction-scoped request overrides or clears it cleanly without leaking the previous tenant. Also establish tenant binding inside a transaction with a **`SAVEPOINT`**, trigger an error and `ROLLBACK TO SAVEPOINT`, and assert tenant scope does not revert to a prior tenant or bypass isolation.
 - **Derived views and elevated helpers:** Views, aggregates, and elevated helper functions enforce explicit schema resolution and tenant boundaries without cross-tenant data or error side channels.
 - **Connection-pool isolation:** Reusing a pooled connection across sequential `tenant_a` and `tenant_b` requests (with transaction-scoped tenant context rather than sticky session state) never bleeds `tenant_a`'s context into `tenant_b`.
 
@@ -45,4 +47,4 @@ Opaque binary test blobs can hide backdoors or malicious payloads inside test su
 
 - For the canonical PostgreSQL RLS & Catalog Matrix load `stack-postgres-data`'s `references/migrations-rls.md`, for PostgreSQL connection pooling and driver TLS verification load its `references/testing-and-perf.md`, and for disposable database harnesses load `harness-gating`'s `references/db-isolation-teardown.md` if installed.
 - For live post-build unscripted security and authorization runtime probes, load `exploratory-qa`'s `references/telemetry-a11y-security-probes.md` if installed.
-- *Standalone fallback:* execute multi-tenant isolation, authz, and negative TLS specs against a real disposable database engine using a non-privileged role and assert exact status/error codes on every negative matrix cell.
+- *Standalone fallback:* execute multi-tenant isolation, positive same-tenant write controls, dirty-session/savepoint checks, authz, and negative TLS specs against a real disposable database engine using a non-superuser, non-bypass, non-owner role and assert exact status/error codes on every matrix cell.

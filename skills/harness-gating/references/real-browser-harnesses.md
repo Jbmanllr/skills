@@ -34,19 +34,25 @@ Eliminate host-dependent flake sources at harness initialization:
 - Configure strict fail-closed handling for unexpected traffic (`onUnhandledFrame: "error"` in MSW 3, or `onUnhandledRequest: "error"` in MSW 2) so tests cannot silently reach live external hosts.
 - Reset per-test request overrides in an `afterEach` hook (`resetHandlers`) so a failure-injection stub in one test never leaks into subsequent tests.
 
-## 5. Lightpanda `1.0.7` Fast Functional Smoke Tier (`CAP-14v2`)
+## 5. Lightpanda `1.0.7` Optional Fast Smoke Pilot
 
-Use Lightpanda `1.0.7` strictly as an optional fast functional smoke tier (`*.smoke.spec.ts`) for pre-push or fast PR feedback while keeping **Playwright/Chromium as the mandatory full baseline**:
+Use Lightpanda `1.0.7` strictly as a **measured optional fast smoke pilot** (`*.smoke.spec.ts`) for pre-push or fast PR feedback while keeping **Playwright/Chromium as the mandatory full baseline**:
 
+- **Paired measurement before promotion (no benchmark extrapolation):** Never assume multi-process static crawler benchmarks apply to Playwright Test smoke suites. Before promoting any flow into the optional Lightpanda smoke pilot, run a paired Chromium vs. Lightpanda comparison on the repository's own smoke flows and verify (1) wall-clock timing, (2) peak RAM, and (3) identical pass/fail state assertions (including one seeded regression that fails red on both).
 - **AGPL-3.0, telemetry, and OS guardrails:** Run Lightpanda strictly as an **external dev/CI test binary** — never bundle it into shipped products or skills, and never expose a modified instance as a network service without AGPL-3.0 source compliance. Export `LIGHTPANDA_DISABLE_TELEMETRY=true`. Supported hosts: Linux with glibc `>= 2.35` (`x64`) / `>= 2.38` (`arm64`) (no Alpine/musl), native macOS, and Windows WSL2 only.
-- **Canonical CLI-first CDP contract:** Prefer the stable CLI over Node wrapper packages whose launch signatures vary across majors:
+- **Canonical CLI-first CDP contract & `@playwright/test` fixtures:** Prefer the stable CLI over Node wrapper packages whose launch signatures vary across majors:
   ```bash
   LIGHTPANDA_DISABLE_TELEMETRY=true lightpanda serve --host 127.0.0.1 --port <ephemeral> --load-resources stylesheet
   ```
-  Raw CLI skips CSS unless `--load-resources stylesheet` is passed. Poll `http://127.0.0.1:<port>/json/version` until ready, attach `playwright-core` via `chromium.connectOverCDP(wsEndpoint)`, and delegate `-pgid` process-group teardown to `scripts/harness-gate.mjs` ([adaptive-execution-and-resume.md](adaptive-execution-and-resume.md)).
-- **Hard routing gate (`lightpanda-io/browser#3076`) — Eligible (`*.smoke.spec.ts`):**
-  - Navigation/URL transitions, cookies/auth flows, ARIA/role/label/text/testId queries, forms (`fill`/`check`/`select`/`press`), CRUD API flows (`page.route`, `waitForDownload`), and direct `setInputFiles` on `<input type="file">`.
-- **Hard routing gate — 11 Chromium-mandatory exclusions (never route to Lightpanda):**
+  Raw CLI skips CSS unless `--load-resources stylesheet` is passed (note that `--load-resources stylesheet` may still omit non-stylesheet subresources such as auth iframes or workers; verify before opting a flow in). Poll `http://127.0.0.1:<port>/json/version` until ready, attach via `chromium.connectOverCDP(wsEndpoint)` — in `@playwright/test`, wire custom `test.extend` CDP fixtures rather than the default built-in launcher — and delegate `-pgid` process-group teardown to `scripts/harness-gate.mjs` ([adaptive-execution-and-resume.md](adaptive-execution-and-resume.md)).
+- **Open `lightpanda-io/browser#3076` & `1.0.7` caveats (verify or keep on Chromium):**
+  - **Multi-context isolation & per-context overrides:** Separate `BrowserContext` isolation and per-context `timezoneId`, `locale`, and `userAgent` overrides are not reliable across all flows.
+  - **MSW service workers:** Browser-mode Service Worker interception (such as MSW in the browser) is unsupported/unreliable; use `page.route` or loopback HTTP stubs in pilot flows.
+  - **CSS `:hover` broken in `1.0.7`:** Hover pseudo-class matching is broken in the `1.0.7` tag (fixed post-tag in `lightpanda-io/browser#4984`); keep `:hover`-dependent flows on Chromium while pinned to `1.0.7`.
+  - **Subresource filtering:** `--load-resources stylesheet` can omit auth iframes or workers needed by login/SSO flows.
+- **Hard routing gate (`lightpanda-io/browser#3076`) — Eligible (`*.smoke.spec.ts` after paired verification):**
+  - Navigation/URL transitions, cookies/auth flows (without omitted auth iframes/workers), ARIA/role/label/text/testId queries, forms (`fill`/`check`/`select`/`press`), CRUD API flows (`page.route`, `page.waitForEvent('download')`), and direct `setInputFiles` on `<input type="file">`.
+- **Hard routing gate — 10 Chromium-mandatory fidelity exclusions (never route to Lightpanda):**
   1. Screenshots, visual snapshots, or PDF generation.
   2. CSS layout geometry, overflow, `z-index`, or element occlusion checks.
   3. `<canvas>` 2D or WebGL rendering.
@@ -56,8 +62,7 @@ Use Lightpanda `1.0.7` strictly as an optional fast functional smoke tier (`*.sm
   7. Hidden `filechooser` event flows.
   8. `emulateMedia` feature checks.
   9. `setViewportSize` `resize` event listeners.
-  10. Iframe host-page listeners.
-  11. Visual/manual accessibility verification (contrast, reflow, obscured focus) and visual exploratory QA.
+  10. Visual/manual accessibility verification (contrast, reflow, obscured focus) and visual exploratory QA.
 
 ## 6. Harness Config Self-Tests and Seeded Probe
 

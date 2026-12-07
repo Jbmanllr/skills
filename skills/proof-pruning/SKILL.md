@@ -1,6 +1,6 @@
 ---
 name: proof-pruning
-description: "Audit and prune redundant, tautological, or coupled tests, delete leaked production seams, and run diff-scoped mutation reviews with contract preservation. Use for cleaning bloated tests, merging layers, or verifying deletions."
+description: "Audit and prune redundant, tautological, or coupled tests, delete leaked production seams, and run diff-scoped mutation reviews preserving contracts. Use for cleaning bloated tests, merging layers, or verifying cuts."
 license: MIT
 compatibility: Language-agnostic; optional seam-scan script requires Node.js >= 22.0.0
 metadata:
@@ -23,7 +23,7 @@ Prune redundant, tautological, or coupled tests and leaked production seams with
    - `F` (**Fix**): keep contract, repair weak assertion.
    - `C` (**Consolidate**): stronger boundary keeper absorbing it first.
    - `D` (**Delete**): surviving keeper proof, or why no contract exists.
-3. **Remove Leaked Prod Seams and Orphans:** Run `node scripts/seam-scan.mjs` on production source (`src/`, never `tests/` alone) to catch `NODE_ENV === 'test'`, runner env checks, `__TEST__`, `isTestEnv`, `#[cfg(test)] pub` helpers, and orphan test files outside runner globs. Delete obsolete prod seams with their coupled tests.
+3. **Remove Leaked Prod Seams and Orphans:** Run `node scripts/seam-scan.mjs` on production source (`src/`, never `tests/` alone) to catch `NODE_ENV === 'test'`, runner env checks, `__TEST__`, `isTestEnv`, advisory `#[cfg(test)] pub` helpers (verify ownership vs. idiomatic Rust test modules), and orphan test files outside runner globs. Delete obsolete prod seams with their coupled tests.
 4. **Mandatory Fresh-Context Deletion Preservation Review (`Law T4`):** Never self-approve test deletions. Hand off the deletion diff, keepers, and prod owners to a **fresh context window** via `evidence-review`'s `references/pass3-refutation-and-preservation.md` if installed. *Clean-reset sequential fallback:* in a fresh session with only the deletion diff, keepers, and prod source, prove every removed contract fails a seeded prod mutant in a keeper and restore any gap.
 
 ## Workflow
@@ -61,7 +61,7 @@ Prune redundant, tautological, or coupled tests and leaked production seams with
 - **Preservation Review (`Law T4`):** Load `evidence-review`'s `references/pass3-refutation-and-preservation.md` if installed; *fallback:* clean-reset audit in Invariant 4.
 - **Stronger oracles:** Load `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` and `spec-tdd`'s `scripts/weak-assert-scan.mjs` if installed; *fallback:* derive expected values from specs.
 - **Test-floor updates:** Load `harness-gating`'s `references/flakiness-and-ratchets.md` and `harness-gating`'s `scripts/floor-guard.mjs` if installed; *fallback:* log removals; never loosen floors unilaterally.
-- **Stack mutation and dead-export tools:** Load `stack-typescript`'s `references/testing-and-perf.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`, or `stack-c-cpp`'s `references/testing-and-perf.md` if installed. *Fallback (including Apple/Swift and edge/desktop/mobile/CLI stacks):* inspect repository manifests, runner configs, and any optional per-repo stack packs when installed.
+- **Stack mutation and dead-export tools:** Load `stack-typescript`'s `references/testing-and-perf.md`, `stack-web-ui`'s `references/testing-and-perf.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`, or `stack-c-cpp`'s `references/testing-and-perf.md` if installed. *Fallback (including Apple/Swift and edge/desktop/mobile/CLI stacks):* inspect repository manifests, runner configs, and any optional per-repo stack packs when installed.
 
 ## Done When
 

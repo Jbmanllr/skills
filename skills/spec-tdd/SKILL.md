@@ -1,6 +1,6 @@
 ---
 name: spec-tdd
-description: "Write spec-blind unit, integration, and regression tests via vertical TDD slices, risk seams, and real doubles over mocks. Use for feature or bug-fix oracles, property or contract specs, RLS authz, or WCAG accessibility."
+description: "Write implementation-blind unit, integration, and regression tests from specs via vertical TDD slices, risk seams, and real doubles. Use for feature/bug-fix oracles, property or contract specs, RLS authz, or WCAG a11y."
 license: MIT
 compatibility: Language-agnostic; optional weak-assert-scan script requires Node.js >= 22.0.0
 metadata:
@@ -9,13 +9,13 @@ metadata:
   version: "0.1.0"
 ---
 
-# Spec-Blind TDD and Independent Oracles
+# Implementation-Blind TDD and Independent Oracles
 
 Write tests that falsify buggy code rather than mirror it. Derive expected outcomes from independent specs, test at real public seams, and confirm each red failure before turning code green.
 
 ## Core Invariants
 
-1. **Pack A Spec-Blind Oracles:** Seeing candidate or buggy code before writing assertions halves fault recall and multiplies bug-confirming tests. Derive boundary inputs and exact expected outputs strictly from specs, schemas, and caller contracts in a **fresh context window** (zero candidate code loaded). *Clean-reset sequential fallback:* without subagents, write and lock the oracle cases in a fresh session before opening or writing production code.
+1. **Pack A Implementation-Blind Oracles:** Seeing candidate or buggy code before writing assertions halves fault recall and multiplies bug-confirming tests. Derive boundary inputs and exact expected outputs strictly from specs, schemas, and caller contracts while hiding candidate/buggy implementation in a **fresh context window** (zero candidate code loaded). *Clean-reset sequential fallback:* without subagents, write and lock the oracle cases in a fresh session before opening or writing production code.
 2. **Vertical TDD Slices:** Loop `one public seam -> one failing (RED) test -> minimal GREEN code -> repeat`. Skip horizontal bulk test drafting and keep slow repo-wide gates outside the inner loop.
 3. **Real-Boundary Doubles Over Mocks:** Follow `real implementation -> contract-verified fake -> boundary stub -> interaction mock (last resort)`. Keep real databases, migrations, and browsers when behavior depends on SQL semantics, constraints, or layout/sanitization.
 4. **TOGA Prefix-vs-Assertion Attribution:** Confirm each regression fails on its explicit assertion rather than an uncaught setup crash. Assert exact outputs and HTTP/error codes (`403`, `422`), never weak negatives (`not.toBe(200)`) or wildcards (`expect.anything()`).
@@ -27,7 +27,7 @@ Write tests that falsify buggy code rather than mirror it. Derive expected outco
 
 Pick the smallest public boundary (route, service entry, CLI, domain module, or UI journey) that observes behavior without touching internals. Confirm proposed seams with the user when present (else choose the highest-leverage seam and state it explicitly). Weigh speed, maintainability, utilization, reliability, and fidelity (SMURF) instead of fixed pyramid ratios; see [references/pack-a-oracles-and-doubles.md](references/pack-a-oracles-and-doubles.md).
 
-### Step 2 — Author Spec-Blind RED Tests
+### Step 2 — Author Implementation-Blind RED Tests
 
 1. Encode boundary cases (`.5` rounding edges, zero/empty/max inputs, denied roles, error shapes) from independent specs or hand calculations — never by calling the SUT or copying its formula.
 2. For unknown bugs, load `diagnosing-bugs` first when installed for deep root-cause diagnosis, then convert its 1-minimal reproducer into a permanent Pack A `RED` test via [references/scientific-debugging.md](references/scientific-debugging.md) (use that reference standalone if `diagnosing-bugs` is absent).
@@ -36,7 +36,7 @@ Pick the smallest public boundary (route, service entry, CLI, domain module, or 
 ### Step 3 — Minimal GREEN and Oracle Check
 
 1. Write the minimal change to pass the single `RED` test and rerun the focused suite.
-2. Scan touched tests with the bundled checker and resolve every finding (manually audit any `unsupportedFiles`):
+2. Scan touched tests with the bundled checker, fix every blocking finding, verify any advisory heuristic (such as `unmeasured-pbt-precondition` runtime discard rate), and manually audit any `unsupportedFiles`:
    ```bash
    node scripts/weak-assert-scan.mjs --files <test-paths...> --format json
    ```
@@ -48,7 +48,7 @@ Load one reference at a time when its branch applies:
 
 | Branch / Trigger | Reference |
 | --- | --- |
-| Pack A protocol, SMURF seams, doubles ladder, TOGA attribution | [references/pack-a-oracles-and-doubles.md](references/pack-a-oracles-and-doubles.md) |
+| Pack A protocol, SMURF seams, doubles ladder, TOGA, feature/side-effect matrix | [references/pack-a-oracles-and-doubles.md](references/pack-a-oracles-and-doubles.md) |
 | Property-based tests, `t-way` tables, metamorphic oracles, fuzzing | [references/pbt-fuzz-metamorphic.md](references/pbt-fuzz-metamorphic.md) |
 | API contracts, RFC 9110 idempotence, webhooks, concurrency, ABI | [references/contracts-concurrency-abi.md](references/contracts-concurrency-abi.md) |
 | Non-superuser RLS, authz matrices, negative TLS, auditable fixtures | [references/security-rls-authz.md](references/security-rls-authz.md) |

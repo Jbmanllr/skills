@@ -99,6 +99,8 @@ const NON_CODE_ASSET_EXTENSIONS = new Set([
   ".snap",
 ]);
 
+const ADVISORY_RULES = new Set(["leaked-cfg-test-pub-helper"]);
+
 const HELP_TEXT = `Usage: node seam-scan.mjs --root <dir> [options]
 
 Scan production source files for leaked test-only seams and discover orphan test files
@@ -117,9 +119,17 @@ Supported source extensions:
   ${SUPPORTED_EXTENSIONS.join(", ")}
   Unrecognized code extensions in scanned source dirs are reported in unsupportedFiles.
 
+Checks:
+  prod-test-env-branch        [error]    Production logic branches on test env vars or cfg!(test)
+  leaked-test-only-export     [error]    Exported test-only helper symbol in production module
+  orphan-test-file            [error]    Test file on disk excluded from configured runner globs
+  leaked-cfg-test-pub-helper  [advisory] Heuristic for #[cfg(test)] pub items; check ownership to
+                                         distinguish idiomatic Rust unit-test modules/helpers from
+                                         leaked production seams (non-blocking)
+
 Exit codes:
-  0  Clean (0 unallowlisted seams and 0 orphan test files)
-  1  One or more leaked seams or orphan test files detected
+  0  Clean (0 blocking unallowlisted seams and 0 orphan test files; advisory heuristics may still be reported)
+  1  One or more blocking leaked seams or orphan test files detected
   2  CLI usage error or invalid/unreadable path
 `;
 
@@ -730,11 +740,11 @@ function scanProdFile(relPosix, lang, rawSource, findings) {
   const { noComments, codeOnly, lineOf } = lexForSeamScan(rawSource, lang);
   const seenKey = new Set();
 
-  const pushFinding = (line, rule, message) => {
+  const pushFinding = (line, rule, message, severity = ADVISORY_RULES.has(rule) ? "advisory" : "error") => {
     const key = `${line}:${rule}`;
     if (seenKey.has(key)) return;
     seenKey.add(key);
-    findings.push({ file: relPosix, line, rule, message });
+    findings.push({ file: relPosix, line, rule, severity, message });
   };
 
   if (lang === "js") {
@@ -835,7 +845,8 @@ function scanProdFile(relPosix, lang, rawSource, findings) {
       }
     }
   } else if (lang === "rs") {
-    // Detect #[cfg(test)] pub fn|struct|mod|const|type (leaked public test helper, NOT private `mod tests`)
+    // Detect #[cfg(test)] pub fn|struct|mod|const|type as an advisory heuristic
+    // (requires ownership check to distinguish idiomatic Rust unit-test helpers/modules from leaked prod seams)
     const cfgPubRe =
       /#\[\s*cfg\s*\(\s*(?:test|any\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*pub(?:\s*\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|mod|const|static|type)\s+(\w+)/g;
     let m;
@@ -843,7 +854,8 @@ function scanProdFile(relPosix, lang, rawSource, findings) {
       pushFinding(
         lineOf(m.index),
         "leaked-cfg-test-pub-helper",
-        `Public item "${m[1]}" exposed under #[cfg(test)] leaks a test-only seam across module boundaries.`,
+        `Advisory heuristic: public item "${m[1]}" exposed under #[cfg(test)]; verify ownership to distinguish idiomatic Rust unit-test modules/helpers from leaked production seams.`,
+        "advisory",
       );
     }
 
@@ -876,15 +888,25 @@ function walkTree(dirAbs, rootAbs, out) {
 
 function formatTextReport(result) {
   const lines = [];
-  if (result.findings.length === 0) {
+  if (result.summary.blockingCount === 0 && result.summary.advisoryCount === 0) {
     lines.push(
       `PASS: 0 leaked seam or orphan test findings (${result.scannedSourceFiles.length} source files scanned, ${result.allowlistedFindings.length} allowlisted).`,
     );
-  } else {
-    lines.push(`FAIL: ${result.findings.length} finding(s) detected:`);
+  } else if (result.summary.blockingCount === 0) {
+    lines.push(
+      `PASS (${result.summary.advisoryCount} advisory heuristic finding(s); ${result.scannedSourceFiles.length} source files scanned, ${result.allowlistedFindings.length} allowlisted):`,
+    );
     for (const f of result.findings) {
       const loc = f.line ? `${f.file}:${f.line}` : f.file;
-      lines.push(`  ${loc} [${f.rule}] ${f.message}`);
+      lines.push(`  ${loc} [${f.severity}] [${f.rule}] ${f.message}`);
+    }
+  } else {
+    lines.push(
+      `FAIL: ${result.summary.blockingCount} blocking and ${result.summary.advisoryCount} advisory finding(s) detected:`,
+    );
+    for (const f of result.findings) {
+      const loc = f.line ? `${f.file}:${f.line}` : f.file;
+      lines.push(`  ${loc} [${f.severity}] [${f.rule}] ${f.message}`);
     }
   }
   if (result.allowlistedFindings.length > 0) {
@@ -1021,6 +1043,7 @@ function main() {
           file: tf,
           line: 1,
           rule: "orphan-test-file",
+          severity: "error",
           message: `Test file "${tf}" on disk does not match any configured test glob (${configuredGlobs.join(", ")}).`,
         });
       }
@@ -1042,6 +1065,9 @@ function main() {
 
   findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule));
 
+  const blockingCount = findings.filter((f) => f.severity !== "advisory").length;
+  const advisoryCount = findings.length - blockingCount;
+
   if (unsupportedFiles.length > 0) {
     process.stderr.write(
       `WARN: ${unsupportedFiles.length} unsupported source file(s) skipped (not silently passed): ${unsupportedFiles.map((u) => u.file).join(", ")}\n`,
@@ -1049,7 +1075,7 @@ function main() {
   }
 
   const result = {
-    ok: findings.length === 0,
+    ok: blockingCount === 0,
     root: rootAbs,
     supportedExtensions: SUPPORTED_EXTENSIONS,
     configuredTestGlobs: configuredGlobs,
@@ -1066,6 +1092,8 @@ function main() {
       orphanCount: orphanTestFiles.length,
       unsupportedCount: unsupportedFiles.length,
       findingCount: findings.length,
+      blockingCount,
+      advisoryCount,
       allowlistedCount: allowlistedFindings.length,
     },
   };
@@ -1076,7 +1104,7 @@ function main() {
     process.stdout.write(formatTextReport(result));
   }
 
-  process.exit(findings.length > 0 ? 1 : 0);
+  process.exit(blockingCount > 0 ? 1 : 0);
 }
 
 main();

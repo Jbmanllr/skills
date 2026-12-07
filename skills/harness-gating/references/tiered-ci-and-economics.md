@@ -2,7 +2,7 @@
 
 Use this reference when designing or fixing pre-push hooks, PR workflows, diff-based test selection, resumable gate stamps, CI billing fallbacks, or test reporter integrity.
 
-## 1. Portable Lifecycle Moments and Local Tier Deference (Scenario B)
+## 1. Portable Lifecycle Moments and Local Tier Deference
 
 Never force a fixed `T0–T4` naming scheme onto a repository that already defines its own CI tier vocabulary (such as `Tier 0/1/2`, `fast/full`, or `smoke/integration`). Instead, defer to the repository's local names and map checks onto five portable lifecycle moments:
 
@@ -14,7 +14,7 @@ Never force a fixed `T0–T4` naming scheme onto a repository that already defin
 | **`post-merge` / nightly** | Bounded | Full backstop suite, periodic diff mutation audit, restore/backup drills, soak seeds |
 | **`release`** | Bounded | Signed artifact verification, upgrade/rollback N-1 checks, security/SBOM gates |
 
-## 2. Two-Level Incremental and Fail-Open Diff Scope (`CAP-19v2`)
+## 2. Two-Level Incremental and Fail-Open Diff Scope
 
 Apply two empirical sizing boundaries before adding test selection: **never apply incremental selection to suites under `5 s`** (`RetestAll` wins), and **use coarse file/module selection over fine-grained method RTS** (method-level RTS runs `2.8x–7x` `RetestAll`).
 

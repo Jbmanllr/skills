@@ -1,8 +1,8 @@
 # Pack A Independent Oracles, Risk Seams, and Real Doubles
 
-Use this reference when establishing specification-blind test oracles, choosing test boundaries, replacing mock-heavy suites with real doubles, or verifying that assertions actually catch defects.
+Use this reference when establishing implementation-blind test oracles (derived from specs while hiding candidate/buggy code), choosing test boundaries, replacing mock-heavy suites with real doubles, or verifying that assertions actually catch defects.
 
-## 1. Pack A Spec-Blind Oracle Protocol
+## 1. Pack A Implementation-Blind Oracle Protocol
 
 Viewing buggy or candidate implementation code before writing assertions anchors the author to the implementation's mistakes (empirical fault recall drops roughly in half, and bug-confirming assertions surge up to `8.4x`). Separate oracle derivation from implementation inspection:
 
@@ -47,3 +47,15 @@ Apply doubles strictly in descending order of fidelity:
 - **Assert durable owner state, not call counts:** Verify persisted records, emitted wire payloads, or observable outputs through the public interface rather than asserting internal collaborator call order.
 - **Preserve real side-effect boundaries:** Cooperative mocks hide blocking main-thread I/O, uncaught migration failures, post-commit deadline errors, and missing auth wrappers on server actions. Never mock the module or middleware whose contract you claim to verify.
 - **Stack-specific authoring gotchas:** Delegate language-specific test-authoring rules (async UI flushing, mock autospec enforcement, child-goroutine fatal traps, strict test macros) to the matching stack pack when installed (`stack-typescript`'s `references/testing-and-perf.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`), or inspect the repo's existing boundary tests when absent.
+
+## 5. Feature and Side-Effect Inventory Matrix
+
+Check every feature slice against all applicable states and observable boundaries before locking Pack A oracles:
+
+| Dimension | Observable Cases to Cover (Skip Only When N/A by Spec) |
+| --- | --- |
+| **Core states** | `happy`, `empty`, `loading`, `error` |
+| **Transitions & races** | `retry` (idempotency), `cancel` (abort/rollback), `refresh` (reload durability), `concurrent edit` (conflict/versioning) |
+| **Authz / role matrix** | Unauthenticated (`401`), unauthorized role/BFLA (`403`), cross-tenant/non-owner BOLA (`403`/`404`), allowed principal (`2xx`) |
+| **Sync side effects** | Durable DB writes/constraints, exact HTTP/CLI output, validation error shape, cache invalidation |
+| **Async side effects** | Emitted emails, outbound webhooks (idempotency key), background jobs/outbox rows, audit-log entries |

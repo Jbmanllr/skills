@@ -13,7 +13,7 @@ node scripts/seam-scan.mjs --root . --src-dirs src --test-globs "<globs>" --form
 ### Common Leaked Seam Classes
 
 - **Environment-variable branches in production logic:** `process.env.NODE_ENV === 'test'`, `process.env.VITEST`, `process.env.JEST_WORKER_ID`, `PYTEST_CURRENT_TEST`, `testing.Testing()`, `cfg!(test)` inside business logic, or `isTestEnv()` checks altering rates, auth, caching, or side effects.
-- **Test-only public exports and backdoors:** `resetForTest()`, `__testOnly*`, `#[cfg(test)] pub fn ...`, global singleton overrides, or extra route flags with zero production callers.
+- **Test-only public exports and backdoors:** `resetForTest()`, `__testOnly*`, global singleton overrides, or extra route flags with zero production callers. In Rust, `#[cfg(test)] pub` items are flagged as **advisory heuristics** — check ownership to distinguish idiomatic crate-internal unit-test helper modules from leaked production seams (whereas `cfg!(test)` inside production logic branches is always a blocking seam).
 - **Coupled private-helper exports:** Underscore-prefixed internals exported solely so tautological tests can recompute expected values.
 
 ### Parnas Dependency-Injection Replacement
@@ -41,7 +41,7 @@ Runner configuration globs (`*.test.mjs`, `testMatch`, `python_files`) silently 
    - If it **passes** and guards a live contract, normalize its filename or register it in the active runner config.
    - If it is genuinely obsolete, run it through the `R/F/C/D` ledger and mandatory Deletion Preservation Review (`Law T4`) before deleting.
 
-## 3. Prefix-vs-Assertion Attribution (`TOGA` / `W01-06`)
+## 3. Prefix-vs-Assertion Attribution (`TOGA`)
 
 When deciding whether to credit, repair, or delete a specific assertion inside a regression test, a green-on-fixed / red-on-buggy result can still be misleading: in empirical replications (`Hossain et al., ESEC/FSE 2023`), `38/57` detections failed from an uncaught exception during the test prefix rather than from the written assertion.
 

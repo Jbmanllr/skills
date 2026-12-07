@@ -4,7 +4,7 @@ Use this reference during Phase 1 and Phase 2 to structure bounded SBTM charters
 
 ## 1. Session-Based Test Management (SBTM)
 
-Run every live walkthrough as a time- or turn-boxed discovery session (Jon & James Bach):
+Run every live walkthrough as a time- or turn-boxed discovery session (Jon & James Bach); empirical studies show structured exploratory testing matches scripted testing on defect-detection efficiency while surfacing higher-severity interaction and usability faults (Itkonen et al., `ESEM '07`; `EMSE '14`):
 
 - **Turn-boxed mission:** Cap each charter at `20-30` meaningful actions aimed at one risk cluster; split larger flows into separate charters.
 - **Charter vs. Opportunity (`80/20`):** Keep `>= 80%` of actions on-charter. Cap off-charter detours at `<= 20%` and capture deeper surprises as follow-up charters in the debrief.
@@ -40,24 +40,23 @@ You may inspect `git diff` or release notes in Phase 1 only to prioritize risk; 
 5. **Follow-the-Data and Leaks:**
    - Trace one labeled synthetic record (`qa-<runId>-<tag>`) across create -> list -> detail -> search/filter -> export -> reload, checking formatting, timezone, encoding, and private/cross-tenant isolation.
 
-## 3. Whittaker's 10 High-Signal Tours
+## 3. Editorial Selection: 9 High-Signal Whittaker Tours
 
-Pick `1-2` tours per charter matched to target risk and safety tier:
+An editorial selection of `9` short, session-bounded tours from James Whittaker's tours (omitting endurance tours that conflict with the `20-30` action cap). Pick `1-2` tours per charter matched to target risk and verified execution-boundary tier:
 
 | Tour | Target Defect Class | Concrete Agent Probe and Stop Rule | Tier |
 | --- | --- | --- | --- |
-| **Money** | Revenue, billing, auth, primary value journey | Walk marquee flow end-to-end on isolated env; halt and repro on `P0/P1`. | Local / Staging* |
+| **Money** | Revenue, billing, auth, primary value journey | Walk marquee flow end-to-end on verified isolated env; halt and repro on `P0/P1`. | Verified isolated / Staging* |
 | **Landmark** | Dead routes, 404s, SSR/hydration crashes, nav | Visit top-level landmarks once with L1-L4 passive telemetry attached. | All tiers |
 | **Garbage Collector** | Neglected empty/error views, settings, footers | Take shortest path through low-traffic screens, secondary dialogs, error pages. | All tiers |
-| **Bad Neighborhood** | Recent diffs, complex state machines, clusters | Seed charter from `git diff`/PR hotspots; probe adjacent controls heavily. | Local / Staging |
-| **Saboteur** | Fault tolerance, malformed input, failed APIs | Inject invalid payloads, network/API errors, Back/Reload mid-submit, retries. | Local only |
-| **Obsessive-Compulsive** | Non-idempotent submits, duplicates, UI leaks | Repeat open/close, toggle, or submit `3-5x`; check duplicate POSTs and toast bleed. | Local / Staging* |
-| **Anti-Social** | Authz/IDOR, role escalation, multi-tab race | Replay privileged URLs/IDs logged-out or under lower role; race two tabs. | Local only |
+| **Bad Neighborhood** | Recent diffs, complex state machines, clusters | Seed charter from `git diff`/PR hotspots; probe adjacent controls heavily. | Verified isolated / Staging |
+| **Saboteur** | Fault tolerance, malformed input, failed APIs | Inject invalid payloads, network/API errors, Back/Reload mid-submit, retries. | Verified isolated only |
+| **Obsessive-Compulsive** | Non-idempotent submits, duplicates, UI leaks | Repeat open/close, toggle, or submit `3-5x`; check duplicate POSTs and toast bleed. | Verified isolated / Staging* |
+| **Anti-Social** | Authz/IDOR, role escalation, multi-tab race | Replay privileged URLs/IDs logged-out or under lower role; race two tabs. | Verified isolated only |
 | **Supermodel** | Overflow, clipping, `z-index`, contrast, themes | Scan desktop + `320 px`/`375 px` + `200%` zoom + light/dark themes for visual breaks. | All tiers |
-| **FedEx** | Data corruption, timezone/encoding/format drift | Trace one labeled record through create -> list -> detail -> edit -> export -> reload. | Local / Staging* |
-| **All-Nighter** | Token expiry, deep pagination, reconnect decay | Traverse `15+` transitions, deep pages, and token expiry for leaks or stuck `401`s. | Local / Staging |
+| **FedEx** | Data corruption, timezone/encoding/format drift | Trace one labeled record through create -> list -> detail -> edit -> export -> reload. | Verified isolated / Staging* |
 
-*\*Shared staging permits only labeled `qa-<runId>-*` creates with mandatory cleanup and zero billing/email/webhook triggers.*
+*\*Verified isolated env requires confirmed origin/DB isolation, synthetic principals, and neutralized external sinks. Shared staging permits only labeled `qa-<runId>-*` creates with mandatory cleanup and neutralized billing/email/webhook sinks.*
 
 ## 4. Rapid Software Testing Models and Oracles
 
@@ -100,5 +99,15 @@ Match the top release risk to a concrete tour-and-lens pairing before action `1`
 - **New checkout, billing, or onboarding release:** Money Tour + CRUD x Dependencies + Interruptions (Back/Refresh mid-submit).
 - **Large UI refactor or responsive redesign:** Supermodel Tour + Zero/One/Many + Blink Testing across `1280 px`, `375 px`, `320 px`, and dark mode.
 - **Recent bug-heavy PR or state-machine change:** Bad Neighborhood Tour + State Transitions + Obsessive-Compulsive (`3-5x` repeats).
-- **Multi-tenant or permission change (disposable env):** Anti-Social Tour + Follow-the-Data (`qa-<runId>-*` record traced end-to-end).
+- **Multi-tenant or permission change (verified isolated env):** Anti-Social Tour + Follow-the-Data (`qa-<runId>-*` record traced end-to-end).
 - **Shared staging or production readiness pass:** Landmark + Garbage Collector + Supermodel (strictly read-only on production).
+
+## 6. Five Composable Modular Widget Micro-Charters
+
+Compose `1-2` widget micro-charters into a session charter to sweep high-risk interactive surfaces systematically without turning exploratory QA into rigid prose regression scripts:
+
+1. **Dropdown / Overlay / Modal:** Open via pointer and keyboard (`Enter`/`Space`); probe `Esc`, close button, backdrop click, outside scroll, nested trigger focus return, trigger-deletion focus recovery, sticky-bar/`z-index` occlusion, and post-close `document.body` cleanup (`getComputedStyle(document.body).pointerEvents !== 'none'`, `inert`, `aria-hidden`, scroll-lock).
+2. **Form & Validation:** Probe empty/zero/`maxLength + 1`/whitespace/CJK/RTL/emoji inputs, boundary recovery (`invalid -> near-edge -> valid`), referent retention (validation errors do not clear user input), programmatic error linkage (`aria-invalid`/`aria-describedby`), double-submit, and Back/Refresh mid-entry.
+3. **Table / Filter / Sort / Pagination:** Exercise `0 / 1 / many` rows across search, combined filters, sort toggles, and boundary pages; check URL/reload state persistence, empty-filter reset, row-delete focus and page recalibration, duplicate identical `GET`/GraphQL refetches, and unpaginated payload bloat.
+4. **Role & Auth Switch:** On a verified isolated env with synthetic accounts, switch roles/tenants or drop auth, revisit cached/deep URLs, invoke UI-disabled actions directly, and verify zero cross-tenant bleed, stale cached payloads, or stuck `401` loops (`O ^ R ^ P`).
+5. **Optimistic / Async Mutation:** Trigger create/edit/delete alongside rapid repeat clicks, slow/throttled network, server `500` or offline drop (verified isolated env), and hard reload; verify UI rolls back or reconciles honestly against durable owner state without duplicate non-idempotent writes.

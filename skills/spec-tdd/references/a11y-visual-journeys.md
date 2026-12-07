@@ -14,7 +14,7 @@ Automated accessibility rule engines detect roughly `30%–57%` of distinct WCAG
 
 1. **Keyboard / switch traversal and focus contract:**
    - Every interactive control is reachable and activatable via keyboard (`Tab`, `Shift+Tab`, `Enter`, `Space`, `Escape`) or platform switch control — no pointer-only handlers on non-interactive elements.
-   - Opening a dialog, sheet, drawer, or popover moves focus inside and traps focus while open; dismissing restores focus to the triggering control (or to the surviving neighbor when the action deletes the trigger).
+   - **Modal dialogs/sheets** move focus inside and trap focus while open; **nonmodal popovers/menus** do not trap focus and dismiss cleanly on `Escape`, outside click, or focus-out. On dismissal of any overlay, restore focus to the triggering control (or to the surviving neighbor when the action deletes the trigger) and assert `document.body` is not left with residual CSS `pointer-events: none` (`Radix #1241`), `inert`, `aria-hidden="true"`, or stuck scroll-lock.
    - Verify visible focus indicators remain non-obscured by sticky headers, footers, or floating bars.
 2. **Accessible roles, names, and programmatic errors:**
    - Assert semantic role and computed accessible name/label (web ARIA or native iOS/Android accessibility labels, traits, and hints) rather than brittle internal selectors or test IDs alone.
@@ -22,7 +22,7 @@ Automated accessibility rule engines detect roughly `30%–57%` of distinct WCAG
 3. **Interactive states, themes, and target sizes:**
    - Run contrast and structure checks across **both light and dark themes** and across interactive states (open overlays, validation errors, empty/loading views) after animations and async data settle — never only on static initial loads.
    - Enforce minimum touch/pointer target sizes (`>= 24x24` CSS px on web; platform touch minimums on iOS/Android) on compact controls.
-4. **Irreducible human assistive-tech check (`H1`):** Real screen-reader ergonomics (VoiceOver, TalkBack, NVDA, JAWS), reading-order nuance, and cognitive clarity remain `UNVERIFIED_RUNTIME` until verified with real assistive technology; record that boundary explicitly instead of claiming full conformance from headless runs.
+4. **Irreducible human assistive-tech check:** Real screen-reader ergonomics (VoiceOver, TalkBack, NVDA, JAWS), reading-order nuance, and cognitive clarity remain `UNVERIFIED_RUNTIME` until verified with real assistive technology; record that boundary explicitly instead of claiming full conformance from headless runs.
 
 ## 3. Dynamic Text Scaling, Viewport Overflow, and RTL / Locale Oracles
 
@@ -40,12 +40,13 @@ Visual snapshots catch rendering regressions that semantic queries miss, but und
 - **Stabilize before capture:** Wait for fonts, images, and settled layout state (`prefers-reduced-motion: reduce`), and mask strictly volatile regions (live timestamps, random IDs) rather than loosening global pixel-diff tolerances.
 - **Scope snapshots tightly:** Snapshot stable component states and critical breakpoints rather than hundreds of redundant intermediate frames.
 
-## 5. Critical User Journeys (`@J0001` Tagging)
+## 5. Critical User Journeys (`@J0001` Tagging) and Modular Composable Helpers
 
-Tag each end-to-end journey guarding a core user capability with a stable identifier (e.g. `@J0001`–`@J0099`) so selection, coverage audits, and failure triage map directly to user-visible flows:
+Tag each end-to-end journey guarding a core user capability with a stable identifier (`@J0001`–`@J0099`) so selection, coverage audits, and failure triage map directly to user-visible flows:
 
-- Cross the **real rendered boundary** (real routing, auth session, persistence, and error recovery), testing authenticated/non-sitemap routes alongside public screens.
-- Assert the end-to-end outcome and visible state transitions per journey; keep exhaustive edge-case permutations in faster unit/integration specs.
+- **Compose journeys from small domain flow helpers:** Assemble `@J0001`–`@J0099` specs from focused, reusable domain helpers (for example: authenticated session setup, overlay/filter interaction, critical checkout submission) instead of copy-pasting monolithic E2E scripts — one selector or workflow fix updates every journey cleanly.
+- **Cross the real rendered boundary:** Exercise real routing, auth session, persistence, and error recovery, testing authenticated/non-sitemap routes alongside public screens.
+- **Assert end-to-end outcomes, not permutations:** Verify visible state transitions and durable outcomes per journey; keep exhaustive edge-case permutations in faster unit/integration specs.
 
 ## 6. Delegation and Standalone Fallback
 

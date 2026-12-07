@@ -51,6 +51,8 @@ const IGNORED_DIRS = new Set([
   ".next",
 ]);
 
+const ADVISORY_RULES = new Set(["unmeasured-pbt-precondition"]);
+
 const HELP_TEXT = `Usage: node weak-assert-scan.mjs --files <paths...> [--format json|text] [--help]
 
 Scan test files for weak assertion anti-patterns using comment- and string-aware lexing.
@@ -66,16 +68,17 @@ Supported extensions:
   Unrecognized extensions are reported explicitly in unsupportedFiles (never silently passed).
 
 Checks:
-  zero-assertion-test          Test block executes without any explicit assertion (TOGA prefix trap)
-  weak-negative-http-status    Weak negative status check (e.g. not.toBe(200), notEqual(..., 200), != 200)
-  broad-wildcard-matcher       Overly broad wildcard matcher (expect.anything(), toBeDefined(), mock.ANY, /.* /)
-  empty-catch-in-test          Empty catch/except block swallowing errors inside a test
-  tautological-assertion       Identical-side or identical-call-alias assertion (expect(x).toBe(x))
-  unmeasured-pbt-precondition  PBT assume()/fc.pre()/prop_assume!() without discard measurement or cap
+  zero-assertion-test          [error]    Test block executes without any explicit assertion (TOGA prefix trap)
+  weak-negative-http-status    [error]    Weak negative status check (e.g. not.toBe(200), notEqual(..., 200), != 200)
+  broad-wildcard-matcher       [error]    Overly broad wildcard matcher (expect.anything(), toBeDefined(), mock.ANY, /.* /)
+  empty-catch-in-test          [error]    Empty catch/except block swallowing errors inside a test
+  tautological-assertion       [error]    Identical-side or identical-call-alias assertion (expect(x).toBe(x))
+  unmeasured-pbt-precondition  [advisory] Lexical heuristic for PBT assume()/fc.pre()/prop_assume!() without discard
+                                          measurement or cap; verify runtime discard rate (non-blocking)
 
 Exit codes:
-  0  Clean (0 weak-assertion findings)
-  1  One or more weak-assertion findings detected
+  0  Clean (0 blocking findings; advisory findings may still be reported)
+  1  One or more blocking weak-assertion findings detected
   2  CLI usage error or unreadable input path
 `;
 
@@ -911,7 +914,7 @@ function scanJsFile(file, ctx, findings) {
       }
     }
 
-    // Unmeasured PBT preconditions (fc.pre / assume) inside block
+    // Unmeasured PBT preconditions (fc.pre / assume) inside block (advisory lexical heuristic)
     const preRe = /\b(?:fc\.pre|assume)\s*\(/g;
     let pm;
     while ((pm = preRe.exec(blk.maskedBody)) !== null) {
@@ -920,8 +923,9 @@ function scanJsFile(file, ctx, findings) {
           file,
           line: lineOf(blk.bodyStart + pm.index),
           rule: "unmeasured-pbt-precondition",
+          severity: "advisory",
           message:
-            "Unmeasured PBT precondition (fc.pre/assume) without discard measurement or maxSkipsPerRun bound.",
+            "Advisory heuristic: unmeasured PBT precondition (fc.pre/assume) without discard measurement or maxSkipsPerRun bound; verify runtime discard rate.",
         });
       }
     }
@@ -1040,7 +1044,7 @@ function scanPythonFile(file, ctx, findings) {
       });
     }
 
-    // Unmeasured Hypothesis assume() inside test function
+    // Unmeasured Hypothesis assume() inside test function (advisory lexical heuristic)
     if (/\bassume\s*\(/.test(joinedMask)) {
       const hasMeasure = /\b(?:event|target|note|HealthCheck|max_examples)\b/.test(joinedMask);
       if (!hasMeasure) {
@@ -1049,7 +1053,8 @@ function scanPythonFile(file, ctx, findings) {
           file,
           line: i + 2 + Math.max(0, relLine),
           rule: "unmeasured-pbt-precondition",
-          message: `Unmeasured assume() in "${fnName}" without event()/target() discard tracking.`,
+          severity: "advisory",
+          message: `Advisory heuristic: unmeasured assume() in "${fnName}" without event()/target() discard tracking; verify runtime discard rate.`,
         });
       }
     }
@@ -1263,7 +1268,7 @@ function scanRustFile(file, ctx, findings) {
     });
   }
 
-  // Unmeasured prop_assume!
+  // Unmeasured prop_assume! (advisory lexical heuristic)
   const rsAssumeRe = /\bprop_assume!\s*\(/g;
   while ((m = rsAssumeRe.exec(codeMask)) !== null) {
     if (!/\b(?:max_global_rejects|max_local_rejects)\b/.test(codeMask)) {
@@ -1271,7 +1276,9 @@ function scanRustFile(file, ctx, findings) {
         file,
         line: lineOf(m.index),
         rule: "unmeasured-pbt-precondition",
-        message: "Unmeasured prop_assume!() without explicit reject budget configuration.",
+        severity: "advisory",
+        message:
+          "Advisory heuristic: unmeasured prop_assume!() without explicit reject budget configuration; verify runtime discard rate.",
       });
     }
   }
@@ -1279,16 +1286,23 @@ function scanRustFile(file, ctx, findings) {
 
 function formatTextReport(result) {
   const lines = [];
-  if (result.findings.length === 0) {
+  if (result.summary.blockingCount === 0 && result.summary.advisoryCount === 0) {
     lines.push(
       `PASS: 0 weak-assertion findings across ${result.scannedFiles.length} scanned file(s).`,
     );
-  } else {
+  } else if (result.summary.blockingCount === 0) {
     lines.push(
-      `FAIL: ${result.findings.length} weak-assertion finding(s) across ${result.scannedFiles.length} scanned file(s):`,
+      `PASS (${result.summary.advisoryCount} advisory heuristic finding(s)) across ${result.scannedFiles.length} scanned file(s):`,
     );
     for (const f of result.findings) {
-      lines.push(`  ${f.file}:${f.line} [${f.rule}] ${f.message}`);
+      lines.push(`  ${f.file}:${f.line} [${f.severity}] [${f.rule}] ${f.message}`);
+    }
+  } else {
+    lines.push(
+      `FAIL: ${result.summary.blockingCount} blocking and ${result.summary.advisoryCount} advisory finding(s) across ${result.scannedFiles.length} scanned file(s):`,
+    );
+    for (const f of result.findings) {
+      lines.push(`  ${f.file}:${f.line} [${f.severity}] [${f.rule}] ${f.message}`);
     }
   }
   if (result.unsupportedFiles.length > 0) {
@@ -1355,7 +1369,16 @@ function main() {
     else if (lang === "rs") scanRustFile(item.display, ctx, findings);
   }
 
+  for (const f of findings) {
+    if (!f.severity) {
+      f.severity = ADVISORY_RULES.has(f.rule) ? "advisory" : "error";
+    }
+  }
+
   findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule));
+
+  const blockingCount = findings.filter((f) => f.severity !== "advisory").length;
+  const advisoryCount = findings.length - blockingCount;
 
   if (unsupportedFiles.length > 0) {
     process.stderr.write(
@@ -1364,7 +1387,7 @@ function main() {
   }
 
   const result = {
-    ok: findings.length === 0,
+    ok: blockingCount === 0,
     supportedExtensions: SUPPORTED_EXTENSIONS,
     scannedFiles,
     unsupportedFiles,
@@ -1373,6 +1396,8 @@ function main() {
       scannedCount: scannedFiles.length,
       unsupportedCount: unsupportedFiles.length,
       findingCount: findings.length,
+      blockingCount,
+      advisoryCount,
     },
   };
 
@@ -1382,7 +1407,7 @@ function main() {
     process.stdout.write(formatTextReport(result));
   }
 
-  process.exit(findings.length > 0 ? 1 : 0);
+  process.exit(blockingCount > 0 ? 1 : 0);
 }
 
 main();

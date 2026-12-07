@@ -14,9 +14,13 @@ legacy-symbol scan, and trunk-based PR batch anti-rot caps.
 
 Options:
   --ledger <path>                  Required path to untangle-ledger.json
-  --batch <BATCH-ID>               Required batch_id in pr_batches[]
+  --batch <BATCH-ID>               Batch ID in pr_batches[] (required except ledger-level diagnostic_noop)
   --repo <dir>                     Git repository root (default: cwd)
+  --candidate-sha <sha>            Expected candidate commit SHA to merge (default: live HEAD)
+  --allow-historical-sha           Explicitly permit auditing a historical commit != live HEAD
+  --pass3-receipt <path>           Optional pass3-verify-gate.mjs JSON output to verify & import
   --check-legacy-pattern <pat>     Retired symbol substring or /regex/flags (repeatable)
+  --include-docs                   Include historical changelogs/release-notes/ADRs in legacy scan
   --quarantine-allowlist <json>    JSON array of quarantined repo-relative paths
                                    (or { "paths": [...] }) excluded from legacy scan
   --now-utc <iso>                  Override current UTC ISO-8601 clock for age check
@@ -43,12 +47,20 @@ const VALID_STAGES = new Set([
   "switch",
   "contract",
 ]);
+const VALID_MODES = new Set(["edit", "diagnostic_noop"]);
 const VALID_TIER_RE = /^(?:tier1_private|tier2_[a-z0-9_]+)$/;
-const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
+const HEX_SHA_RE = /^[0-9a-f]{7,64}$/i;
+
+const MAX_COVERAGE_DROP_CEILING_PP = 5.0;
+const DEFAULT_STOP_BUDGET = Object.freeze({
+  max_diff_loc_per_pr: 400,
+  max_branch_age_hours: 24,
+  max_open_prs: 3,
+});
 
 const RELEASED_CONTRACT_MATCHERS = [
-  { kind: "ddl", re: /\.sql$/i },
-  { kind: "ddl", re: /(?:^|\/)(?:migrations|drizzle|prisma\/migrations)\//i },
+  { kind: "ddl", re: /(?:^|\/)(?:migrations|drizzle|prisma\/migrations|db\/schema|schema\/migrations)\//i },
+  { kind: "ddl", re: /(?:^|\/)schema\.sql$/i },
   { kind: "public_api_contract", re: /(?:^|\/)openapi[^/]*\.(?:ya?ml|json)$/i },
   { kind: "public_api_contract", re: /\.(?:proto|graphql|gql)$/i },
   { kind: "public_api_contract", re: /(?:^|\/)contracts\//i },
@@ -58,6 +70,13 @@ const RELEASED_CONTRACT_MATCHERS = [
   { kind: "exported_sdk_entrypoint", re: /(?:^|\/)(?:public[-_]?api|exports)\.(?:[mc]?[jt]sx?|d\.ts)$/i },
   { kind: "exported_sdk_entrypoint", re: /(?:^|\/)index\.d\.ts$/i },
 ];
+
+const SQL_DDL_STATEMENT_RE =
+  /\b(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+|MATERIALIZED\s+|UNIQUE\s+)?(?:TABLE|VIEW|INDEX|SCHEMA|TYPE|ENUM|DOMAIN|COLUMN|CONSTRAINT|SEQUENCE|TRIGGER|FUNCTION|PROCEDURE|POLICY|EXTENSION|DATABASE|ROLE|RULE)\b/i;
+const SQL_DDL_LEADING_RE = /^\s*(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\b/im;
+
+const HISTORICAL_DOC_PATH_RE =
+  /(?:^|\/)(?:changelog[^/]*|release[-_]?notes[^/]*|history[^/]*|historical[^/]*|migration[-_]?notes[^/]*|news)\.(?:md|markdown|rst|txt)$|(?:^|\/)docs\/(?:adrs?|changelogs?|release[-_]?notes|history|postmortems)\/.*\.(?:md|markdown|rst)$/i;
 
 const RFC3339_TIMESTAMP_RE =
   /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
@@ -148,12 +167,72 @@ function parseStrictRfc3339Ms(raw, label) {
   return ms;
 }
 
-function classifyReleasedContractPath(relPath) {
+function stripSqlCommentsAndLiterals(sql) {
+  let out = "";
+  let i = 0;
+  while (i < sql.length) {
+    const ch = sql[i];
+    const next = sql[i + 1];
+    if (ch === "-" && next === "-") {
+      while (i < sql.length && sql[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      i += 2;
+      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
+      if (i < sql.length) i += 2;
+      out += " ";
+      continue;
+    }
+    if (ch === "'") {
+      i += 1;
+      while (i < sql.length) {
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " '' ";
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function sqlDiffContainsDdl(repoDir, baseSha, headSha, relPath) {
+  const diffRes = runGit(
+    repoDir,
+    ["diff", "-U0", `${baseSha}..${headSha}`, "--", relPath],
+    { allowFail: true },
+  );
+  if (!diffRes.ok) return false;
+  const changedLines = [];
+  for (const line of diffRes.stdout.split(/\r?\n/)) {
+    if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) continue;
+    if (line.startsWith("+") || line.startsWith("-")) {
+      changedLines.push(line.slice(1));
+    }
+  }
+  const stripped = stripSqlCommentsAndLiterals(changedLines.join("\n"));
+  return SQL_DDL_STATEMENT_RE.test(stripped) || SQL_DDL_LEADING_RE.test(stripped);
+}
+
+function classifyReleasedContractPath(repoDir, baseSha, headSha, relPath) {
   const norm = normalizePosixPath(relPath);
   for (const matcher of RELEASED_CONTRACT_MATCHERS) {
     if (matcher.re.test(norm)) {
       return matcher.kind;
     }
+  }
+  if (/\.sql$/i.test(norm) && sqlDiffContainsDdl(repoDir, baseSha, headSha, norm)) {
+    return "ddl";
   }
   return null;
 }
@@ -181,13 +260,22 @@ function isNonNegativeInteger(value) {
   return typeof value === "number" && Number.isInteger(value) && value >= 0;
 }
 
-function assertHexSha(value, label) {
-  if (typeof value !== "string" || !HEX_SHA_RE.test(value)) {
+function assertHexSha(value, label, maxHexLen = 64) {
+  if (typeof value !== "string" || !HEX_SHA_RE.test(value) || value.length > maxHexLen) {
     throw new GateError(
       2,
-      `${label} must be a strict 7-40 character hex commit SHA (got ${JSON.stringify(value)})`,
+      `${label} must be a strict 7-${maxHexLen} character hex commit SHA/OID (got ${JSON.stringify(value)})`,
     );
   }
+}
+
+function detectRepoObjectFormat(repoDir) {
+  const res = runGit(repoDir, ["rev-parse", "--show-object-format"], { allowFail: true });
+  const fmt = res.ok ? res.stdout.trim().toLowerCase() : "sha1";
+  if (fmt === "sha256") {
+    return { format: "sha256", maxHexLen: 64 };
+  }
+  return { format: "sha1", maxHexLen: 40 };
 }
 
 function cleanEnv() {
@@ -250,7 +338,11 @@ function parseCli(argv) {
         ledger: { type: "string" },
         batch: { type: "string" },
         repo: { type: "string" },
+        "candidate-sha": { type: "string" },
+        "allow-historical-sha": { type: "boolean", default: false },
+        "pass3-receipt": { type: "string" },
         "check-legacy-pattern": { type: "string", multiple: true },
+        "include-docs": { type: "boolean", default: false },
         "quarantine-allowlist": { type: "string" },
         "now-utc": { type: "string" },
         format: { type: "string", default: "json" },
@@ -274,7 +366,7 @@ function parseCli(argv) {
   if (!isNonEmptyString(values.ledger)) {
     throw new GateError(2, "Missing required --ledger <path>");
   }
-  if (!isNonEmptyString(values.batch)) {
+  if (values.batch !== undefined && !isNonEmptyString(values.batch)) {
     throw new GateError(2, "Missing required --batch <BATCH-ID>");
   }
 
@@ -291,15 +383,30 @@ function parseCli(argv) {
   }
   const topLevelRes = runGit(repoDir, ["rev-parse", "--show-toplevel"]);
   const repoRoot = canonicalRealpath(topLevelRes.stdout.trim());
+  const objectFormat = detectRepoObjectFormat(repoRoot);
+
+  if (values["candidate-sha"] !== undefined && values["allow-historical-sha"]) {
+    throw new GateError(2, "Cannot combine --candidate-sha with --allow-historical-sha");
+  }
+  const candidateSha =
+    values["candidate-sha"] !== undefined ? values["candidate-sha"].trim() : null;
+  if (candidateSha !== null) {
+    assertHexSha(candidateSha, "--candidate-sha", objectFormat.maxHexLen);
+  }
 
   const patterns = (values["check-legacy-pattern"] ?? []).map((raw) => compilePattern(raw));
 
   return {
     help: false,
     ledgerPath: resolve(values.ledger),
-    batchId: values.batch.trim(),
+    batchId: values.batch ? values.batch.trim() : null,
     repoDir: repoRoot,
+    objectFormat,
+    candidateSha,
+    allowHistoricalSha: Boolean(values["allow-historical-sha"]),
+    pass3ReceiptPath: values["pass3-receipt"] ? resolve(values["pass3-receipt"]) : null,
     patterns,
+    includeDocs: Boolean(values["include-docs"]),
     quarantineAllowlistPath: values["quarantine-allowlist"]
       ? resolve(values["quarantine-allowlist"])
       : null,
@@ -872,7 +979,209 @@ function readJsonFile(filePath, label) {
   }
 }
 
-function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso) {
+function validatePass3ReceiptSchema(raw, label, maxHexLen) {
+  if (!isPlainObject(raw)) {
+    throw new GateError(2, `${label} must be a JSON object`);
+  }
+  if (raw.schema_version !== undefined && raw.schema_version !== "1.0") {
+    throw new GateError(
+      2,
+      `${label}.schema_version must be "1.0" (got ${JSON.stringify(raw.schema_version)})`,
+    );
+  }
+  assertHexSha(raw.head_sha, `${label}.head_sha`, maxHexLen);
+  if (raw.head_tree_oid !== undefined && raw.head_tree_oid !== null) {
+    assertHexSha(raw.head_tree_oid, `${label}.head_tree_oid`, maxHexLen);
+  }
+  if (!isNonEmptyString(raw.status)) {
+    throw new GateError(2, `${label}.status must be a non-empty string`);
+  }
+  return raw;
+}
+
+function collectPass3Receipts(batch, cliPass3Receipt, maxHexLen) {
+  const receipts = [];
+  if (cliPass3Receipt !== null) {
+    receipts.push({
+      label: "--pass3-receipt",
+      receipt: validatePass3ReceiptSchema(cliPass3Receipt, "--pass3-receipt", maxHexLen),
+    });
+  }
+  if (batch && batch.pass3_receipt !== undefined && batch.pass3_receipt !== null) {
+    receipts.push({
+      label: `Batch "${batch.batch_id}" pass3_receipt`,
+      receipt: validatePass3ReceiptSchema(
+        batch.pass3_receipt,
+        `Batch "${batch.batch_id}" pass3_receipt`,
+        maxHexLen,
+      ),
+    });
+  }
+  const nested =
+    batch &&
+    isPlainObject(batch.loop_receipts) &&
+    isPlainObject(batch.loop_receipts.step5_sha_locked_review)
+      ? batch.loop_receipts.step5_sha_locked_review.pass3_receipt
+      : undefined;
+  if (nested !== undefined && nested !== null) {
+    receipts.push({
+      label: `Batch "${batch.batch_id}" step5_sha_locked_review.pass3_receipt`,
+      receipt: validatePass3ReceiptSchema(
+        nested,
+        `Batch "${batch.batch_id}" step5_sha_locked_review.pass3_receipt`,
+        maxHexLen,
+      ),
+    });
+  }
+  return receipts;
+}
+
+function evaluatePass3Receipts(pass3Receipts, violations) {
+  if (pass3Receipts.length === 0) {
+    return null;
+  }
+  let summary = null;
+  for (const { label, receipt } of pass3Receipts) {
+    if (receipt.status !== "PASS" || (receipt.exit_code !== undefined && receipt.exit_code !== 0)) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_status",
+        message: `${label} did not PASS (status=${JSON.stringify(receipt.status)}, exit_code=${JSON.stringify(receipt.exit_code ?? null)})`,
+      });
+    }
+    if (
+      isPlainObject(receipt.gate_summary) &&
+      receipt.gate_summary.gate_status !== undefined &&
+      receipt.gate_summary.gate_status !== "PASS"
+    ) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_gate_summary",
+        message: `${label}.gate_summary.gate_status must be "PASS" (got ${JSON.stringify(receipt.gate_summary.gate_status)})`,
+      });
+    }
+    const anchorErrCount = Array.isArray(receipt.anchor_and_verdict_errors)
+      ? receipt.anchor_and_verdict_errors.length
+      : 0;
+    const gateErrCount = Array.isArray(receipt.gate_errors) ? receipt.gate_errors.length : 0;
+    if (anchorErrCount > 0 || gateErrCount > 0) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_errors",
+        message: `${label} reported ${anchorErrCount} anchor/verdict error(s) and ${gateErrCount} gate error(s)`,
+      });
+    }
+
+    const counters = isPlainObject(receipt.deterministic_counters)
+      ? receipt.deterministic_counters
+      : null;
+    const recSummary = isPlainObject(receipt.summary) ? receipt.summary : null;
+    const sev = isPlainObject(counters?.confirmed_by_severity) ? counters.confirmed_by_severity : null;
+    let blockingFindings = 0;
+    if (typeof receipt.blocking_findings === "number") {
+      blockingFindings = receipt.blocking_findings;
+    } else if (typeof receipt.blocking_findings_count === "number") {
+      blockingFindings = receipt.blocking_findings_count;
+    } else if (typeof recSummary?.blocking_findings === "number") {
+      blockingFindings = recSummary.blocking_findings;
+    } else if (typeof recSummary?.blocking_findings_count === "number") {
+      blockingFindings = recSummary.blocking_findings_count;
+    } else if (sev) {
+      blockingFindings = (Number(sev.P0) || 0) + (Number(sev.P1) || 0);
+    }
+    if (!Number.isFinite(blockingFindings) || blockingFindings > 0) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_blocking_findings",
+        message: `${label} has ${blockingFindings} blocking finding(s); merge requires 0 blocking findings`,
+      });
+    }
+
+    const deletionsRescued =
+      typeof recSummary?.deletions_rescued === "number"
+        ? recSummary.deletions_rescued
+        : typeof counters?.deletions_rescued === "number"
+          ? counters.deletions_rescued
+          : 0;
+    const preservationPassed =
+      receipt.preservation_passed !== false && deletionsRescued === 0;
+    if (!preservationPassed) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_preservation",
+        message: `${label} failed deletion preservation (preservation_passed=${JSON.stringify(receipt.preservation_passed ?? null)}, deletions_rescued=${deletionsRescued})`,
+      });
+    }
+
+    let unresolvedBlockingProbes = 0;
+    if (Array.isArray(receipt.unverified_runtime_probes)) {
+      for (const probe of receipt.unverified_runtime_probes) {
+        if (
+          isPlainObject(probe) &&
+          (probe.resolved === true ||
+            probe.status === "RESOLVED" ||
+            probe.blocking === false)
+        ) {
+          continue;
+        }
+        unresolvedBlockingProbes += 1;
+      }
+    } else if (typeof receipt.unverified_runtime_probes === "number") {
+      unresolvedBlockingProbes = Math.max(0, receipt.unverified_runtime_probes);
+    } else if (typeof recSummary?.unverified_runtime === "number") {
+      unresolvedBlockingProbes = Math.max(0, recSummary.unverified_runtime);
+    } else if (typeof counters?.unverified_runtime === "number") {
+      unresolvedBlockingProbes = Math.max(0, counters.unverified_runtime);
+    }
+    if (unresolvedBlockingProbes > 0) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_unverified_runtime_probes",
+        message: `${label} has ${unresolvedBlockingProbes} unresolved blocking unverified_runtime_probes entry/entries`,
+      });
+    }
+
+    if (
+      receipt.non_functional_gates_passed === false ||
+      (isNonEmptyString(receipt.non_functional_gates_status) &&
+        !["PASS", "PASSED"].includes(receipt.non_functional_gates_status.trim().toUpperCase()))
+    ) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_non_functional_gates",
+        message: `${label} reported failed non-functional gates`,
+      });
+    }
+
+    summary = {
+      imported: true,
+      status: receipt.status,
+      head_sha: receipt.head_sha,
+      head_tree_oid: receipt.head_tree_oid ?? null,
+      blocking_findings: blockingFindings,
+      unresolved_blocking_probes: unresolvedBlockingProbes,
+      preservation_passed: preservationPassed,
+    };
+  }
+  return summary;
+}
+
+function hasDiagnosticEvidence(ledger, batch) {
+  if (batch && isNonEmptyString(batch.diagnostic_reason)) return true;
+  if (isNonEmptyString(ledger.diagnostic_reason)) return true;
+  if (isPlainObject(ledger.stop_budget) && isNonEmptyString(ledger.stop_budget.stop_reason)) {
+    return true;
+  }
+  if (Array.isArray(ledger.deferred_cold_paths) && ledger.deferred_cold_paths.length > 0) {
+    return true;
+  }
+  if (Array.isArray(ledger.route_queue) && ledger.route_queue.length > 0) {
+    return true;
+  }
+  return false;
+}
+
+function validateLedgerHeader(ledger, maxHexLen) {
   if (!isPlainObject(ledger)) {
     throw new GateError(2, "untangle-ledger root must be a JSON object");
   }
@@ -894,11 +1203,23 @@ function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso) {
       `release_status must be "pre-release" or "released" (got ${JSON.stringify(ledger.release_status)})`,
     );
   }
+  if (ledger.mode !== undefined && !VALID_MODES.has(ledger.mode)) {
+    throw new GateError(
+      2,
+      `untangle-ledger mode must be "edit" or "diagnostic_noop" (got ${JSON.stringify(ledger.mode)})`,
+    );
+  }
 
   let maxAllowedCoverageDropPp = 2.5;
   if (ledger.max_allowed_coverage_drop_pp !== undefined) {
     if (!isFiniteNonNegative(ledger.max_allowed_coverage_drop_pp)) {
       throw new GateError(2, "max_allowed_coverage_drop_pp must be a finite non-negative number");
+    }
+    if (ledger.max_allowed_coverage_drop_pp > MAX_COVERAGE_DROP_CEILING_PP) {
+      throw new GateError(
+        2,
+        `max_allowed_coverage_drop_pp (${ledger.max_allowed_coverage_drop_pp}) exceeds hard policy ceiling of ${MAX_COVERAGE_DROP_CEILING_PP.toFixed(1)} pp`,
+      );
     }
     maxAllowedCoverageDropPp = ledger.max_allowed_coverage_drop_pp;
   }
@@ -908,11 +1229,11 @@ function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso) {
   }
   const budget = ledger.stop_budget;
   for (const field of ["max_diff_loc_per_pr", "max_open_prs", "current_open_prs"]) {
-    if (!isNonNegativeInteger(budget[field])) {
+    if (budget[field] !== undefined && !isNonNegativeInteger(budget[field])) {
       throw new GateError(2, `stop_budget.${field} must be a non-negative integer`);
     }
   }
-  if (!isFiniteNonNegative(budget.max_branch_age_hours)) {
+  if (budget.max_branch_age_hours !== undefined && !isFiniteNonNegative(budget.max_branch_age_hours)) {
     throw new GateError(2, "stop_budget.max_branch_age_hours must be a finite non-negative number");
   }
   if (budget.max_batches !== undefined && !isNonNegativeInteger(budget.max_batches)) {
@@ -920,7 +1241,10 @@ function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso) {
   }
 
   if (ledger.characterization_baseline_sha !== undefined && ledger.characterization_baseline_sha !== null) {
-    assertHexSha(ledger.characterization_baseline_sha, "characterization_baseline_sha");
+    assertHexSha(ledger.characterization_baseline_sha, "characterization_baseline_sha", maxHexLen);
+  }
+  if (ledger.characterization_baseline_tree !== undefined && ledger.characterization_baseline_tree !== null) {
+    assertHexSha(ledger.characterization_baseline_tree, "characterization_baseline_tree", maxHexLen);
   }
 
   const lockedBaselineTestPaths = [];
@@ -942,6 +1266,15 @@ function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso) {
     throw new GateError(2, "pr_batches must be an array");
   }
 
+  return { maxAllowedCoverageDropPp, lockedBaselineTestPaths };
+}
+
+function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso, maxHexLen = 64) {
+  const { maxAllowedCoverageDropPp, lockedBaselineTestPaths } = validateLedgerHeader(
+    ledger,
+    maxHexLen,
+  );
+
   const matches = ledger.pr_batches.filter(
     (item) => isPlainObject(item) && item.batch_id === batchId,
   );
@@ -953,6 +1286,13 @@ function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso) {
   }
 
   const batch = matches[0];
+  if (batch.mode !== undefined && !VALID_MODES.has(batch.mode)) {
+    throw new GateError(
+      2,
+      `Batch "${batchId}" mode must be "edit" or "diagnostic_noop" (got ${JSON.stringify(batch.mode)})`,
+    );
+  }
+  const effectiveMode = batch.mode ?? ledger.mode ?? "edit";
   const createdMs = parseStrictRfc3339Ms(batch.created_at_utc, `Batch "${batchId}" created_at_utc`);
   if (createdMs > nowMs + MAX_CLOCK_SKEW_MS) {
     throw new GateError(
@@ -987,21 +1327,74 @@ function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso) {
   if (!isPlainObject(batch.loop_receipts)) {
     throw new GateError(2, `Batch "${batchId}" loop_receipts must be an object`);
   }
-  assertHexSha(batch.loop_receipts.step1_migrate_sha, `Batch "${batchId}" loop_receipts.step1_migrate_sha`);
-  assertHexSha(batch.loop_receipts.step3_delete_sha, `Batch "${batchId}" loop_receipts.step3_delete_sha`);
-  if (isPlainObject(batch.loop_receipts.step5_sha_locked_review)) {
+  assertHexSha(
+    batch.loop_receipts.step1_migrate_sha,
+    `Batch "${batchId}" loop_receipts.step1_migrate_sha`,
+    maxHexLen,
+  );
+  assertHexSha(
+    batch.loop_receipts.step3_delete_sha,
+    `Batch "${batchId}" loop_receipts.step3_delete_sha`,
+    maxHexLen,
+  );
+  if (
+    batch.loop_receipts.candidate_sha !== undefined &&
+    batch.loop_receipts.candidate_sha !== null
+  ) {
+    assertHexSha(
+      batch.loop_receipts.candidate_sha,
+      `Batch "${batchId}" loop_receipts.candidate_sha`,
+      maxHexLen,
+    );
+  }
+  for (const stepName of ["step2_verify_after_migrate", "step4_verify_after_delete"]) {
+    const rec = batch.loop_receipts[stepName];
+    if (!isPlainObject(rec)) continue;
+    if (rec.tested_sha !== undefined && rec.tested_sha !== null) {
+      assertHexSha(rec.tested_sha, `Batch "${batchId}" loop_receipts.${stepName}.tested_sha`, maxHexLen);
+    }
+    if (rec.tested_tree_oid !== undefined && rec.tested_tree_oid !== null) {
+      assertHexSha(
+        rec.tested_tree_oid,
+        `Batch "${batchId}" loop_receipts.${stepName}.tested_tree_oid`,
+        maxHexLen,
+      );
+    }
+    if (rec.baseline_tree_oid !== undefined && rec.baseline_tree_oid !== null) {
+      assertHexSha(
+        rec.baseline_tree_oid,
+        `Batch "${batchId}" loop_receipts.${stepName}.baseline_tree_oid`,
+        maxHexLen,
+      );
+    }
+  }
+  if (
+    isPlainObject(batch.loop_receipts.step5_sha_locked_review) &&
+    batch.loop_receipts.step5_sha_locked_review.reviewed_sha !== undefined
+  ) {
     assertHexSha(
       batch.loop_receipts.step5_sha_locked_review.reviewed_sha,
       `Batch "${batchId}" loop_receipts.step5_sha_locked_review.reviewed_sha`,
+      maxHexLen,
     );
   }
 
-  return { batch, maxAllowedCoverageDropPp, lockedBaselineTestPaths, createdMs };
+  return { batch, effectiveMode, maxAllowedCoverageDropPp, lockedBaselineTestPaths, createdMs };
 }
 
-function resolveCommitOid(repoDir, ref) {
+function resolveCommitOid(repoDir, ref, { requireCommitObject = false } = {}) {
   if (!isNonEmptyString(ref)) return null;
+  if (requireCommitObject) {
+    const typeRes = runGit(repoDir, ["cat-file", "-t", "--", ref], { allowFail: true });
+    if (!typeRes.ok || typeRes.stdout.trim() !== "commit") return null;
+  }
   const res = runGit(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`], { allowFail: true });
+  return res.ok ? res.stdout.trim() : null;
+}
+
+function resolveTreeOid(repoDir, commitOid) {
+  if (!isNonEmptyString(commitOid)) return null;
+  const res = runGit(repoDir, ["rev-parse", "--verify", `${commitOid}^{tree}`], { allowFail: true });
   return res.ok ? res.stdout.trim() : null;
 }
 
@@ -1010,18 +1403,28 @@ function isAncestor(repoDir, olderSha, newerSha) {
   return res.ok;
 }
 
-function checkGitAncestryAndParity(repoDir, ledger, batch) {
+function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, pass3Receipts) {
   const violations = [];
   const receipts = batch.loop_receipts;
+  const isDiagnosticNoop = effectiveMode === "diagnostic_noop";
 
   const rawMigrate = receipts.step1_migrate_sha;
   const rawDelete = receipts.step3_delete_sha;
+  const rawCandidate =
+    receipts.candidate_sha !== undefined && receipts.candidate_sha !== null
+      ? receipts.candidate_sha
+      : rawDelete;
   const reviewObj = isPlainObject(receipts.step5_sha_locked_review)
     ? receipts.step5_sha_locked_review
     : null;
-  const rawReviewed = reviewObj ? reviewObj.reviewed_sha : null;
+  const rawReviewed =
+    reviewObj && isNonEmptyString(reviewObj.reviewed_sha)
+      ? reviewObj.reviewed_sha
+      : pass3Receipts.length > 0
+        ? pass3Receipts[0].receipt.head_sha
+        : null;
 
-  const migrateOid = resolveCommitOid(repoDir, rawMigrate);
+  const migrateOid = resolveCommitOid(repoDir, rawMigrate, { requireCommitObject: true });
   if (!migrateOid) {
     violations.push({
       code: 3,
@@ -1030,12 +1433,24 @@ function checkGitAncestryAndParity(repoDir, ledger, batch) {
     });
   }
 
-  const deleteOid = resolveCommitOid(repoDir, rawDelete);
+  const deleteOid = resolveCommitOid(repoDir, rawDelete, { requireCommitObject: true });
   if (!deleteOid) {
     violations.push({
       code: 3,
       check: "git_commit_step3_delete",
       message: `step3_delete_sha (${JSON.stringify(rawDelete)}) is missing or not a valid git commit`,
+    });
+  }
+
+  const candidateOid =
+    rawCandidate === rawDelete
+      ? deleteOid
+      : resolveCommitOid(repoDir, rawCandidate, { requireCommitObject: true });
+  if (rawCandidate !== rawDelete && !candidateOid) {
+    violations.push({
+      code: 3,
+      check: "git_commit_candidate",
+      message: `candidate_sha (${JSON.stringify(rawCandidate)}) is missing or not a valid git commit`,
     });
   }
 
@@ -1047,18 +1462,82 @@ function checkGitAncestryAndParity(repoDir, ledger, batch) {
     });
   }
 
-  const reviewedOid = resolveCommitOid(repoDir, rawReviewed);
-  if (!isNonEmptyString(rawReviewed) || !reviewedOid || rawReviewed !== rawDelete || reviewedOid !== deleteOid) {
+  if (deleteOid && candidateOid && !isAncestor(repoDir, deleteOid, candidateOid)) {
     violations.push({
       code: 3,
-      check: "sha_locked_review_parity",
-      message: `step5_sha_locked_review.reviewed_sha (${JSON.stringify(rawReviewed)}) must exactly match step3_delete_sha (${JSON.stringify(rawDelete)})`,
+      check: "git_ancestry_delete_to_candidate",
+      message: `step3_delete_sha (${deleteOid.slice(0, 12)}) is not an ancestor of candidate_sha (${candidateOid.slice(0, 12)})`,
     });
   }
 
+  // Bind batch candidate SHA to live HEAD or explicit --candidate-sha unless --allow-historical-sha is set
+  let expectedCandidateOid = null;
+  if (opts.candidateSha) {
+    expectedCandidateOid = resolveCommitOid(repoDir, opts.candidateSha, { requireCommitObject: true });
+    if (!expectedCandidateOid) {
+      violations.push({
+        code: 3,
+        check: "git_commit_candidate",
+        message: `--candidate-sha (${JSON.stringify(opts.candidateSha)}) is not a valid git commit`,
+      });
+    }
+  } else if (!opts.allowHistoricalSha) {
+    expectedCandidateOid = resolveCommitOid(repoDir, "HEAD");
+    if (!expectedCandidateOid) {
+      violations.push({
+        code: 3,
+        check: "git_commit_candidate",
+        message: "Unable to resolve live repository HEAD commit",
+      });
+    }
+  }
+  if (expectedCandidateOid && candidateOid && candidateOid !== expectedCandidateOid) {
+    violations.push({
+      code: 3,
+      check: "candidate_head_parity",
+      message: `Batch candidate commit (${candidateOid.slice(0, 12)}) does not match expected candidate/HEAD (${expectedCandidateOid.slice(0, 12)}); re-verify and re-review the current candidate commit or pass --allow-historical-sha for explicit historical audit`,
+    });
+  }
+
+  const reviewedOid = resolveCommitOid(repoDir, rawReviewed, { requireCommitObject: true });
+  if (!isDiagnosticNoop || isNonEmptyString(rawReviewed)) {
+    if (!isNonEmptyString(rawReviewed) || !reviewedOid || !candidateOid || reviewedOid !== candidateOid) {
+      violations.push({
+        code: 3,
+        check: "sha_locked_review_parity",
+        message: `step5_sha_locked_review.reviewed_sha (${JSON.stringify(rawReviewed)}) must resolve to candidate commit (${JSON.stringify(rawCandidate)})`,
+      });
+    }
+  }
+
+  // Bind imported pass3-verify-gate.mjs receipts to exact candidate SHA & tree OID
+  const candidateTreeOid = candidateOid ? resolveTreeOid(repoDir, candidateOid) : null;
+  for (const { label, receipt } of pass3Receipts) {
+    const p3HeadOid = resolveCommitOid(repoDir, receipt.head_sha, { requireCommitObject: true });
+    if (!p3HeadOid || (candidateOid && p3HeadOid !== candidateOid)) {
+      violations.push({
+        code: 3,
+        check: "pass3_receipt_sha_parity",
+        message: `${label}.head_sha (${JSON.stringify(receipt.head_sha)}) does not match candidate commit (${candidateOid ? candidateOid.slice(0, 12) : "unresolved"})`,
+      });
+    }
+    if (isNonEmptyString(receipt.head_tree_oid) && candidateTreeOid) {
+      if (receipt.head_tree_oid.toLowerCase() !== candidateTreeOid) {
+        violations.push({
+          code: 3,
+          check: "pass3_receipt_tree_parity",
+          message: `${label}.head_tree_oid (${JSON.stringify(receipt.head_tree_oid)}) does not match candidate commit tree (${JSON.stringify(candidateTreeOid)})`,
+        });
+      }
+    }
+  }
+
   let baseOid = null;
+  let baseTreeOid = null;
   if (ledger.characterization_baseline_sha !== undefined && ledger.characterization_baseline_sha !== null) {
-    const baselineOid = resolveCommitOid(repoDir, ledger.characterization_baseline_sha);
+    const baselineOid = resolveCommitOid(repoDir, ledger.characterization_baseline_sha, {
+      requireCommitObject: true,
+    });
     if (!baselineOid) {
       violations.push({
         code: 3,
@@ -1067,6 +1546,7 @@ function checkGitAncestryAndParity(repoDir, ledger, batch) {
       });
     } else {
       baseOid = baselineOid;
+      baseTreeOid = resolveTreeOid(repoDir, baselineOid);
       if (migrateOid && !isAncestor(repoDir, baselineOid, migrateOid)) {
         violations.push({
           code: 3,
@@ -1078,13 +1558,11 @@ function checkGitAncestryAndParity(repoDir, ledger, batch) {
         ledger.characterization_baseline_tree !== undefined &&
         ledger.characterization_baseline_tree !== null
       ) {
-        const treeRes = runGit(repoDir, ["rev-parse", `${baselineOid}^{tree}`], { allowFail: true });
-        const actualTree = treeRes.ok ? treeRes.stdout.trim() : null;
-        if (actualTree !== ledger.characterization_baseline_tree) {
+        if (baseTreeOid !== ledger.characterization_baseline_tree.toLowerCase()) {
           violations.push({
             code: 3,
             check: "baseline_tree_parity",
-            message: `characterization_baseline_tree (${JSON.stringify(ledger.characterization_baseline_tree)}) does not match baseline commit tree (${JSON.stringify(actualTree)})`,
+            message: `characterization_baseline_tree (${JSON.stringify(ledger.characterization_baseline_tree)}) does not match baseline commit tree (${JSON.stringify(baseTreeOid)})`,
           });
         }
       }
@@ -1097,16 +1575,17 @@ function checkGitAncestryAndParity(repoDir, ledger, batch) {
         check: "git_base_branch",
         message: `base_branch (${JSON.stringify(ledger.base_branch)}) could not be resolved to a commit`,
       });
-    } else if (deleteOid) {
-      const mb = runGit(repoDir, ["merge-base", branchOid, deleteOid], { allowFail: true });
+    } else if (candidateOid) {
+      const mb = runGit(repoDir, ["merge-base", branchOid, candidateOid], { allowFail: true });
       if (!mb.ok || !mb.stdout.trim()) {
         violations.push({
           code: 3,
           check: "git_base_branch",
-          message: `Could not compute merge-base between base_branch "${ledger.base_branch}" and step3_delete_sha`,
+          message: `Could not compute merge-base between base_branch "${ledger.base_branch}" and candidate commit`,
         });
       } else {
         baseOid = mb.stdout.trim();
+        baseTreeOid = resolveTreeOid(repoDir, baseOid);
         if (migrateOid && !isAncestor(repoDir, baseOid, migrateOid)) {
           violations.push({
             code: 3,
@@ -1123,12 +1602,51 @@ function checkGitAncestryAndParity(repoDir, ledger, batch) {
     );
   }
 
+  // Bind step2 / step4 verification receipts to exact tested commit SHA and tree OIDs
+  const receiptBindings = [
+    ["step2_verify_after_migrate", receipts.step2_verify_after_migrate, migrateOid],
+    ["step4_verify_after_delete", receipts.step4_verify_after_delete, candidateOid],
+  ];
+  for (const [stepName, rec, expectedOid] of receiptBindings) {
+    if (!isPlainObject(rec)) continue;
+    if (isNonEmptyString(rec.tested_sha)) {
+      const testedOid = resolveCommitOid(repoDir, rec.tested_sha, { requireCommitObject: true });
+      if (!testedOid || (expectedOid && testedOid !== expectedOid)) {
+        violations.push({
+          code: 3,
+          check: "verify_receipt_sha_parity",
+          message: `${stepName}.tested_sha (${JSON.stringify(rec.tested_sha)}) does not match expected commit (${expectedOid ? expectedOid.slice(0, 12) : "unresolved"})`,
+        });
+      }
+    }
+    if (isNonEmptyString(rec.tested_tree_oid) && expectedOid) {
+      const expectedTree = resolveTreeOid(repoDir, expectedOid);
+      if (rec.tested_tree_oid.toLowerCase() !== expectedTree) {
+        violations.push({
+          code: 3,
+          check: "verify_receipt_tree_parity",
+          message: `${stepName}.tested_tree_oid (${JSON.stringify(rec.tested_tree_oid)}) does not match commit tree (${JSON.stringify(expectedTree)})`,
+        });
+      }
+    }
+    if (isNonEmptyString(rec.baseline_tree_oid) && baseTreeOid) {
+      if (rec.baseline_tree_oid.toLowerCase() !== baseTreeOid) {
+        violations.push({
+          code: 3,
+          check: "baseline_tree_parity",
+          message: `${stepName}.baseline_tree_oid (${JSON.stringify(rec.baseline_tree_oid)}) does not match baseline commit tree (${JSON.stringify(baseTreeOid)})`,
+        });
+      }
+    }
+  }
+
   return {
     violations,
     shas: {
       base_sha: baseOid,
       step1_migrate_sha: migrateOid,
       step3_delete_sha: deleteOid,
+      candidate_sha: candidateOid,
       reviewed_sha: reviewedOid,
     },
   };
@@ -1158,6 +1676,13 @@ function validateVerifyReceipt(receipt, stepName, maxAllowedCoverageDropPp, viol
       message: `Missing required ${stepName} verification receipt`,
     });
     return;
+  }
+  if (!isNonEmptyString(receipt.tested_sha)) {
+    violations.push({
+      code: 13,
+      check: stepName,
+      message: `${stepName}.tested_sha is required to bind verification to the exact tested commit SHA`,
+    });
   }
   if (receipt.exit_code !== 0) {
     violations.push({
@@ -1193,6 +1718,16 @@ function validateVerifyReceipt(receipt, stepName, maxAllowedCoverageDropPp, viol
   }
 }
 
+function getCommittedTreePaths(repoDir, treeSha) {
+  const res = runGit(repoDir, ["ls-tree", "-r", "-z", "--name-only", "--full-tree", treeSha]);
+  return new Set(
+    res.stdout
+      .split("\0")
+      .filter((p) => p.length > 0)
+      .map((p) => normalizePosixPath(p)),
+  );
+}
+
 function checkLoopExpandContractAndChesterton(
   repoDir,
   ledger,
@@ -1200,9 +1735,69 @@ function checkLoopExpandContractAndChesterton(
   shas,
   maxAllowedCoverageDropPp,
   lockedBaselineTestPaths,
+  effectiveMode,
+  pass3Receipts,
+  allowlist,
 ) {
   const violations = [];
   const receipts = batch.loop_receipts;
+  const targetSha = shas.candidate_sha ?? shas.step3_delete_sha;
+  const changedFiles = getChangedFiles(repoDir, shas.base_sha, targetSha);
+  const changedFileSet = new Set(changedFiles);
+
+  const pass3Summary = evaluatePass3Receipts(pass3Receipts, violations);
+
+  if (effectiveMode === "diagnostic_noop") {
+    const hasEdits =
+      shas.step1_migrate_sha !== shas.base_sha ||
+      shas.step3_delete_sha !== shas.base_sha ||
+      targetSha !== shas.base_sha ||
+      changedFiles.length > 0 ||
+      batch.chesterton_deletions.length > 0;
+    if (hasEdits) {
+      violations.push({
+        code: 13,
+        check: "diagnostic_noop_has_edits",
+        message: `Batch "${batch.batch_id}" declares mode "diagnostic_noop" but contains committed edits or deletions (${changedFiles.length} changed file(s), ${batch.chesterton_deletions.length} deletion(s))`,
+      });
+    }
+    if (!hasDiagnosticEvidence(ledger, batch)) {
+      violations.push({
+        code: 13,
+        check: "diagnostic_noop_missing_reason",
+        message: `Batch "${batch.batch_id}" in mode "diagnostic_noop" requires diagnostic_reason, stop_budget.stop_reason, deferred_cold_paths[], or route_queue[]`,
+      });
+    }
+    return { violations, changedFiles, pass3Summary };
+  }
+
+  const hasEdits =
+    shas.step1_migrate_sha !== shas.base_sha ||
+    targetSha !== shas.base_sha ||
+    changedFiles.length > 0 ||
+    batch.chesterton_deletions.length > 0;
+
+  if (hasEdits) {
+    if (
+      ledger.characterization_baseline_sha === undefined ||
+      ledger.characterization_baseline_sha === null
+    ) {
+      violations.push({
+        code: 13,
+        check: "characterization_baseline_required",
+        message:
+          "Edit batch requires explicit characterization_baseline_sha (use mode: \"diagnostic_noop\" only when zero edits occurred)",
+      });
+    }
+    if (lockedBaselineTestPaths.length === 0) {
+      violations.push({
+        code: 13,
+        check: "locked_baseline_tests_required",
+        message:
+          "Edit batch requires non-empty locked_baseline_test_paths[] (use mode: \"diagnostic_noop\" only when zero edits occurred)",
+      });
+    }
+  }
 
   validateVerifyReceipt(
     receipts.step2_verify_after_migrate,
@@ -1224,31 +1819,57 @@ function checkLoopExpandContractAndChesterton(
       message:
         "Batch contains chesterton_deletions[] but step1_migrate_sha equals step3_delete_sha; delete must occur in a separate commit after Verify #1",
     });
-  } else if (batch.chesterton_deletions.length === 0 && shas.step1_migrate_sha === shas.step3_delete_sha) {
-    const deletedFiles = getDeletedFiles(repoDir, shas.base_sha, shas.step3_delete_sha);
-    if (deletedFiles.length > 0) {
+  }
+
+  // Reconcile actual git-deleted files across ALL commits (not only same-commit batches)
+  const deletedFiles = getDeletedFiles(repoDir, shas.base_sha, targetSha);
+  const declaredDeletedPaths = new Set(
+    batch.chesterton_deletions
+      .filter((d) => d.tier !== "tier2_quarantined")
+      .map((d) => normalizePosixPath(d.path)),
+  );
+  const undeclaredDeletedFiles = deletedFiles.filter((p) => !declaredDeletedPaths.has(p));
+  if (undeclaredDeletedFiles.length > 0) {
+    violations.push({
+      code: 13,
+      check: "untracked_chesterton_deletions",
+      message: `Git diff deleted ${undeclaredDeletedFiles.length} file(s) missing from non-quarantined chesterton_deletions[]: ${undeclaredDeletedFiles.slice(0, 5).join(", ")}`,
+    });
+  }
+
+  if (shas.step1_migrate_sha !== shas.step3_delete_sha) {
+    const earlyDeletedFiles = getDeletedFiles(repoDir, shas.base_sha, shas.step1_migrate_sha);
+    if (earlyDeletedFiles.length > 0) {
       violations.push({
         code: 13,
-        check: "untracked_chesterton_deletions",
-        message: `step1_migrate_sha equals step3_delete_sha with empty chesterton_deletions[], but git diff deleted ${deletedFiles.length} file(s): ${deletedFiles.slice(0, 5).join(", ")}`,
+        check: "delete_before_verify1",
+        message: `step1_migrate_sha deleted ${earlyDeletedFiles.length} file(s) before Verify #1: ${earlyDeletedFiles.slice(0, 5).join(", ")}`,
       });
     }
   }
 
   const review = receipts.step5_sha_locked_review;
   if (!isPlainObject(review)) {
-    violations.push({
-      code: 13,
-      check: "step5_sha_locked_review",
-      message: "Missing required step5_sha_locked_review receipt",
-    });
+    if (!pass3Summary) {
+      violations.push({
+        code: 13,
+        check: "step5_sha_locked_review",
+        message: "Missing required step5_sha_locked_review receipt",
+      });
+    }
   } else {
     for (const flag of [
       "migration_completeness_passed",
       "deletion_preservation_passed",
       "non_functional_gates_passed",
     ]) {
-      if (review[flag] !== true) {
+      const effectiveVal =
+        review[flag] !== undefined
+          ? review[flag]
+          : flag === "deletion_preservation_passed" && pass3Summary
+            ? pass3Summary.preservation_passed
+            : review[flag];
+      if (effectiveVal !== true) {
         violations.push({
           code: 13,
           check: "step5_sha_locked_review",
@@ -1258,29 +1879,152 @@ function checkLoopExpandContractAndChesterton(
     }
   }
 
-  const changedFiles = getChangedFiles(repoDir, shas.base_sha, shas.step3_delete_sha);
-  const changedFileSet = new Set(changedFiles);
-
-  // Independently verify locked_baseline_test_paths were not modified in git diff
+  // Independently verify locked_baseline_test_paths exist at baseline and were not modified in ANY commit
   for (const locked of lockedBaselineTestPaths) {
-    if (changedFileSet.has(locked)) {
+    const existsAtBase = runGit(repoDir, ["ls-tree", "-z", shas.base_sha, "--", locked], {
+      allowFail: true,
+    });
+    if (!existsAtBase.ok || existsAtBase.stdout.trim().length === 0) {
+      violations.push({
+        code: 13,
+        check: "locked_baseline_tests_missing",
+        message: `Locked characterization baseline test "${locked}" does not exist at baseline commit ${shas.base_sha.slice(0, 12)}`,
+      });
+      continue;
+    }
+    const touchingLog = runGit(
+      repoDir,
+      ["log", "--format=%H", `${shas.base_sha}..${targetSha}`, "--", locked],
+      { allowFail: true },
+    );
+    const touchingCommits = touchingLog.ok
+      ? touchingLog.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0)
+      : [];
+    if (changedFileSet.has(locked) || touchingCommits.length > 0) {
+      const commitHint =
+        touchingCommits.length > 0
+          ? ` (touched by commit ${touchingCommits[0].slice(0, 12)})`
+          : "";
       violations.push({
         code: 13,
         check: "locked_baseline_tests_immutable",
-        message: `Locked characterization baseline test "${locked}" was modified in ${shas.base_sha.slice(0, 12)}..${shas.step3_delete_sha.slice(0, 12)}`,
+        message: `Locked characterization baseline test "${locked}" was modified in ${shas.base_sha.slice(0, 12)}..${targetSha.slice(0, 12)}${commitHint}`,
       });
     }
   }
 
   // Release-status vs Expand-Contract guard
+  if (
+    ledger.release_status === "pre-release" &&
+    batch.expand_contract_stage !== "in_place_prerelease"
+  ) {
+    const hasExplicitPromise =
+      batch.explicit_contract_promise === true ||
+      isNonEmptyString(batch.explicit_contract_promise_ref);
+    if (!hasExplicitPromise) {
+      violations.push({
+        code: 13,
+        check: "prerelease_in_place_required",
+        message: `release_status is "pre-release" with expand_contract_stage "${batch.expand_contract_stage}"; use "in_place_prerelease" unless explicit_contract_promise is declared`,
+      });
+    }
+  }
+
   if (ledger.release_status === "released" && batch.expand_contract_stage === "in_place_prerelease") {
     for (const relPath of changedFiles) {
-      const kind = classifyReleasedContractPath(relPath);
+      const kind = classifyReleasedContractPath(repoDir, shas.base_sha, targetSha, relPath);
       if (kind !== null) {
         violations.push({
           code: 13,
           check: "released_expand_contract_required",
           message: `release_status is "released" and diff touches ${kind} "${relPath}"; expand_contract_stage "in_place_prerelease" is forbidden (use expand/backfill/switch/contract)`,
+        });
+      }
+    }
+  }
+
+  // Released (or explicitly promised) contract batches MUST carry prior switch & drain proof
+  if (
+    batch.expand_contract_stage === "contract" &&
+    (ledger.release_status === "released" ||
+      batch.explicit_contract_promise === true ||
+      isNonEmptyString(batch.explicit_contract_promise_ref))
+  ) {
+    const proof = isPlainObject(batch.contract_proof) ? batch.contract_proof : batch;
+    const missing = [];
+    const expandBatchId = isNonEmptyString(proof.expand_batch_id)
+      ? proof.expand_batch_id.trim()
+      : null;
+    const transitionId = isNonEmptyString(proof.transition_id)
+      ? proof.transition_id.trim()
+      : null;
+    if (!expandBatchId && !transitionId) {
+      missing.push("expand_batch_id or transition_id");
+    } else if (expandBatchId) {
+      if (expandBatchId === batch.batch_id) {
+        missing.push("expand_batch_id must reference a prior batch (cannot reference self)");
+      } else {
+        const priorBatch = ledger.pr_batches.find(
+          (item) => isPlainObject(item) && item.batch_id === expandBatchId,
+        );
+        if (priorBatch && priorBatch.expand_contract_stage === "contract") {
+          missing.push(`expand_batch_id "${expandBatchId}" cannot reference another contract batch`);
+        }
+      }
+    }
+    if (proof.switch_verified !== true) {
+      missing.push("switch_verified === true");
+    }
+    if (proof.drain_completed !== true) {
+      missing.push("drain_completed === true");
+    }
+    const hasDeploymentRef =
+      isNonEmptyString(proof.deployment_proof_ref) ||
+      isNonEmptyString(proof.drain_proof_ref) ||
+      isNonEmptyString(proof.rollout_proof_ref);
+    if (!hasDeploymentRef) {
+      missing.push("non-empty deployment_proof_ref");
+    }
+    if (missing.length > 0) {
+      violations.push({
+        code: 13,
+        check: "released_contract_prerequisites_required",
+        message: `contract batch "${batch.batch_id}" under release_status "${ledger.release_status}" lacks required rollout/switch/drain proof: ${missing.join(", ")}`,
+      });
+    }
+  }
+
+  // Verify quarantined paths (--quarantine-allowlist AND tier2_quarantined) actually exist at targetSha
+  const hasQuarantinedDeletions = batch.chesterton_deletions.some(
+    (d) => d.tier === "tier2_quarantined",
+  );
+  const needsTreePaths =
+    allowlist.exact.size > 0 || allowlist.prefixes.length > 0 || hasQuarantinedDeletions;
+  const committedPaths = needsTreePaths ? getCommittedTreePaths(repoDir, targetSha) : null;
+
+  if (committedPaths) {
+    for (const exactPath of allowlist.exact) {
+      if (!committedPaths.has(exactPath)) {
+        violations.push({
+          code: 13,
+          check: "quarantine_allowlist_missing_path",
+          message: `Quarantine allowlist path "${exactPath}" does not exist at ${targetSha.slice(0, 12)}; quarantined code must remain on disk until explicitly deleted`,
+        });
+      }
+    }
+    for (const prefix of allowlist.prefixes) {
+      let matched = false;
+      for (const committed of committedPaths) {
+        if (committed.startsWith(prefix)) {
+          matched = true;
+          break;
+        }
+      }
+      if (!matched) {
+        violations.push({
+          code: 13,
+          check: "quarantine_allowlist_missing_path",
+          message: `Quarantine allowlist directory prefix "${prefix}" matches zero committed files at ${targetSha.slice(0, 12)}`,
         });
       }
     }
@@ -1307,9 +2051,16 @@ function checkLoopExpandContractAndChesterton(
         message: `Tier-2 deletion "${del.symbol}" (${del.path}, tier=${del.tier}) requires tier2_quarantined or tier2_telemetry_proven with non-empty telemetry_proof_ref`,
       });
     }
+    if (isQuarantined && committedPaths && !committedPaths.has(normalizePosixPath(del.path))) {
+      violations.push({
+        code: 13,
+        check: "quarantine_path_missing",
+        message: `Tier-2 quarantined path "${del.path}" (${del.symbol}) does not exist at ${targetSha.slice(0, 12)}; physically deleted code cannot be labeled tier2_quarantined`,
+      });
+    }
   }
 
-  return { violations, changedFiles };
+  return { violations, changedFiles, pass3Summary };
 }
 
 const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
@@ -1454,16 +2205,21 @@ function isQuarantinedPath(relPath, allowlist) {
   return false;
 }
 
-function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths) {
+function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths, includeDocs = false) {
   if (patterns.length === 0) {
     return {
       violations: [],
       summary: {
         executed: false,
+        include_docs: includeDocs,
         patterns: [],
         files_scanned: 0,
         files_skipped_quarantine: 0,
+        files_skipped_docs: 0,
+        skipped_docs_paths: [],
         files_skipped_binary_or_oversized: 0,
+        skipped_binary_or_oversized_paths: [],
+        truncated_regex_lines_count: 0,
         total_matches: 0,
         matches: [],
       },
@@ -1472,10 +2228,15 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths)
 
   const lsRes = runGit(repoDir, ["ls-tree", "-r", "-z", "-l", "--full-tree", treeSha]);
   const entries = lsRes.stdout.split("\0").filter((entry) => entry.length > 0);
+  const hasRegexPatterns = patterns.some((p) => p.kind === "regex");
 
   let filesScanned = 0;
   let filesSkippedQuarantine = 0;
+  let filesSkippedDocs = 0;
+  const skippedDocsPaths = [];
   let filesSkippedBinaryOrOversized = 0;
+  const skippedBinaryPaths = [];
+  let truncatedRegexLinesCount = 0;
   let totalMatches = 0;
   const matches = [];
   const candidates = [];
@@ -1493,13 +2254,20 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths)
       filesSkippedQuarantine += 1;
       continue;
     }
+    if (!includeDocs && HISTORICAL_DOC_PATH_RE.test(relPath)) {
+      filesSkippedDocs += 1;
+      if (skippedDocsPaths.length < 50) skippedDocsPaths.push(relPath);
+      continue;
+    }
     if (type !== "blob" || (mode !== "100644" && mode !== "100755")) {
       filesSkippedBinaryOrOversized += 1;
+      if (skippedBinaryPaths.length < 50) skippedBinaryPaths.push(relPath);
       continue;
     }
     const size = Number.parseInt(sizeStr, 10);
     if (!Number.isFinite(size) || size < 0 || size > MAX_SCAN_FILE_BYTES) {
       filesSkippedBinaryOrOversized += 1;
+      if (skippedBinaryPaths.length < 50) skippedBinaryPaths.push(relPath);
       continue;
     }
     candidates.push({ relPath, oid, size });
@@ -1509,6 +2277,7 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths)
     const probeLen = Math.min(blobBuf.length, 8192);
     if (blobBuf.subarray(0, probeLen).includes(0x00)) {
       filesSkippedBinaryOrOversized += 1;
+      if (skippedBinaryPaths.length < 50) skippedBinaryPaths.push(item.relPath);
       return;
     }
 
@@ -1518,6 +2287,10 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths)
 
     for (let i = 0; i < lines.length; i += 1) {
       const lineText = lines[i];
+      const isTruncatedForRegex = hasRegexPatterns && lineText.length > MAX_REGEX_LINE_LENGTH;
+      if (isTruncatedForRegex) {
+        truncatedRegexLinesCount += 1;
+      }
       const regexLine =
         lineText.length > MAX_REGEX_LINE_LENGTH
           ? lineText.slice(0, MAX_REGEX_LINE_LENGTH)
@@ -1553,10 +2326,15 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths)
     violations,
     summary: {
       executed: true,
+      include_docs: includeDocs,
       patterns: patterns.map((p) => p.raw),
       files_scanned: filesScanned,
       files_skipped_quarantine: filesSkippedQuarantine,
+      files_skipped_docs: filesSkippedDocs,
+      skipped_docs_paths: skippedDocsPaths,
       files_skipped_binary_or_oversized: filesSkippedBinaryOrOversized,
+      skipped_binary_or_oversized_paths: skippedBinaryPaths,
+      truncated_regex_lines_count: truncatedRegexLinesCount,
       total_matches: totalMatches,
       matches,
     },
@@ -1598,32 +2376,51 @@ function computeDiffLoc(repoDir, baseSha, headSha) {
 function checkPrBatchCaps(repoDir, ledger, batch, shas, nowMs, createdMs) {
   const violations = [];
   const budget = ledger.stop_budget;
-  const diffStats = computeDiffLoc(repoDir, shas.base_sha, shas.step3_delete_sha);
+  const maxDiffLoc = budget.max_diff_loc_per_pr ?? DEFAULT_STOP_BUDGET.max_diff_loc_per_pr;
+  const maxBranchAgeHours =
+    budget.max_branch_age_hours ?? DEFAULT_STOP_BUDGET.max_branch_age_hours;
+  const maxOpenPrs = budget.max_open_prs ?? DEFAULT_STOP_BUDGET.max_open_prs;
+  const defaultOpenPrs = ledger.pr_batches.filter(
+    (b) => isPlainObject(b) && b.pr_status !== "MERGED" && b.pr_status !== "CLOSED",
+  ).length;
+  const currentOpenPrs = budget.current_open_prs ?? defaultOpenPrs;
+  const batchCount = ledger.pr_batches.length;
+  const maxBatches = budget.max_batches ?? null;
+
+  const diffStats = computeDiffLoc(repoDir, shas.base_sha, shas.candidate_sha ?? shas.step3_delete_sha);
 
   const rawAgeHours = (nowMs - createdMs) / 3_600_000;
   const branchAgeHours = Number(Math.max(0, rawAgeHours).toFixed(4));
 
-  if (diffStats.diff_loc > budget.max_diff_loc_per_pr) {
+  if (diffStats.diff_loc > maxDiffLoc) {
     violations.push({
       code: 15,
       check: "pr_batch_diff_loc_cap",
-      message: `Batch diff LOC (${diffStats.diff_loc}) exceeds stop_budget.max_diff_loc_per_pr (${budget.max_diff_loc_per_pr})`,
+      message: `Batch diff LOC (${diffStats.diff_loc}) exceeds stop_budget.max_diff_loc_per_pr (${maxDiffLoc})`,
     });
   }
 
-  if (branchAgeHours > budget.max_branch_age_hours) {
+  if (branchAgeHours > maxBranchAgeHours) {
     violations.push({
       code: 15,
       check: "pr_batch_age_cap",
-      message: `Branch age (${branchAgeHours}h) exceeds stop_budget.max_branch_age_hours (${budget.max_branch_age_hours}h)`,
+      message: `Branch age (${branchAgeHours}h) exceeds stop_budget.max_branch_age_hours (${maxBranchAgeHours}h)`,
     });
   }
 
-  if (budget.current_open_prs > budget.max_open_prs) {
+  if (currentOpenPrs > maxOpenPrs) {
     violations.push({
       code: 15,
       check: "pr_batch_open_prs_cap",
-      message: `Open PR count (${budget.current_open_prs}) exceeds stop_budget.max_open_prs (${budget.max_open_prs})`,
+      message: `Open PR count (${currentOpenPrs}) exceeds stop_budget.max_open_prs (${maxOpenPrs})`,
+    });
+  }
+
+  if (maxBatches !== null && batchCount > maxBatches) {
+    violations.push({
+      code: 15,
+      check: "pr_batch_max_batches_cap",
+      message: `Batch count (${batchCount}) exceeds stop_budget.max_batches (${maxBatches})`,
     });
   }
 
@@ -1634,11 +2431,13 @@ function checkPrBatchCaps(repoDir, ledger, batch, shas, nowMs, createdMs) {
       added_loc: diffStats.added_loc,
       deleted_loc: diffStats.deleted_loc,
       files_changed: diffStats.files_changed,
-      max_diff_loc_per_pr: budget.max_diff_loc_per_pr,
+      max_diff_loc_per_pr: maxDiffLoc,
       branch_age_hours: branchAgeHours,
-      max_branch_age_hours: budget.max_branch_age_hours,
-      current_open_prs: budget.current_open_prs,
-      max_open_prs: budget.max_open_prs,
+      max_branch_age_hours: maxBranchAgeHours,
+      current_open_prs: currentOpenPrs,
+      max_open_prs: maxOpenPrs,
+      batch_count: batchCount,
+      max_batches: maxBatches,
     },
   };
 }
@@ -1676,6 +2475,53 @@ function emitReport(report, format) {
   }
 }
 
+function runLedgerDiagnosticNoop(opts, ledger) {
+  validateLedgerHeader(ledger, opts.objectFormat.maxHexLen);
+  if (ledger.pr_batches.length > 0) {
+    throw new GateError(
+      2,
+      "Missing required --batch <BATCH-ID> (pr_batches[] is non-empty)",
+    );
+  }
+  const violations = [];
+  let baseOid = null;
+  if (isNonEmptyString(ledger.base_branch)) {
+    baseOid = resolveCommitOid(opts.repoDir, ledger.base_branch);
+    if (!baseOid) {
+      violations.push({
+        code: 3,
+        check: "git_base_branch",
+        message: `base_branch (${JSON.stringify(ledger.base_branch)}) could not be resolved to a commit`,
+      });
+    }
+  }
+  if (!hasDiagnosticEvidence(ledger, null)) {
+    violations.push({
+      code: 13,
+      check: "diagnostic_noop_missing_reason",
+      message:
+        'Ledger in mode "diagnostic_noop" requires diagnostic_reason, stop_budget.stop_reason, deferred_cold_paths[], or route_queue[]',
+    });
+  }
+  const exitCode = violations.length > 0 ? violations[0].code : 0;
+  const report = {
+    ok: exitCode === 0,
+    exit_code: exitCode,
+    mode: "diagnostic_noop",
+    object_format: opts.objectFormat.format,
+    batch_id: null,
+    release_status: ledger.release_status,
+    expand_contract_stage: null,
+    shas: { base_sha: baseOid },
+    pass3_receipt: null,
+    legacy_scan: null,
+    pr_batch_caps: null,
+    violations,
+  };
+  emitReport(report, opts.format);
+  process.exit(exitCode);
+}
+
 function main() {
   const opts = parseCli(process.argv.slice(2));
   if (opts.help) {
@@ -1685,18 +2531,47 @@ function main() {
 
   const ledger = readJsonFile(opts.ledgerPath, "untangle-ledger");
   const allowlist = loadQuarantineAllowlist(opts.quarantineAllowlistPath);
-  const { batch, maxAllowedCoverageDropPp, lockedBaselineTestPaths, createdMs } =
-    validateLedgerAndPickBatch(ledger, opts.batchId, opts.nowMs, opts.nowIso);
+  const cliPass3Receipt = opts.pass3ReceiptPath
+    ? readJsonFile(opts.pass3ReceiptPath, "pass3-receipt")
+    : null;
 
-  const ancestry = checkGitAncestryAndParity(opts.repoDir, ledger, batch);
+  if (!opts.batchId) {
+    if (isPlainObject(ledger) && ledger.mode === "diagnostic_noop") {
+      runLedgerDiagnosticNoop(opts, ledger);
+      return;
+    }
+    throw new GateError(2, "Missing required --batch <BATCH-ID>");
+  }
+
+  const { batch, effectiveMode, maxAllowedCoverageDropPp, lockedBaselineTestPaths, createdMs } =
+    validateLedgerAndPickBatch(
+      ledger,
+      opts.batchId,
+      opts.nowMs,
+      opts.nowIso,
+      opts.objectFormat.maxHexLen,
+    );
+  const pass3Receipts = collectPass3Receipts(batch, cliPass3Receipt, opts.objectFormat.maxHexLen);
+
+  const ancestry = checkGitAncestryAndParity(
+    opts.repoDir,
+    ledger,
+    batch,
+    opts,
+    effectiveMode,
+    pass3Receipts,
+  );
   if (ancestry.violations.length > 0) {
     const report = {
       ok: false,
       exit_code: 3,
+      mode: effectiveMode,
+      object_format: opts.objectFormat.format,
       batch_id: batch.batch_id,
       release_status: ledger.release_status,
       expand_contract_stage: batch.expand_contract_stage,
       shas: ancestry.shas,
+      pass3_receipt: null,
       legacy_scan: null,
       pr_batch_caps: null,
       violations: ancestry.violations,
@@ -1712,17 +2587,22 @@ function main() {
     ancestry.shas,
     maxAllowedCoverageDropPp,
     lockedBaselineTestPaths,
+    effectiveMode,
+    pass3Receipts,
+    allowlist,
   );
   const skipRelPaths = computeSkipRelPaths(opts.repoDir, [
     opts.ledgerPath,
     opts.quarantineAllowlistPath,
+    opts.pass3ReceiptPath,
   ]);
   const legacyScan = scanLegacyPatterns(
     opts.repoDir,
-    ancestry.shas.step3_delete_sha,
+    ancestry.shas.candidate_sha ?? ancestry.shas.step3_delete_sha,
     opts.patterns,
     allowlist,
     skipRelPaths,
+    opts.includeDocs,
   );
   const prCaps = checkPrBatchCaps(opts.repoDir, ledger, batch, ancestry.shas, opts.nowMs, createdMs);
 
@@ -1736,10 +2616,13 @@ function main() {
   const report = {
     ok: exitCode === 0,
     exit_code: exitCode,
+    mode: effectiveMode,
+    object_format: opts.objectFormat.format,
     batch_id: batch.batch_id,
     release_status: ledger.release_status,
     expand_contract_stage: batch.expand_contract_stage,
     shas: ancestry.shas,
+    pass3_receipt: loopCheck.pass3Summary,
     legacy_scan: legacyScan.summary,
     pr_batch_caps: prCaps.summary,
     violations,

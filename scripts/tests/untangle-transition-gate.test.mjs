@@ -145,6 +145,7 @@ function makeLedger({
     loop_receipts: {
       step1_migrate_sha: migrateSha,
       step2_verify_after_migrate: {
+        tested_sha: migrateSha,
         exit_code: 0,
         executed_tests: 12,
         coverage_pct: 82.0,
@@ -154,6 +155,7 @@ function makeLedger({
       },
       step3_delete_sha: deleteSha,
       step4_verify_after_delete: {
+        tested_sha: deleteSha,
         exit_code: 0,
         executed_tests: 12,
         coverage_pct: 82.1,
@@ -536,7 +538,18 @@ test("untangle-transition-gate: step2/step4 verification failures, coverage drop
     const sameCommit = makeLedger({ ...shas, deleteSha: shas.migrateSha });
     const p5 = join(dir, "same-commit.json");
     writeFileSync(p5, JSON.stringify(sameCommit), "utf8");
-    const r5 = runGate(["--ledger", p5, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+    const r5 = runGate([
+      "--ledger",
+      p5,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--candidate-sha",
+      shas.migrateSha,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
     assert.equal(r5.status, 13, `expected 13, got ${r5.status}: ${r5.stdout}`);
     assert.ok(JSON.parse(r5.stdout).violations.some((v) => v.check === "separate_migrate_and_delete_commits"));
 
@@ -962,7 +975,7 @@ test("untangle-transition-gate: strips poisoned GIT_DIR/GIT_WORK_TREE env vars (
   });
 });
 
-test("untangle-transition-gate: pre-release DDL in-place, base_branch fallback without baseline_sha, and expand-only empty deletions exit 0", () => {
+test("untangle-transition-gate: pre-release DDL in-place and expand-only empty deletions exit 0", () => {
   withTempDir("untangle-edge-ok-", (dir) => {
     const repoDir = join(dir, "repo");
     const shas = initUntangleRepo(repoDir);
@@ -977,17 +990,15 @@ test("untangle-transition-gate: pre-release DDL in-place, base_branch fallback w
     git(repoDir, ["commit", "-m", "feat: drop old col in pre-release"], "2026-12-07T16:10:00Z");
     const ddlSha = git(repoDir, ["rev-parse", "HEAD"]);
 
-    // Single-commit batch with empty chesterton_deletions AND omitted characterization_baseline_sha (uses base_branch)
+    // Single-commit expand/in-place batch with empty chesterton_deletions and pinned characterization_baseline_sha
     const ledger = makeLedger({
-      baselineSha: undefined,
-      baselineTree: undefined,
+      baselineSha: shas.baselineSha,
+      baselineTree: shas.baselineTree,
       migrateSha: ddlSha,
       deleteSha: ddlSha,
       releaseStatus: "pre-release",
       stage: "in_place_prerelease",
       overrides: {
-        characterization_baseline_sha: undefined,
-        characterization_baseline_tree: undefined,
         base_branch: "main",
       },
       batchOverrides: {
@@ -1057,7 +1068,7 @@ test("untangle-transition-gate (G-01): legacy scan reads committed step3_delete_
     assert.equal(jDeleted.legacy_scan.total_matches, 1);
     assert.equal(jDeleted.legacy_scan.matches[0].path, "src/billing/forgotten.js");
 
-    // 2. Checking out a different branch (clean deleteSha) must NOT bypass exit 14 for dirtyDeleteSha
+    // 2. Checking out a different branch (clean deleteSha) must NOT bypass exit 14 for dirtyDeleteSha when auditing historical SHA
     git(repoDir, ["checkout", "--force", shas.deleteSha]);
     const rWrongBranch = runGate([
       "--ledger",
@@ -1066,6 +1077,7 @@ test("untangle-transition-gate (G-01): legacy scan reads committed step3_delete_
       "BATCH-01",
       "--repo",
       repoDir,
+      "--allow-historical-sha",
       "--check-legacy-pattern",
       "legacyCalcFee",
       "--now-utc",
@@ -1680,5 +1692,1158 @@ test("untangle-transition-gate (G-07): enforces integer stop_budget fields and d
     const rHelp = runGate(["--help"]);
     assert.equal(rHelp.status, 0);
     assert.match(rHelp.stdout, /stderr/i);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Slice 7: Blind-review remediation regressions (BR-01 through BR-08)
+// ---------------------------------------------------------------------------
+
+test("untangle-transition-gate (BR-01): supports Git SHA-256 object format (64-char hex OIDs) and rejects non-commit OIDs", () => {
+  withTempDir("untangle-br01-sha256-", (dir) => {
+    const repoDir = join(dir, "repo-sha256");
+    mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "--object-format=sha256", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Test Author"]);
+    git(repoDir, ["config", "user.email", "author@example.invalid"]);
+    git(repoDir, ["config", "commit.gpgsign", "false"]);
+
+    writeTree(repoDir, {
+      "src/pricing/legacy.js": "export function legacyCalcFee(cents) { return Math.round(cents * 0.05); }\n",
+      "src/checkout/handler.js": "import { legacyCalcFee } from '../pricing/legacy.js';\nexport const fee = (c) => legacyCalcFee(c);\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: initial sha256"], "2026-12-07T15:00:00Z");
+
+    writeTree(repoDir, {
+      "test/characterization/pricing.test.js": "// sha256 baseline test\nexport const expected = 5;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "test: baseline"], "2026-12-07T15:30:00Z");
+    const baselineSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const baselineTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+    assert.equal(baselineSha.length, 64, "expected 64-char SHA-256 commit OID");
+
+    git(repoDir, ["checkout", "-b", "refactor/sha256"]);
+    writeTree(repoDir, {
+      "src/pricing/canonical.js": "export function calcFee(cents) { return Math.round(cents * 0.05); }\n",
+      "src/checkout/handler.js": "import { calcFee } from '../pricing/canonical.js';\nexport const fee = (c) => calcFee(c);\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: migrate callers"], "2026-12-07T16:10:00Z");
+    const migrateSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const migrateTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    git(repoDir, ["rm", "src/pricing/legacy.js"]);
+    git(repoDir, ["commit", "-m", "refactor: delete legacy"], "2026-12-07T16:20:00Z");
+    const deleteSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const deleteTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    const ledger = makeLedger({ baselineSha, baselineTree, migrateSha, deleteSha });
+    ledger.pr_batches[0].loop_receipts.step2_verify_after_migrate.tested_sha = migrateSha;
+    ledger.pr_batches[0].loop_receipts.step2_verify_after_migrate.tested_tree_oid = migrateTree;
+    ledger.pr_batches[0].loop_receipts.step2_verify_after_migrate.baseline_tree_oid = baselineTree;
+    ledger.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_sha = deleteSha;
+    ledger.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_tree_oid = deleteTree;
+    ledger.pr_batches[0].loop_receipts.step4_verify_after_delete.baseline_tree_oid = baselineTree;
+
+    const ledgerPath = join(dir, "sha256-ledger.json");
+    writeFileSync(ledgerPath, JSON.stringify(ledger), "utf8");
+
+    const res = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--check-legacy-pattern",
+      "legacyCalcFee",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(res.status, 0, `SHA-256 repo expected 0, got ${res.status}: ${res.stdout} ${res.stderr}`);
+    const payload = JSON.parse(res.stdout);
+    assert.equal(payload.ok, true);
+    assert.equal(payload.object_format, "sha256");
+    assert.equal(payload.shas.step3_delete_sha, deleteSha);
+
+    // Passing a tree OID instead of a commit OID must fail closed with exit 3
+    const treeAsCommit = makeLedger({ baselineSha, baselineTree, migrateSha: migrateTree, deleteSha });
+    treeAsCommit.pr_batches[0].loop_receipts.step2_verify_after_migrate.tested_sha = migrateTree;
+    treeAsCommit.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_sha = deleteSha;
+    const treePath = join(dir, "tree-as-commit.json");
+    writeFileSync(treePath, JSON.stringify(treeAsCommit), "utf8");
+    const rTree = runGate([
+      "--ledger",
+      treePath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rTree.status, 3, `tree OID as commit expected 3, got ${rTree.status}: ${rTree.stdout} ${rTree.stderr}`);
+    assert.ok(JSON.parse(rTree.stdout).violations.some((v) => v.check === "git_commit_step1_migrate"));
+  });
+});
+
+test("untangle-transition-gate (BR-02): binds candidate commit to live HEAD/--candidate-sha, binds verify receipts to tested_sha/tree, and catches intermediate baseline tampering", () => {
+  withTempDir("untangle-br02-head-binding-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+    const migrateTree = git(repoDir, ["rev-parse", `${shas.migrateSha}^{tree}`]);
+    const deleteTree = git(repoDir, ["rev-parse", `${shas.deleteSha}^{tree}`]);
+
+    const makeBoundLedger = (overrides = {}, batchOverrides = {}) => {
+      const l = makeLedger({ ...shas, overrides, batchOverrides });
+      const lr = l.pr_batches[0].loop_receipts;
+      lr.step2_verify_after_migrate.tested_sha = lr.step1_migrate_sha;
+      lr.step2_verify_after_migrate.tested_tree_oid = migrateTree;
+      lr.step2_verify_after_migrate.baseline_tree_oid = shas.baselineTree;
+      lr.step4_verify_after_delete.tested_sha = lr.candidate_sha ?? lr.step3_delete_sha;
+      lr.step4_verify_after_delete.tested_tree_oid = deleteTree;
+      lr.step4_verify_after_delete.baseline_tree_oid = shas.baselineTree;
+      return l;
+    };
+
+    // 1. Missing tested_sha on verify receipt fails closed (exit 13)
+    const noTestedSha = makeBoundLedger();
+    delete noTestedSha.pr_batches[0].loop_receipts.step2_verify_after_migrate.tested_sha;
+    const pNoTested = join(dir, "no-tested-sha.json");
+    writeFileSync(pNoTested, JSON.stringify(noTestedSha), "utf8");
+    const rNoTested = runGate([
+      "--ledger",
+      pNoTested,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rNoTested.status, 13, `missing tested_sha expected 13, got ${rNoTested.status}: ${rNoTested.stdout}`);
+    assert.ok(JSON.parse(rNoTested.stdout).violations.some((v) => v.check === "step2_verify_after_migrate"));
+
+    // 2. Wrong tested_sha on step4 (tested migrateSha instead of deleteSha) fails closed (exit 3)
+    const wrongTested = makeBoundLedger();
+    wrongTested.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_sha = shas.migrateSha;
+    const pWrongTested = join(dir, "wrong-tested-sha.json");
+    writeFileSync(pWrongTested, JSON.stringify(wrongTested), "utf8");
+    const rWrongTested = runGate([
+      "--ledger",
+      pWrongTested,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rWrongTested.status, 3, `mismatched tested_sha expected 3, got ${rWrongTested.status}: ${rWrongTested.stdout}`);
+    assert.ok(JSON.parse(rWrongTested.stdout).violations.some((v) => v.check === "verify_receipt_sha_parity"));
+
+    // 3. Mismatched tested_tree_oid fails closed (exit 3)
+    const wrongTree = makeBoundLedger();
+    wrongTree.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_tree_oid = shas.baselineTree;
+    const pWrongTree = join(dir, "wrong-tested-tree.json");
+    writeFileSync(pWrongTree, JSON.stringify(wrongTree), "utf8");
+    const rWrongTree = runGate([
+      "--ledger",
+      pWrongTree,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rWrongTree.status, 3, `mismatched tested_tree_oid expected 3, got ${rWrongTree.status}: ${rWrongTree.stdout}`);
+    assert.ok(JSON.parse(rWrongTree.stdout).violations.some((v) => v.check === "verify_receipt_tree_parity"));
+
+    // 4. Advancing HEAD with an unreviewed post-delete pruning commit MUST fail closed (exit 3) unless --allow-historical-sha
+    writeTree(repoDir, {
+      "src/pricing/canonical.js": "// pruned comment\nexport function calcFee(cents) { return Math.round(cents * 0.05); }\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: post-delete pruning"], "2026-12-07T16:30:00Z");
+    const pruningSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const pruningTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    const staleHeadPath = join(dir, "stale-head.json");
+    writeFileSync(staleHeadPath, JSON.stringify(makeBoundLedger()), "utf8");
+    const rStaleHead = runGate([
+      "--ledger",
+      staleHeadPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rStaleHead.status, 3, `advanced HEAD expected 3, got ${rStaleHead.status}: ${rStaleHead.stdout}`);
+    assert.ok(JSON.parse(rStaleHead.stdout).violations.some((v) => v.check === "candidate_head_parity"));
+
+    // Explicit --allow-historical-sha permits auditing the older commit
+    const rHist = runGate([
+      "--ledger",
+      staleHeadPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--allow-historical-sha",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rHist.status, 0, `--allow-historical-sha expected 0, got ${rHist.status}: ${rHist.stdout} ${rHist.stderr}`);
+
+    // Re-verifying and re-reviewing candidate_sha === pruningSha passes with --candidate-sha
+    const prunedLedger = makeBoundLedger();
+    prunedLedger.pr_batches[0].loop_receipts.candidate_sha = pruningSha;
+    prunedLedger.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_sha = pruningSha;
+    prunedLedger.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_tree_oid = pruningTree;
+    prunedLedger.pr_batches[0].loop_receipts.step5_sha_locked_review.reviewed_sha = pruningSha;
+    const pPruned = join(dir, "pruned-ok.json");
+    writeFileSync(pPruned, JSON.stringify(prunedLedger), "utf8");
+    const rPruned = runGate([
+      "--ledger",
+      pPruned,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--candidate-sha",
+      pruningSha,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rPruned.status, 0, `re-reviewed candidate_sha expected 0, got ${rPruned.status}: ${rPruned.stdout} ${rPruned.stderr}`);
+
+    // 5. Intermediate locked-baseline edit-then-revert MUST fail closed (exit 13)
+    git(repoDir, ["checkout", shas.baselineSha]);
+    git(repoDir, ["checkout", "-b", "refactor/sneaky-revert"]);
+    writeTree(repoDir, {
+      "src/pricing/canonical.js": "export function calcFee(cents) { return Math.round(cents * 0.05); }\n",
+      "src/checkout/handler.js": "import { calcFee } from '../pricing/canonical.js';\nexport const fee = (c) => calcFee(c);\n",
+      "test/characterization/pricing.test.js": "// tampered during migrate\nexport const expected = 999;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: migrate with tampered baseline"], "2026-12-07T16:10:00Z");
+    const sneakyMigSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const sneakyMigTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    git(repoDir, ["rm", "src/pricing/legacy.js"]);
+    writeTree(repoDir, {
+      "test/characterization/pricing.test.js": "// baseline test\nexport const expected = 5;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: delete and silently restore baseline"], "2026-12-07T16:20:00Z");
+    const sneakyDelSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const sneakyDelTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    const revertLedger = makeLedger({
+      baselineSha: shas.baselineSha,
+      baselineTree: shas.baselineTree,
+      migrateSha: sneakyMigSha,
+      deleteSha: sneakyDelSha,
+    });
+    revertLedger.pr_batches[0].loop_receipts.step2_verify_after_migrate.tested_sha = sneakyMigSha;
+    revertLedger.pr_batches[0].loop_receipts.step2_verify_after_migrate.tested_tree_oid = sneakyMigTree;
+    revertLedger.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_sha = sneakyDelSha;
+    revertLedger.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_tree_oid = sneakyDelTree;
+    const pRevert = join(dir, "sneaky-revert.json");
+    writeFileSync(pRevert, JSON.stringify(revertLedger), "utf8");
+    const rRevert = runGate([
+      "--ledger",
+      pRevert,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rRevert.status, 13, `edit-then-revert baseline expected 13, got ${rRevert.status}: ${rRevert.stdout}`);
+    assert.ok(JSON.parse(rRevert.stdout).violations.some((v) => v.check === "locked_baseline_tests_immutable"));
+  });
+});
+
+test("untangle-transition-gate (BR-03): imports pass3-verify-gate.mjs receipt (--pass3-receipt & inline) and blocks stale SHA, blocking findings, failed preservation, or unresolved runtime probes", () => {
+  withTempDir("untangle-br03-pass3-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+    const deleteTree = git(repoDir, ["rev-parse", `${shas.deleteSha}^{tree}`]);
+    const ledgerPath = join(dir, "ledger.json");
+    writeFileSync(ledgerPath, JSON.stringify(makeLedger(shas)), "utf8");
+
+    const makePass3Receipt = (overrides = {}) => ({
+      schema_version: "1.0",
+      status: "PASS",
+      exit_code: 0,
+      mode: "untangle",
+      head_sha: shas.deleteSha,
+      head_tree_oid: deleteTree,
+      preservation_passed: true,
+      summary: {
+        blocking_findings: 0,
+        confirmed_evidence: 0,
+        unverified_runtime: 0,
+        deletions_rescued: 0,
+      },
+      deterministic_counters: {
+        computed_by: "pass3-verify-gate.mjs",
+        candidates_total: 0,
+        anchors_rejected_stale_or_invalid: 0,
+        confirmed_evidence: 0,
+        confirmed_by_severity: { P0: 0, P1: 0, P2: 0, P3: 0 },
+        refuted_evidence: 0,
+        unverified_runtime: 0,
+        siblings_confirmed: 0,
+        deletions_rescued: 0,
+        clean_receipts_spot_audited: 1,
+        clean_receipts_rejected_shallow: 0,
+      },
+      unverified_runtime_probes: [],
+      gate_summary: { gate_status: "PASS" },
+      anchor_and_verdict_errors: [],
+      gate_errors: [],
+      ...overrides,
+    });
+
+    // 1. Valid --pass3-receipt passes (exit 0)
+    const okReceiptPath = join(dir, "pass3-ok.json");
+    writeFileSync(okReceiptPath, JSON.stringify(makePass3Receipt()), "utf8");
+    const rOk = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      okReceiptPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rOk.status, 0, `valid --pass3-receipt expected 0, got ${rOk.status}: ${rOk.stdout} ${rOk.stderr}`);
+    const jOk = JSON.parse(rOk.stdout);
+    assert.equal(jOk.pass3_receipt.imported, true);
+    assert.equal(jOk.pass3_receipt.status, "PASS");
+    assert.equal(jOk.pass3_receipt.blocking_findings, 0);
+    assert.equal(jOk.pass3_receipt.unresolved_blocking_probes, 0);
+    assert.equal(jOk.pass3_receipt.preservation_passed, true);
+
+    // 2. Inline batch.pass3_receipt with resolved/non-blocking probes also passes (exit 0)
+    const inlineLedger = makeLedger({
+      ...shas,
+      batchOverrides: {
+        pass3_receipt: makePass3Receipt({
+          unverified_runtime_probes: [
+            { probe_id: "PRB-1", resolved: true, blocking: true },
+            { probe_id: "PRB-2", resolved: false, blocking: false },
+          ],
+        }),
+      },
+    });
+    const inlinePath = join(dir, "inline-pass3.json");
+    writeFileSync(inlinePath, JSON.stringify(inlineLedger), "utf8");
+    const rInline = runGate([
+      "--ledger",
+      inlinePath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rInline.status, 0, `inline pass3_receipt expected 0, got ${rInline.status}: ${rInline.stdout} ${rInline.stderr}`);
+
+    // 3. Stale head_sha in --pass3-receipt fails closed (exit 3)
+    const staleReceiptPath = join(dir, "pass3-stale.json");
+    writeFileSync(staleReceiptPath, JSON.stringify(makePass3Receipt({ head_sha: shas.migrateSha })), "utf8");
+    const rStale = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      staleReceiptPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rStale.status, 3, `stale pass3 head_sha expected 3, got ${rStale.status}: ${rStale.stdout}`);
+    assert.ok(JSON.parse(rStale.stdout).violations.some((v) => v.check === "pass3_receipt_sha_parity"));
+
+    // 4. Non-PASS status fails closed (exit 13)
+    const failStatusPath = join(dir, "pass3-blocked.json");
+    writeFileSync(
+      failStatusPath,
+      JSON.stringify(makePass3Receipt({ status: "BLOCKED_LEDGER_OR_RECEIPT", exit_code: 6 })),
+      "utf8",
+    );
+    const rStatus = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      failStatusPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rStatus.status, 13, `non-PASS status expected 13, got ${rStatus.status}: ${rStatus.stdout}`);
+    assert.ok(JSON.parse(rStatus.stdout).violations.some((v) => v.check === "pass3_receipt_status"));
+
+    // 5. Blocking findings (via deterministic_counters P0 even when status === PASS) fail closed (exit 13)
+    const p0Path = join(dir, "pass3-p0.json");
+    writeFileSync(
+      p0Path,
+      JSON.stringify(
+        makePass3Receipt({
+          summary: undefined,
+          deterministic_counters: {
+            computed_by: "pass3-verify-gate.mjs",
+            candidates_total: 1,
+            confirmed_evidence: 1,
+            confirmed_by_severity: { P0: 1, P1: 0, P2: 0, P3: 0 },
+            unverified_runtime: 0,
+            deletions_rescued: 0,
+          },
+        }),
+      ),
+      "utf8",
+    );
+    const rP0 = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      p0Path,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rP0.status, 13, `P0 finding in pass3 receipt expected 13, got ${rP0.status}: ${rP0.stdout}`);
+    assert.ok(JSON.parse(rP0.stdout).violations.some((v) => v.check === "pass3_receipt_blocking_findings"));
+
+    // 6. Unresolved blocking unverified_runtime_probes fail closed (exit 13)
+    const probePath = join(dir, "pass3-probe.json");
+    writeFileSync(
+      probePath,
+      JSON.stringify(
+        makePass3Receipt({
+          unverified_runtime_probes: [
+            { probe_id: "PRB-99", description: "dynamic webhook call path", resolved: false },
+          ],
+        }),
+      ),
+      "utf8",
+    );
+    const rProbe = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      probePath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rProbe.status, 13, `unresolved probe expected 13, got ${rProbe.status}: ${rProbe.stdout}`);
+    assert.ok(JSON.parse(rProbe.stdout).violations.some((v) => v.check === "pass3_receipt_unverified_runtime_probes"));
+
+    // 7. preservation_passed === false fails closed (exit 13)
+    const presPath = join(dir, "pass3-pres.json");
+    writeFileSync(presPath, JSON.stringify(makePass3Receipt({ preservation_passed: false })), "utf8");
+    const rPres = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      presPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rPres.status, 13, `preservation_passed=false expected 13, got ${rPres.status}: ${rPres.stdout}`);
+    assert.ok(JSON.parse(rPres.stdout).violations.some((v) => v.check === "pass3_receipt_preservation"));
+  });
+});
+
+test("untangle-transition-gate (BR-04): enforces baseline & locked test paths on edit batches and supports explicit diagnostic_noop mode", () => {
+  withTempDir("untangle-br04-noop-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    // 1. Edit batch omitting characterization_baseline_sha MUST fail closed (exit 13)
+    const noBaseLedger = makeLedger({
+      ...shas,
+      overrides: {
+        characterization_baseline_sha: undefined,
+        characterization_baseline_tree: undefined,
+        base_branch: "main",
+      },
+    });
+    const pNoBase = join(dir, "no-base.json");
+    writeFileSync(pNoBase, JSON.stringify(noBaseLedger), "utf8");
+    const rNoBase = runGate([
+      "--ledger",
+      pNoBase,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rNoBase.status, 13, `omitted baseline on edit batch expected 13, got ${rNoBase.status}: ${rNoBase.stdout}`);
+    assert.ok(JSON.parse(rNoBase.stdout).violations.some((v) => v.check === "characterization_baseline_required"));
+
+    // 2. Edit batch with empty locked_baseline_test_paths MUST fail closed (exit 13)
+    const noLockedLedger = makeLedger({
+      ...shas,
+      overrides: { locked_baseline_test_paths: [] },
+    });
+    const pNoLocked = join(dir, "no-locked.json");
+    writeFileSync(pNoLocked, JSON.stringify(noLockedLedger), "utf8");
+    const rNoLocked = runGate([
+      "--ledger",
+      pNoLocked,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rNoLocked.status, 13, `empty locked paths expected 13, got ${rNoLocked.status}: ${rNoLocked.stdout}`);
+    assert.ok(JSON.parse(rNoLocked.stdout).violations.some((v) => v.check === "locked_baseline_tests_required"));
+
+    // 3. Edit batch citing nonexistent locked baseline test path MUST fail closed (exit 13)
+    const ghostLockedLedger = makeLedger({
+      ...shas,
+      overrides: { locked_baseline_test_paths: ["test/characterization/ghost.test.js"] },
+    });
+    const pGhost = join(dir, "ghost-locked.json");
+    writeFileSync(pGhost, JSON.stringify(ghostLockedLedger), "utf8");
+    const rGhost = runGate([
+      "--ledger",
+      pGhost,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rGhost.status, 13, `ghost locked path expected 13, got ${rGhost.status}: ${rGhost.stdout}`);
+    assert.ok(JSON.parse(rGhost.stdout).violations.some((v) => v.check === "locked_baseline_tests_missing"));
+
+    // 4. Explicit ledger-level diagnostic_noop with 0 batches & --batch omitted passes with exit 0
+    const noopLedger = {
+      schema_version: "1.0",
+      artifact_type: "untangle-ledger",
+      mode: "diagnostic_noop",
+      release_status: "released",
+      base_branch: "main",
+      diagnostic_reason: "All candidate modules verified clean or DEFERRED_COLD; 1 owner escalation queued",
+      deferred_cold_paths: ["src/pricing/canonical.js"],
+      route_queue: [{ task_id: "RQ-1", reason: "cross_team_boundary" }],
+      stop_budget: {
+        max_open_prs: 3,
+        current_open_prs: 0,
+        max_batches: 5,
+        max_diff_loc_per_pr: 400,
+        max_branch_age_hours: 24,
+      },
+      pr_batches: [],
+    };
+    const pNoop = join(dir, "diag-noop.json");
+    writeFileSync(pNoop, JSON.stringify(noopLedger), "utf8");
+    const rNoop = runGate([
+      "--ledger",
+      pNoop,
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rNoop.status, 0, `ledger-level diagnostic_noop expected 0, got ${rNoop.status}: ${rNoop.stdout} ${rNoop.stderr}`);
+    const jNoop = JSON.parse(rNoop.stdout);
+    assert.equal(jNoop.ok, true);
+    assert.equal(jNoop.mode, "diagnostic_noop");
+
+    // 5. Batch-level diagnostic_noop with zero edits passes without baseline/locked paths (exit 0)
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const batchNoopLedger = {
+      schema_version: "1.0",
+      artifact_type: "untangle-ledger",
+      release_status: "released",
+      base_branch: "refactor/ut-01-pricing",
+      stop_budget: {
+        max_open_prs: 3,
+        current_open_prs: 0,
+        max_batches: 5,
+        max_diff_loc_per_pr: 400,
+        max_branch_age_hours: 24,
+      },
+      pr_batches: [
+        {
+          batch_id: "DIAG-01",
+          mode: "diagnostic_noop",
+          diagnostic_reason: "Premise refuted against live code; 0 edits needed",
+          created_at_utc: "2026-12-07T16:00:00Z",
+          expand_contract_stage: "in_place_prerelease",
+          chesterton_deletions: [],
+          loop_receipts: {
+            step1_migrate_sha: headSha,
+            step3_delete_sha: headSha,
+          },
+        },
+      ],
+    };
+    const pBatchNoop = join(dir, "batch-noop.json");
+    writeFileSync(pBatchNoop, JSON.stringify(batchNoopLedger), "utf8");
+    const rBatchNoop = runGate([
+      "--ledger",
+      pBatchNoop,
+      "--batch",
+      "DIAG-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rBatchNoop.status, 0, `batch-level diagnostic_noop expected 0, got ${rBatchNoop.status}: ${rBatchNoop.stdout} ${rBatchNoop.stderr}`);
+    assert.equal(JSON.parse(rBatchNoop.stdout).mode, "diagnostic_noop");
+
+    // 6. Batch claiming mode: "diagnostic_noop" when actual edits occurred MUST fail closed (exit 13)
+    const fakeNoopLedger = makeLedger({
+      ...shas,
+      batchOverrides: {
+        mode: "diagnostic_noop",
+        diagnostic_reason: "claiming zero edits on real diff",
+      },
+    });
+    const pFakeNoop = join(dir, "fake-noop.json");
+    writeFileSync(pFakeNoop, JSON.stringify(fakeNoopLedger), "utf8");
+    const rFakeNoop = runGate([
+      "--ledger",
+      pFakeNoop,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rFakeNoop.status, 13, `fake diagnostic_noop with edits expected 13, got ${rFakeNoop.status}: ${rFakeNoop.stdout}`);
+    assert.ok(JSON.parse(rFakeNoop.stdout).violations.some((v) => v.check === "diagnostic_noop_has_edits"));
+  });
+});
+
+test("untangle-transition-gate (BR-05): verifies quarantine allowlist & tier2_quarantined paths exist, reconciles deleted files across distinct commits, and blocks delete-before-verify1", () => {
+  withTempDir("untangle-br05-quarantine-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    // 1. Missing exact path in --quarantine-allowlist MUST fail closed (exit 13) even without --check-legacy-pattern
+    const missingExactAllow = join(dir, "missing-exact.json");
+    writeFileSync(missingExactAllow, JSON.stringify(["src/pricing/legacy.js"]), "utf8");
+    const ledgerPath = join(dir, "ledger.json");
+    writeFileSync(ledgerPath, JSON.stringify(makeLedger(shas)), "utf8");
+    const rMissingExact = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--quarantine-allowlist",
+      missingExactAllow,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rMissingExact.status, 13, `vanished quarantined file expected 13, got ${rMissingExact.status}: ${rMissingExact.stdout}`);
+    assert.ok(
+      JSON.parse(rMissingExact.stdout).violations.some((v) => v.check === "quarantine_allowlist_missing_path"),
+    );
+
+    // 2. Missing directory prefix in --quarantine-allowlist MUST fail closed (exit 13)
+    const missingDirAllow = join(dir, "missing-dir.json");
+    writeFileSync(missingDirAllow, JSON.stringify({ paths: ["src/vanished/"] }), "utf8");
+    const rMissingDir = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--quarantine-allowlist",
+      missingDirAllow,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rMissingDir.status, 13, `vanished quarantined dir expected 13, got ${rMissingDir.status}: ${rMissingDir.stdout}`);
+    assert.ok(
+      JSON.parse(rMissingDir.stdout).violations.some((v) => v.check === "quarantine_allowlist_missing_path"),
+    );
+
+    // 3. tier2_quarantined entry whose file was physically deleted MUST fail closed (exit 13)
+    const deletedQuarantine = makeLedger({
+      ...shas,
+      batchOverrides: {
+        chesterton_deletions: [
+          {
+            symbol: "legacyCalcFee",
+            path: "src/pricing/legacy.js",
+            tier: "tier2_quarantined",
+            git_blame_checked: true,
+            telemetry_proof_ref: null,
+          },
+        ],
+      },
+    });
+    const pDelQuar = join(dir, "deleted-quarantine.json");
+    writeFileSync(pDelQuar, JSON.stringify(deletedQuarantine), "utf8");
+    const rDelQuar = runGate([
+      "--ledger",
+      pDelQuar,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rDelQuar.status, 13, `deleted tier2_quarantined expected 13, got ${rDelQuar.status}: ${rDelQuar.stdout}`);
+    assert.ok(JSON.parse(rDelQuar.stdout).violations.some((v) => v.check === "quarantine_path_missing"));
+
+    // 4. File deleted across TWO distinct commits with empty chesterton_deletions[] MUST fail closed (exit 13)
+    const emptyDelLedger = makeLedger({
+      ...shas,
+      batchOverrides: { chesterton_deletions: [] },
+    });
+    const pEmptyDel = join(dir, "empty-del.json");
+    writeFileSync(pEmptyDel, JSON.stringify(emptyDelLedger), "utf8");
+    const rEmptyDel = runGate([
+      "--ledger",
+      pEmptyDel,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rEmptyDel.status, 13, `undeclared deletion across distinct commits expected 13, got ${rEmptyDel.status}: ${rEmptyDel.stdout}`);
+    assert.ok(JSON.parse(rEmptyDel.stdout).violations.some((v) => v.check === "untracked_chesterton_deletions"));
+
+    // 5. File deleted in step1_migrate_sha (before Verify #1) when step1 !== step3 MUST fail closed (exit 13)
+    git(repoDir, ["checkout", shas.baselineSha]);
+    git(repoDir, ["checkout", "-b", "refactor/early-del"]);
+    git(repoDir, ["rm", "src/pricing/legacy.js"]);
+    writeTree(repoDir, {
+      "src/pricing/canonical.js": "export function calcFee(cents) { return Math.round(cents * 0.05); }\n",
+      "src/checkout/handler.js": "import { calcFee } from '../pricing/canonical.js';\nexport const fee = (c) => calcFee(c);\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: delete too early in migrate"], "2026-12-07T16:10:00Z");
+    const earlyMigSha = git(repoDir, ["rev-parse", "HEAD"]);
+    writeTree(repoDir, { "src/pricing/canonical.js": "export function calcFee(c) { return Math.round(c * 0.05); }\n" });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: dummy step3"], "2026-12-07T16:20:00Z");
+    const dummyDelSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const earlyLedger = makeLedger({ ...shas, migrateSha: earlyMigSha, deleteSha: dummyDelSha });
+    const pEarly = join(dir, "early-del.json");
+    writeFileSync(pEarly, JSON.stringify(earlyLedger), "utf8");
+    const rEarly = runGate([
+      "--ledger",
+      pEarly,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rEarly.status, 13, `delete before verify1 expected 13, got ${rEarly.status}: ${rEarly.stdout}`);
+    assert.ok(JSON.parse(rEarly.stdout).violations.some((v) => v.check === "delete_before_verify1"));
+  });
+});
+
+test("untangle-transition-gate (BR-06): enforces released contract switch/drain/deployment proof and pre-release stage discipline", () => {
+  withTempDir("untangle-br06-contract-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    // 1. Released contract batch with NO prior switch/drain proof MUST fail closed (exit 13)
+    const unprovedContract = makeLedger({
+      ...shas,
+      releaseStatus: "released",
+      stage: "contract",
+    });
+    const pUnproved = join(dir, "unproved-contract.json");
+    writeFileSync(pUnproved, JSON.stringify(unprovedContract), "utf8");
+    const rUnproved = runGate([
+      "--ledger",
+      pUnproved,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rUnproved.status, 13, `unproved released contract expected 13, got ${rUnproved.status}: ${rUnproved.stdout}`);
+    assert.ok(
+      JSON.parse(rUnproved.stdout).violations.some((v) => v.check === "released_contract_prerequisites_required"),
+    );
+
+    // 2. Partial contract_proof (drain_completed: false or self-referencing expand_batch_id) MUST fail closed (exit 13)
+    const partialContract = makeLedger({
+      ...shas,
+      releaseStatus: "released",
+      stage: "contract",
+      batchOverrides: {
+        contract_proof: {
+          expand_batch_id: "BATCH-01",
+          switch_verified: true,
+          drain_completed: false,
+          deployment_proof_ref: "deploys/drain-01.json",
+        },
+      },
+    });
+    const pPartial = join(dir, "partial-contract.json");
+    writeFileSync(pPartial, JSON.stringify(partialContract), "utf8");
+    const rPartial = runGate([
+      "--ledger",
+      pPartial,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rPartial.status, 13, `partial contract proof expected 13, got ${rPartial.status}: ${rPartial.stdout}`);
+    assert.ok(
+      JSON.parse(rPartial.stdout).violations.some((v) => v.check === "released_contract_prerequisites_required"),
+    );
+
+    // 3. Complete released contract_proof passes with exit 0
+    const provedContract = makeLedger({
+      ...shas,
+      releaseStatus: "released",
+      stage: "contract",
+      batchOverrides: {
+        contract_proof: {
+          expand_batch_id: "BATCH-00",
+          switch_verified: true,
+          drain_completed: true,
+          deployment_proof_ref: "deploys/2026-12-07-switch-and-drain.json",
+        },
+      },
+    });
+    const pProved = join(dir, "proved-contract.json");
+    writeFileSync(pProved, JSON.stringify(provedContract), "utf8");
+    const rProved = runGate([
+      "--ledger",
+      pProved,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rProved.status, 0, `proved released contract expected 0, got ${rProved.status}: ${rProved.stdout} ${rProved.stderr}`);
+
+    // 4. pre-release with expand stage WITHOUT explicit_contract_promise MUST fail closed (exit 13)
+    const preExpand = makeLedger({
+      ...shas,
+      releaseStatus: "pre-release",
+      stage: "expand",
+    });
+    const pPreExpand = join(dir, "pre-expand.json");
+    writeFileSync(pPreExpand, JSON.stringify(preExpand), "utf8");
+    const rPreExpand = runGate([
+      "--ledger",
+      pPreExpand,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rPreExpand.status, 13, `pre-release expand without promise expected 13, got ${rPreExpand.status}: ${rPreExpand.stdout}`);
+    assert.ok(JSON.parse(rPreExpand.stdout).violations.some((v) => v.check === "prerelease_in_place_required"));
+
+    // 5. pre-release with expand stage AND explicit_contract_promise: true passes with exit 0
+    const prePromised = makeLedger({
+      ...shas,
+      releaseStatus: "pre-release",
+      stage: "expand",
+      batchOverrides: {
+        explicit_contract_promise: true,
+        explicit_contract_promise_ref: "docs/adr/0003-fixture-wire-contract.md",
+      },
+    });
+    const pPrePromised = join(dir, "pre-promised.json");
+    writeFileSync(pPrePromised, JSON.stringify(prePromised), "utf8");
+    const rPrePromised = runGate([
+      "--ledger",
+      pPrePromised,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rPrePromised.status, 0, `pre-release expand with explicit promise expected 0, got ${rPrePromised.status}: ${rPrePromised.stdout} ${rPrePromised.stderr}`);
+  });
+});
+
+test("untangle-transition-gate (BR-07): avoids DDL false positives on private SELECT SQL and excludes historical docs/changelogs from legacy scan by default", () => {
+  withTempDir("untangle-br07-fp-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    // 1. Private read-only SELECT SQL (even with comment mentioning DROP) passes under released + in_place_prerelease
+    git(repoDir, ["checkout", shas.deleteSha]);
+    git(repoDir, ["checkout", "-b", "refactor/private-select"]);
+    writeTree(repoDir, {
+      "queries/aggregate.sql": "-- Private report (do not DROP TABLE)\nSELECT\n  id,\n  1 AS ok\nFROM orders;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: reformat private SELECT query"], "2026-12-07T16:25:00Z");
+    const selectSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const pSelect = join(dir, "select-ok.json");
+    writeFileSync(
+      pSelect,
+      JSON.stringify(
+        makeLedger({
+          ...shas,
+          deleteSha: selectSha,
+          releaseStatus: "released",
+          stage: "in_place_prerelease",
+        }),
+      ),
+      "utf8",
+    );
+    const rSelect = runGate([
+      "--ledger",
+      pSelect,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rSelect.status, 0, `private SELECT .sql expected 0, got ${rSelect.status}: ${rSelect.stdout} ${rSelect.stderr}`);
+
+    // 2. Real DDL statement in non-migration .sql file STILL blocks with exit 13
+    writeTree(repoDir, {
+      "queries/ad-hoc-ddl.sql": "ALTER TABLE orders ADD COLUMN fee_v2_cents BIGINT;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "feat: real DDL outside migrations"], "2026-12-07T16:28:00Z");
+    const ddlSqlSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const pDdl = join(dir, "real-ddl.json");
+    writeFileSync(
+      pDdl,
+      JSON.stringify(
+        makeLedger({
+          ...shas,
+          deleteSha: ddlSqlSha,
+          releaseStatus: "released",
+          stage: "in_place_prerelease",
+        }),
+      ),
+      "utf8",
+    );
+    const rDdl = runGate([
+      "--ledger",
+      pDdl,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rDdl.status, 13, `real DDL .sql expected 13, got ${rDdl.status}: ${rDdl.stdout}`);
+    assert.ok(JSON.parse(rDdl.stdout).violations.some((v) => v.check === "released_expand_contract_required"));
+
+    // 3. Historical docs/changelogs/ADRs mentioning removed legacyCalcFee pass by default (exit 0), fail with --include-docs (exit 14)
+    git(repoDir, ["checkout", shas.deleteSha]);
+    git(repoDir, ["checkout", "-b", "refactor/changelog-mentions"]);
+    writeTree(repoDir, {
+      "CHANGELOG.md": "## 2.0.0\n- Removed legacyCalcFee after migrating callers to calcFee.\n",
+      "RELEASE_NOTES.md": "Breaking: legacyCalcFee was retired.\n",
+      "docs/adr/0001-pricing.md": "# ADR 0001\nReplaced legacyCalcFee with canonical calcFee.\n",
+      "historical.md": "The old helper was called legacyCalcFee.\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "docs: record legacyCalcFee retirement"], "2026-12-07T16:30:00Z");
+    const docsSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const pDocs = join(dir, "docs-ledger.json");
+    writeFileSync(pDocs, JSON.stringify(makeLedger({ ...shas, deleteSha: docsSha })), "utf8");
+
+    const rDocsDefault = runGate([
+      "--ledger",
+      pDocs,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--check-legacy-pattern",
+      "legacyCalcFee",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rDocsDefault.status, 0, `historical docs default scan expected 0, got ${rDocsDefault.status}: ${rDocsDefault.stdout} ${rDocsDefault.stderr}`);
+    const jDocsDefault = JSON.parse(rDocsDefault.stdout);
+    assert.equal(jDocsDefault.legacy_scan.total_matches, 0);
+    assert.equal(jDocsDefault.legacy_scan.include_docs, false);
+    assert.equal(jDocsDefault.legacy_scan.files_skipped_docs, 4);
+    assert.ok(jDocsDefault.legacy_scan.skipped_docs_paths.includes("CHANGELOG.md"));
+
+    const rDocsIncluded = runGate([
+      "--ledger",
+      pDocs,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--check-legacy-pattern",
+      "legacyCalcFee",
+      "--include-docs",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rDocsIncluded.status, 14, `--include-docs expected 14, got ${rDocsIncluded.status}: ${rDocsIncluded.stdout}`);
+    const jDocsIncluded = JSON.parse(rDocsIncluded.stdout);
+    assert.equal(jDocsIncluded.legacy_scan.include_docs, true);
+    assert.equal(jDocsIncluded.legacy_scan.total_matches, 4);
+
+    // 4. Active non-historical docs (README.md) STILL trigger exit 14 by default
+    writeTree(repoDir, {
+      "README.md": "Usage: call legacyCalcFee(cents).\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "docs: stale README usage"], "2026-12-07T16:35:00Z");
+    const readmeSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const pReadme = join(dir, "readme-ledger.json");
+    writeFileSync(pReadme, JSON.stringify(makeLedger({ ...shas, deleteSha: readmeSha })), "utf8");
+    const rReadme = runGate([
+      "--ledger",
+      pReadme,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--check-legacy-pattern",
+      "legacyCalcFee",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rReadme.status, 14, `stale README usage expected 14, got ${rReadme.status}: ${rReadme.stdout}`);
+    assert.equal(JSON.parse(rReadme.stdout).legacy_scan.matches[0].path, "README.md");
+  });
+});
+
+test("untangle-transition-gate (BR-08): enforces 5.0 pp hard coverage ceiling, stop_budget.max_batches cap, and documented budget defaults", () => {
+  withTempDir("untangle-br08-policy-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    // 1. max_allowed_coverage_drop_pp > 5.0 MUST fail closed (exit 2)
+    const tooHighDrop = makeLedger({
+      ...shas,
+      overrides: { max_allowed_coverage_drop_pp: 7.0 },
+    });
+    const pDrop = join(dir, "drop-too-high.json");
+    writeFileSync(pDrop, JSON.stringify(tooHighDrop), "utf8");
+    const rDrop = runGate([
+      "--ledger",
+      pDrop,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rDrop.status, 2, `max_allowed_coverage_drop_pp=7.0 expected 2, got ${rDrop.status}: ${rDrop.stdout}`);
+    assert.match(rDrop.stderr, /5\.0/);
+
+    // 2. stop_budget.max_batches === 0 with 1 batch MUST exit 15
+    const zeroMaxBatches = makeLedger({
+      ...shas,
+      overrides: {
+        stop_budget: {
+          max_open_prs: 3,
+          current_open_prs: 1,
+          max_batches: 0,
+          max_diff_loc_per_pr: 400,
+          max_branch_age_hours: 24,
+        },
+      },
+    });
+    const pBatches = join(dir, "max-batches-0.json");
+    writeFileSync(pBatches, JSON.stringify(zeroMaxBatches), "utf8");
+    const rBatches = runGate([
+      "--ledger",
+      pBatches,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rBatches.status, 15, `max_batches=0 expected 15, got ${rBatches.status}: ${rBatches.stdout}`);
+    assert.ok(JSON.parse(rBatches.stdout).violations.some((v) => v.check === "pr_batch_max_batches_cap"));
+
+    // 3. Omitting optional stop_budget cap fields applies documented defaults (400 LOC, 24h, 3 PRs)
+    const defaultsLedger = makeLedger({
+      ...shas,
+      overrides: { stop_budget: {} },
+    });
+    const pDefaults = join(dir, "defaults.json");
+    writeFileSync(pDefaults, JSON.stringify(defaultsLedger), "utf8");
+    const rDefaults = runGate([
+      "--ledger",
+      pDefaults,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rDefaults.status, 0, `stop_budget defaults expected 0, got ${rDefaults.status}: ${rDefaults.stdout} ${rDefaults.stderr}`);
+    const jDefaults = JSON.parse(rDefaults.stdout);
+    assert.equal(jDefaults.pr_batch_caps.max_diff_loc_per_pr, 400);
+    assert.equal(jDefaults.pr_batch_caps.max_branch_age_hours, 24);
+    assert.equal(jDefaults.pr_batch_caps.max_open_prs, 3);
   });
 });

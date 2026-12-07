@@ -5,15 +5,15 @@ Diagnose structural debt strictly on high-ROI hotspots without breaking runtime 
 ## 1. Pass-0 Hotspot Triage & `DEFERRED_COLD` Exemption
 
 Never untangle a codebase alphabetically or "until nothing is left." Rank refactor candidates mechanically first:
-- Run `evidence-review`'s `scripts/pass0-ledger.mjs` if installed *(fallback: `git rev-parse HEAD HEAD^{tree}`, `git ls-files`, and 90-day `git log --numstat`)*.
-- **Hotspot priority formula:** High 90-day relative churn (`commits` × `lines touched / LOC`) × complexity/health deficit × membership in an import cyclic core.
-- **Cold-start fallback (`< 50` commits or shallow clone):** Shift weights to trust-boundary ingress (routes, auth, billing, migrations, queues), high import fan-in, and branch complexity.
-- **Invisible co-change seams (`S7`):** Surface file pairs that co-change together across `>= 5` commits with `>= 0.35` confidence despite having zero static import edge — prime indicators of hidden domain duplication.
-- **`DEFERRED_COLD` exemption:** Files with zero recent churn, zero open CVEs, clean `V0` checks, and no trust-boundary role stay untouched and are recorded as `DEFERRED_COLD`. Refactoring stable cold code burns review budget and injects regression risk with zero velocity gain.
+- Run `evidence-review`'s `scripts/pass0-ledger.mjs` into `.scratch/<run-id>/phase0-diag/` if installed *(fallback: `git rev-parse HEAD HEAD^{tree}`, `git ls-files`, and 90-day `git log --numstat`)*. Keep Phase 0 diagnosis artifacts separate from Phase 4 candidate review artifacts.
+- **Hotspot priority formula (matches `evidence-review`'s `scripts/pass0-ledger.mjs`):** `(relative_churn + commit_weight) * (1 + complexity_deficit) + trust_boundary_bonus + cyclic_core_bonus` — treat cyclic-core membership as an **additive bonus**, never a multiplier (so busy acyclic modules are not zeroed out).
+- **Cold-start fallback (local default: `< 50` commits or shallow clone):** Shift weights to trust-boundary ingress (routes, auth, billing, migrations, queues), cyclic core membership, high import fan-in, and branch complexity.
+- **Invisible co-change seams (`S7`):** Surface file pairs that co-change together across local search defaults (`>= 5` commits in `90` days with `>= 0.35` confidence) despite zero static import edge. Treat confidence as a **candidate signal** — inspect representative commits for shared domain causation first to filter out generated files, lockfiles, or mechanical formatting sweeps before queuing work.
+- **`DEFERRED_COLD` exemption:** Files with zero recent churn, zero open CVEs, clean `V0` checks, and no trust-boundary role stay untouched and are recorded as `DEFERRED_COLD`. When all candidates are cold or escalated to `route_queue[]`, finish cleanly via `mode: "diagnostic_noop"` (`0` edits).
 
 ## 2. The Fused Diagnostic Lens: *"Should These Pieces Change Together?"*
 
-Inspect one bounded hotspot slice (`<= 25–32K` active code tokens, `<= 10–15` turns) in a fresh read-only context window and classify every structural finding into one of four buckets (`apply_queue[].diagnostic_bucket`):
+Inspect one bounded hotspot slice (local budget defaults: `<= 25–32K` active code tokens, `<= 10–15` turns) in a fresh read-only context window and classify every structural finding into one of four buckets (`apply_queue[].diagnostic_bucket`):
 
 | Bucket | Core Signal | Target Action |
 | :--- | :--- | :--- |
@@ -22,9 +22,9 @@ Inspect one bounded hotspot slice (`<= 25–32K` active code tokens, `<= 10–15
 | **`surplus`** | Zero-value pass-through layers, dead feature toggles, speculative factories with one implementation, or duplicate adapters. | Collapse the indirection once callers point directly to the deep owner. |
 | **`special_case_synthesis`** | Multiple callers repeat ad-hoc `if` guards, coercions, or normalization patches to paper over a leaky upstream invariant. | Fix the broken invariant at its single owner and remove caller band-aids. |
 
-**Premise verification:** Read live source lines before acting on any issue, ADR, or comment claiming a module is tangled or redundant. Confirming clean code (`0` tasks queued) is a valid outcome.
+**Premise verification:** Read live source lines before acting on any issue, ADR, or comment claiming a module is tangled or redundant. Confirming clean code (`0` tasks queued, `mode: "diagnostic_noop"`) is a valid outcome.
 
-## 3. Hard Guardrail: L1–L2 Runtime Resilience Controls Are NOT Smells
+## 3. Hard Guardrail: L1–L2 Runtime Resilience Properties Are NOT Smells
 
 Special-case synthesis applies **only** to accidental domain/API workarounds. Before deleting or simplifying any guard, retry, timeout, or lock branch, inspect it against `evidence-review`'s `references/lens-l1-l2-systems.md` if installed and explicitly verify `l1_l2_invariants_checked[]` in `untangle-ledger.json`:
 
@@ -33,7 +33,7 @@ Special-case synthesis applies **only** to accidental domain/API workarounds. Be
 - **Bounded retries & overload defense:** Retry loops with exponential backoff + jitter, retry-budget caps, circuit breakers, load shedding, and outer > inner deadline propagation.
 - **Cache & async integrity:** Stampede single-flight locks, `Vary` / tenant cache-key partitioning, and cancellation/abort propagation across async boundaries.
 
-Never classify any L1–L2 resilience control above as a "special-case smell" or "surplus branch."
+Protect the **proved failure semantics and measured end-to-end attempt/deadline budget**, rather than blindly preserving every retry implementation: if duplicated retry layers (for example, application wrapper plus client SDK) stack and multiply attempts under overload, consolidating to a single retry owner IS permitted **after** identifying the surviving owner and verifying the counted-attempt and failure path with a test.
 
 ## 4. Bounded-Context SSOT (No Global Cross-Context Sharing)
 

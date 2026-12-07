@@ -3,12 +3,15 @@ import { spawn, spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   accessSync,
+  closeSync,
   constants as fsConstants,
   existsSync,
   lstatSync,
   mkdirSync,
+  openSync,
   readdirSync,
   readFileSync,
+  readSync,
   realpathSync,
   renameSync,
   rmSync,
@@ -24,7 +27,7 @@ import {
   tmpdir,
   totalmem,
 } from "node:os";
-import { basename, delimiter, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -79,7 +82,7 @@ Execution Options:
   --retried                       Mark step as retried (blocks Stage 2 cache reuse)
   --stochastic                    Mark step as stochastic (blocks cross-commit Stage 2 reuse)
   --junit-file <path>             JUnit XML report path to record failed test IDs in state
-  --runner <name>                 vitest|playwright|jest|nextest|pytest|go|xcodebuild
+  --runner <name>                 auto|vitest|playwright|jest|nextest|pytest|go|xcodebuild
   --regime <kind>                 Fail-fast regime: preflight | local | ci
   --max-failures <n>              CI regime circuit-breaker failure threshold (default: 15)
   --max-failed-pkgs <n>           CI regime circuit-breaker package threshold (default: 3)
@@ -157,10 +160,41 @@ const VALID_PARSERS = new Set([
   "none",
 ]);
 
+const VALID_STAGE1_RUNNERS = new Set([
+  "auto",
+  "vitest",
+  "playwright",
+  "jest",
+  "nextest",
+  "pytest",
+  "go",
+  "xcodebuild",
+]);
+
 const DEFAULT_DOCS_PATTERNS = [
   /^(?:README|LICENSE|CHANGELOG|CONTRIBUTING|SECURITY|CODE_OF_CONDUCT)(?:\.[a-z0-9]+)?$/i,
   /\.(?:md|mdx|txt|rst|adoc)$/i,
 ];
+
+const MAX_TIMEOUT_MS = 2_147_483_647;
+const MAX_DRAIN_MS = 600_000;
+const MAX_TIMEOUT_SEC = Math.floor(MAX_TIMEOUT_MS / 1000);
+
+function parseStrictNumber(raw, opts = {}) {
+  const { integer = false, min = -Infinity, max = Infinity, exclusiveMin = false } = opts;
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  if (!/^[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?$/.test(trimmed)) {
+    return null;
+  }
+  const value = Number(trimmed);
+  if (!Number.isFinite(value)) return null;
+  if (integer && !Number.isInteger(value)) return null;
+  if (exclusiveMin ? value <= min : value < min) return null;
+  if (value > max) return null;
+  return value;
+}
 
 function sanitizedEnv() {
   const env = { ...process.env };
@@ -262,6 +296,16 @@ function isPidAlive(pid) {
   if (!Number.isInteger(pid) || pid <= 0) return false;
   try {
     process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === "EPERM";
+  }
+}
+
+function isProcessGroupAlive(pgid) {
+  if (!Number.isInteger(pgid) || pgid <= 0) return false;
+  try {
+    process.kill(-pgid, 0);
     return true;
   } catch (err) {
     return err && err.code === "EPERM";
@@ -404,9 +448,17 @@ function parseLinuxCpuMax(raw) {
 function parsePositiveLimitBytes(raw) {
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
-  if (!trimmed || trimmed === "max") return null;
+  if (!trimmed || trimmed === "max" || !/^\d+$/.test(trimmed)) return null;
   const val = Number(trimmed);
   return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function parseNonNegativeIntBytes(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || !/^\d+$/.test(trimmed)) return null;
+  const val = Number(trimmed);
+  return Number.isFinite(val) && val >= 0 ? val : null;
 }
 
 function parsePsiMetrics(raw) {
@@ -498,24 +550,29 @@ export function parseLinuxCgroup(input) {
   const mEffBytes = effMemCandidates.length > 0 ? Math.min(...effMemCandidates) : 0;
   const mEffGb = Number((mEffBytes / 1024 ** 3).toFixed(4));
 
-  let headroomBytes = Number.isFinite(memAvailBytes) && memAvailBytes >= 0 ? memAvailBytes : 0;
-  if (detectedV2 && mCgLimitBytes !== null && typeof memoryCurrent === "string") {
-    const curVal = Number(memoryCurrent.trim());
-    if (Number.isFinite(curVal) && curVal >= 0) {
+  const memoryCurrentBytes = parseNonNegativeIntBytes(memoryCurrent);
+  let mHeadroomGb;
+  if (detectedV2 && mCgLimitBytes !== null) {
+    if (memoryCurrentBytes === null) {
+      mHeadroomGb = null;
+    } else {
       let inactiveFile = 0;
       if (typeof memoryStat === "string") {
         const inactM = /^inactive_file\s+(\d+)/m.exec(memoryStat);
         if (inactM) inactiveFile = Number(inactM[1]);
       }
-      const netUsed = Math.max(0, curVal - inactiveFile);
+      const netUsed = Math.max(0, memoryCurrentBytes - inactiveFile);
       const cgHeadroom = Math.max(0, mCgLimitBytes - netUsed);
-      headroomBytes =
+      const headroomBytes =
         Number.isFinite(memAvailBytes) && memAvailBytes >= 0
           ? Math.min(memAvailBytes, cgHeadroom)
           : cgHeadroom;
+      mHeadroomGb = Number((headroomBytes / 1024 ** 3).toFixed(4));
     }
+  } else {
+    const headroomBytes = Number.isFinite(memAvailBytes) && memAvailBytes >= 0 ? memAvailBytes : 0;
+    mHeadroomGb = Number((headroomBytes / 1024 ** 3).toFixed(4));
   }
-  const mHeadroomGb = Number((headroomBytes / 1024 ** 3).toFixed(4));
 
   const memPsi = parsePsiMetrics(memoryPressure);
   const cpuPsi = parsePsiMetrics(cpuPressure);
@@ -527,9 +584,60 @@ export function parseLinuxCgroup(input) {
     mEffGb,
     mHeadroomGb,
     mCgLimitGb: mCgLimitBytes !== null ? Number((mCgLimitBytes / 1024 ** 3).toFixed(4)) : null,
+    memoryCurrentBytes,
     psiMemSome: memPsi.some,
     psiMemFull: memPsi.full,
     psiCpuSome: cpuPsi.some,
+  };
+}
+
+export function readLinuxCgroupTree(cgroupRoot, procSelfCgroup) {
+  const rootDir = resolve(cgroupRoot || "/sys/fs/cgroup");
+  const rootControllers = readTextIfExists(join(rootDir, "cgroup.controllers"));
+  const isV2 = rootControllers !== null && rootControllers.trim().length > 0;
+  const ancestorCpuMax = [];
+  const ancestorMemoryLimits = [];
+  let leafDir = rootDir;
+
+  if (isV2 && typeof procSelfCgroup === "string") {
+    const m = /^0::(.*)$/m.exec(procSelfCgroup);
+    const rel = m ? m[1].trim().replace(/^\/+/, "") : "";
+    const parts = rel ? rel.split("/").filter(Boolean) : [];
+    const dirs = [rootDir];
+    let cur = rootDir;
+    for (const part of parts) {
+      const next = join(cur, part);
+      if (!existsSync(next)) break;
+      dirs.push(next);
+      cur = next;
+    }
+    leafDir = dirs[dirs.length - 1];
+    // Include cgroup root and every intermediate directory above leafDir
+    for (let i = 0; i < dirs.length - 1; i += 1) {
+      const ancDir = dirs[i];
+      const aCpu = readTextIfExists(join(ancDir, "cpu.max"));
+      if (aCpu) ancestorCpuMax.push(aCpu);
+      ancestorMemoryLimits.push({
+        memoryMax: readTextIfExists(join(ancDir, "memory.max")),
+        memoryHigh: readTextIfExists(join(ancDir, "memory.high")),
+      });
+    }
+  }
+
+  return {
+    isV2,
+    cgroupControllers: rootControllers,
+    leafDir,
+    cpusetEffective: isV2 ? readTextIfExists(join(leafDir, "cpuset.cpus.effective")) : null,
+    cpuMax: isV2 ? readTextIfExists(join(leafDir, "cpu.max")) : null,
+    ancestorCpuMax,
+    memoryMax: isV2 ? readTextIfExists(join(leafDir, "memory.max")) : null,
+    memoryHigh: isV2 ? readTextIfExists(join(leafDir, "memory.high")) : null,
+    ancestorMemoryLimits,
+    memoryCurrent: isV2 ? readTextIfExists(join(leafDir, "memory.current")) : null,
+    memoryStat: isV2 ? readTextIfExists(join(leafDir, "memory.stat")) : null,
+    memoryPressure: isV2 ? readTextIfExists(join(leafDir, "memory.pressure")) : null,
+    cpuPressure: isV2 ? readTextIfExists(join(leafDir, "cpu.pressure")) : null,
   };
 }
 
@@ -675,32 +783,7 @@ async function probeHostResources({ repoDir, sampleSec = 0 }) {
   if (process.platform === "linux") {
     const procMeminfo = readTextIfExists("/proc/meminfo");
     const procSelfCgroup = readTextIfExists("/proc/self/cgroup");
-    const rootControllers = readTextIfExists("/sys/fs/cgroup/cgroup.controllers");
-    const isV2 = rootControllers !== null && rootControllers.trim().length > 0;
-
-    let leafDir = "/sys/fs/cgroup";
-    const ancestorCpuMax = [];
-    const ancestorMemoryLimits = [];
-    if (isV2 && procSelfCgroup) {
-      const m = /^0::(.*)$/m.exec(procSelfCgroup);
-      const rel = m ? m[1].trim().replace(/^\/+/, "") : "";
-      const parts = rel ? rel.split("/").filter(Boolean) : [];
-      let cur = "/sys/fs/cgroup";
-      for (let i = 0; i < parts.length; i += 1) {
-        const next = join(cur, parts[i]);
-        if (!existsSync(next)) break;
-        if (i < parts.length - 1) {
-          const aCpu = readTextIfExists(join(next, "cpu.max"));
-          if (aCpu) ancestorCpuMax.push(aCpu);
-          ancestorMemoryLimits.push({
-            memoryMax: readTextIfExists(join(next, "memory.max")),
-            memoryHigh: readTextIfExists(join(next, "memory.high")),
-          });
-        }
-        cur = next;
-      }
-      leafDir = cur;
-    }
+    const cgTree = readLinuxCgroupTree("/sys/fs/cgroup", procSelfCgroup);
 
     const cg = parseLinuxCgroup({
       hostNproc: fallbackCeff,
@@ -708,22 +791,18 @@ async function probeHostResources({ repoDir, sampleSec = 0 }) {
       hostMemAvailableBytes: freemem(),
       procMeminfo,
       procSelfCgroup,
-      isV2,
-      cgroupControllers: rootControllers,
-      cpusetEffective: isV2 ? readTextIfExists(join(leafDir, "cpuset.cpus.effective")) : null,
-      cpuMax: isV2 ? readTextIfExists(join(leafDir, "cpu.max")) : null,
-      ancestorCpuMax,
-      memoryMax: isV2 ? readTextIfExists(join(leafDir, "memory.max")) : null,
-      memoryHigh: isV2 ? readTextIfExists(join(leafDir, "memory.high")) : null,
-      ancestorMemoryLimits,
-      memoryCurrent: isV2 ? readTextIfExists(join(leafDir, "memory.current")) : null,
-      memoryStat: isV2 ? readTextIfExists(join(leafDir, "memory.stat")) : null,
-      memoryPressure:
-        (isV2 ? readTextIfExists(join(leafDir, "memory.pressure")) : null) ??
-        readTextIfExists("/proc/pressure/memory"),
-      cpuPressure:
-        (isV2 ? readTextIfExists(join(leafDir, "cpu.pressure")) : null) ??
-        readTextIfExists("/proc/pressure/cpu"),
+      isV2: cgTree.isV2,
+      cgroupControllers: cgTree.cgroupControllers,
+      cpusetEffective: cgTree.cpusetEffective,
+      cpuMax: cgTree.cpuMax,
+      ancestorCpuMax: cgTree.ancestorCpuMax,
+      memoryMax: cgTree.memoryMax,
+      memoryHigh: cgTree.memoryHigh,
+      ancestorMemoryLimits: cgTree.ancestorMemoryLimits,
+      memoryCurrent: cgTree.memoryCurrent,
+      memoryStat: cgTree.memoryStat,
+      memoryPressure: cgTree.memoryPressure ?? readTextIfExists("/proc/pressure/memory"),
+      cpuPressure: cgTree.cpuPressure ?? readTextIfExists("/proc/pressure/cpu"),
     });
 
     let cIdle = Number(Math.max(0, cg.cEff - load1).toFixed(3));
@@ -886,7 +965,7 @@ export function computeWorkers(probe, options = {}) {
       forcedSerialReasons.push("linux_psi_cpu_some");
     }
   }
-  if (mAvailGb < 2 * spec.ramWGb && workers > 1) {
+  if (mAvailGb < 2 * spec.ramWGb) {
     forcedSerialReasons.push("memory_headroom_single_worker");
   }
   if (probe?.degraded) {
@@ -943,11 +1022,12 @@ function isExecutableFile(candidatePath) {
   }
 }
 
-function isBinaryOnPath(binName, env = process.env) {
+function isBinaryOnPath(binName, env = process.env, repoDir = process.cwd()) {
   if (!binName) return false;
   const hasSep = binName.includes("/") || binName.includes("\\");
   if (hasSep) {
-    return isExecutableFile(binName);
+    const candidate = isAbsolute(binName) ? binName : resolve(repoDir, binName);
+    return isExecutableFile(candidate);
   }
   const pathRaw = env.PATH ?? env.Path ?? "";
   const dirs = pathRaw.split(delimiter).filter(Boolean);
@@ -976,6 +1056,8 @@ export function evaluatePreflight(params) {
     missingBins = [],
     dirtyPaths = [],
     checkClean = false,
+    isGitRepo = true,
+    cleanTreeReason = null,
     hooksCheck = null,
   } = params ?? {};
 
@@ -1029,10 +1111,19 @@ export function evaluatePreflight(params) {
 
   const cleanList = Array.isArray(dirtyPaths) ? [...dirtyPaths].sort() : [];
   if (checkClean) {
-    const cleanOk = cleanList.length === 0;
-    checks.cleanTree = { ok: cleanOk, dirtyPaths: cleanList };
-    if (!cleanOk) {
-      failures.push(`dirty_working_tree: ${cleanList.length} modified/untracked path(s)`);
+    if (!isGitRepo) {
+      const reason = cleanTreeReason || "not_a_git_repository";
+      checks.cleanTree = { ok: false, reason, dirtyPaths: [] };
+      failures.push(reason);
+    } else if (cleanTreeReason && cleanTreeReason !== "dirty_working_tree") {
+      checks.cleanTree = { ok: false, reason: cleanTreeReason, dirtyPaths: cleanList };
+      failures.push(cleanTreeReason);
+    } else {
+      const cleanOk = cleanList.length === 0;
+      checks.cleanTree = { ok: cleanOk, dirtyPaths: cleanList };
+      if (!cleanOk) {
+        failures.push(`dirty_working_tree: ${cleanList.length} modified/untracked path(s)`);
+      }
     }
   }
 
@@ -1064,14 +1155,17 @@ export function evaluatePreflight(params) {
 // ============================================================================
 
 function decodeXmlEntities(value) {
-  return value
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#([0-9]+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
-    .replace(/&amp;/g, "&");
+  return String(value).replace(/&(?:quot|apos|lt|gt|amp|#x[0-9a-fA-F]+|#[0-9]+);/g, (entity) => {
+    if (entity === "&quot;") return '"';
+    if (entity === "&apos;") return "'";
+    if (entity === "&lt;") return "<";
+    if (entity === "&gt;") return ">";
+    if (entity === "&amp;") return "&";
+    const cp = entity.startsWith("&#x")
+      ? parseInt(entity.slice(3, -1), 16)
+      : parseInt(entity.slice(2, -1), 10);
+    return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+  });
 }
 
 function parseXmlAttributesLinear(attrText) {
@@ -1116,95 +1210,259 @@ function parseXmlAttributesLinear(attrText) {
   return attrs;
 }
 
+function finalizeParsedTestcase(attrs, status, failureParts) {
+  const name = (attrs.name ?? "").trim();
+  if (!name) return null;
+  const classname = (attrs.classname ?? "").trim();
+  const id = classname ? `${classname}::${name}` : name;
+  const rawTime = attrs.time !== undefined && String(attrs.time).trim() !== "" ? Number(attrs.time) : NaN;
+  const timeSec = Number.isFinite(rawTime) && rawTime >= 0 ? rawTime : null;
+  const failurePayload = failureParts.join("\n").trim();
+  const errorHash =
+    status === "fail" || status === "error"
+      ? createHash("sha256").update(failurePayload).digest("hex").slice(0, 8)
+      : null;
+  return {
+    id,
+    name,
+    classname,
+    file: (attrs.file ?? "").trim() || null,
+    timeSec,
+    status,
+    errorHash,
+  };
+}
+
 function parseJunitXml(rawText) {
   if (typeof rawText !== "string" || !rawText.trim()) {
     throw new Error("JUnit XML is empty");
-  }
-  const lower = rawText.toLowerCase();
-  const hasRootMarker =
-    lower.includes("<testsuites") || lower.includes("<testsuite") || lower.includes("<testcase");
-  if (!hasRootMarker) {
-    throw new Error("Invalid JUnit XML: missing <testsuites>, <testsuite>, or <testcase> element");
   }
 
   const cases = [];
   const len = rawText.length;
   let pos = 0;
+  let hasRootMarker = false;
+  let skipElement = null;
+  let currentCase = null;
+  let activeFailureTag = null;
 
   while (pos < len) {
-    const start = lower.indexOf("<testcase", pos);
-    if (start === -1) break;
-    const afterTagName = start + 9; // "<testcase".length
-    if (afterTagName >= len) {
-      throw new Error("Malformed JUnit XML: truncated <testcase> tag");
+    const lt = rawText.indexOf("<", pos);
+    if (lt === -1) {
+      if (currentCase !== null && activeFailureTag !== null) {
+        currentCase.failureParts.push(rawText.slice(pos));
+      }
+      break;
     }
-    const nextCh = rawText[afterTagName];
-    if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n" && nextCh !== "\r" && nextCh !== ">" && nextCh !== "/") {
-      pos = afterTagName;
+
+    if (skipElement === null && currentCase !== null && activeFailureTag !== null && lt > pos) {
+      currentCase.failureParts.push(rawText.slice(pos, lt));
+    }
+
+    // 1. XML comment <!-- ... -->
+    if (rawText.startsWith("<!--", lt)) {
+      const endComment = rawText.indexOf("-->", lt + 4);
+      if (endComment === -1) {
+        throw new Error("Malformed JUnit XML: unterminated comment");
+      }
+      pos = endComment + 3;
       continue;
     }
+
+    // 2. CDATA section <![CDATA[ ... ]]>
+    if (rawText.startsWith("<![CDATA[", lt)) {
+      const endCdata = rawText.indexOf("]]>", lt + 9);
+      if (endCdata === -1) {
+        throw new Error("Malformed JUnit XML: unterminated CDATA section");
+      }
+      if (skipElement === null && currentCase !== null && activeFailureTag !== null) {
+        currentCase.failureParts.push(rawText.slice(lt + 9, endCdata));
+      }
+      pos = endCdata + 3;
+      continue;
+    }
+
+    // 3. While inside <system-out> or <system-err>, ignore everything until its matching closing tag
+    if (skipElement !== null) {
+      if (rawText[lt + 1] === "/") {
+        let nameEnd = lt + 2;
+        while (nameEnd < len) {
+          const c = rawText.charCodeAt(nameEnd);
+          if (c <= 32 || c === 62) break;
+          nameEnd += 1;
+        }
+        const closeName = rawText.slice(lt + 2, nameEnd).toLowerCase();
+        if (closeName === skipElement) {
+          const closeGt = rawText.indexOf(">", nameEnd);
+          if (closeGt === -1) {
+            throw new Error(`Malformed JUnit XML: unterminated </${skipElement}> tag`);
+          }
+          skipElement = null;
+          pos = closeGt + 1;
+          continue;
+        }
+      }
+      pos = lt + 1;
+      continue;
+    }
+
+    // 4. Processing instruction <? ... ?>
+    if (rawText.startsWith("<?", lt)) {
+      const endPi = rawText.indexOf("?>", lt + 2);
+      if (endPi === -1) {
+        throw new Error("Malformed JUnit XML: unterminated processing instruction");
+      }
+      pos = endPi + 2;
+      continue;
+    }
+
+    // 5. DOCTYPE / declaration <! ... >
+    if (rawText.startsWith("<!", lt)) {
+      let i = lt + 2;
+      let bracketDepth = 0;
+      let inQuote = null;
+      let declEnd = -1;
+      while (i < len) {
+        const ch = rawText[i];
+        if (inQuote !== null) {
+          if (ch === inQuote) inQuote = null;
+        } else if (ch === '"' || ch === "'") {
+          inQuote = ch;
+        } else if (ch === "[") {
+          bracketDepth += 1;
+        } else if (ch === "]" && bracketDepth > 0) {
+          bracketDepth -= 1;
+        } else if (ch === ">" && bracketDepth === 0) {
+          declEnd = i;
+          break;
+        }
+        i += 1;
+      }
+      if (declEnd === -1) {
+        throw new Error("Malformed JUnit XML: unterminated declaration");
+      }
+      pos = declEnd + 1;
+      continue;
+    }
+
+    // 6. Closing tag </name>
+    if (rawText[lt + 1] === "/") {
+      let nameEnd = lt + 2;
+      while (nameEnd < len) {
+        const c = rawText.charCodeAt(nameEnd);
+        if (c <= 32 || c === 62) break;
+        nameEnd += 1;
+      }
+      const closeName = rawText.slice(lt + 2, nameEnd).toLowerCase();
+      const closeGt = rawText.indexOf(">", nameEnd);
+      if (closeGt === -1) {
+        throw new Error(`Malformed JUnit XML: unterminated </${closeName}> tag`);
+      }
+      if (activeFailureTag !== null && closeName === activeFailureTag) {
+        activeFailureTag = null;
+      } else if (closeName === "testcase" && currentCase !== null) {
+        const tc = finalizeParsedTestcase(
+          currentCase.attrs,
+          currentCase.status,
+          currentCase.failureParts,
+        );
+        if (tc) cases.push(tc);
+        currentCase = null;
+        activeFailureTag = null;
+      }
+      pos = closeGt + 1;
+      continue;
+    }
+
+    // 7. Opening or self-closing tag <name ... [/]>
+    let nameEnd = lt + 1;
+    while (nameEnd < len) {
+      const c = rawText.charCodeAt(nameEnd);
+      if (c <= 32 || c === 47 || c === 62) break;
+      nameEnd += 1;
+    }
+    const tagName = rawText.slice(lt + 1, nameEnd);
+    if (!tagName) {
+      pos = lt + 1;
+      continue;
+    }
+    const lowerName = tagName.toLowerCase();
 
     // Linear scan to closing '>' while respecting quoted attribute values
     let tagEnd = -1;
     let inQuote = null;
-    for (let i = afterTagName; i < len; i += 1) {
+    let lastNonSpaceOutsideQuote = "";
+    let lastNonSpaceIdx = -1;
+    for (let i = nameEnd; i < len; i += 1) {
       const ch = rawText[i];
       if (inQuote !== null) {
-        if (ch === inQuote) inQuote = null;
+        if (ch === inQuote) {
+          inQuote = null;
+          lastNonSpaceOutsideQuote = ch;
+          lastNonSpaceIdx = i;
+        }
       } else if (ch === '"' || ch === "'") {
         inQuote = ch;
       } else if (ch === ">") {
         tagEnd = i;
         break;
+      } else if (rawText.charCodeAt(i) > 32) {
+        lastNonSpaceOutsideQuote = ch;
+        lastNonSpaceIdx = i;
       }
     }
     if (tagEnd === -1) {
-      throw new Error("Malformed JUnit XML: unterminated <testcase> tag");
+      throw new Error(`Malformed JUnit XML: unterminated <${tagName}> tag`);
     }
 
-    const selfClosing = rawText[tagEnd - 1] === "/";
-    const attrsRaw = rawText.slice(afterTagName, selfClosing ? tagEnd - 1 : tagEnd);
-    const attrs = parseXmlAttributesLinear(attrsRaw);
+    const selfClosing = lastNonSpaceOutsideQuote === "/";
+    const attrsEnd = selfClosing && lastNonSpaceIdx >= nameEnd ? lastNonSpaceIdx : tagEnd;
+    const attrsRaw = rawText.slice(nameEnd, attrsEnd);
 
-    let bodyRaw = "";
-    if (selfClosing) {
-      pos = tagEnd + 1;
-    } else {
-      const closeIdx = lower.indexOf("</testcase>", tagEnd + 1);
-      if (closeIdx === -1) {
+    if (lowerName === "testsuites" || lowerName === "testsuite" || lowerName === "testcase") {
+      hasRootMarker = true;
+    }
+
+    if (lowerName === "system-out" || lowerName === "system-err") {
+      if (!selfClosing) {
+        skipElement = lowerName;
+      }
+    } else if (lowerName === "testcase") {
+      if (currentCase !== null) {
         throw new Error("Malformed JUnit XML: unclosed <testcase> element");
       }
-      bodyRaw = rawText.slice(tagEnd + 1, closeIdx);
-      pos = closeIdx + 11; // "</testcase>".length
+      const attrs = parseXmlAttributesLinear(attrsRaw);
+      if (selfClosing) {
+        const tc = finalizeParsedTestcase(attrs, "pass", []);
+        if (tc) cases.push(tc);
+      } else {
+        currentCase = { attrs, status: "pass", failureParts: [] };
+      }
+    } else if (currentCase !== null && activeFailureTag === null) {
+      if (lowerName === "failure") {
+        currentCase.status = "fail";
+        if (attrsRaw.trim()) currentCase.failureParts.push(attrsRaw.trim());
+        if (!selfClosing) activeFailureTag = "failure";
+      } else if (lowerName === "error") {
+        if (currentCase.status !== "fail") currentCase.status = "error";
+        if (attrsRaw.trim()) currentCase.failureParts.push(attrsRaw.trim());
+        if (!selfClosing) activeFailureTag = "error";
+      } else if (lowerName === "skipped") {
+        if (currentCase.status === "pass") currentCase.status = "skipped";
+      }
     }
 
-    const name = (attrs.name ?? "").trim();
-    if (!name) continue;
-    const classname = (attrs.classname ?? "").trim();
-    const id = classname ? `${classname}::${name}` : name;
-    const rawTime = attrs.time !== undefined ? Number(attrs.time) : NaN;
-    const timeSec = Number.isFinite(rawTime) && rawTime >= 0 ? rawTime : null;
+    pos = tagEnd + 1;
+  }
 
-    const bodyLower = bodyRaw.toLowerCase();
-    let status = "pass";
-    if (bodyLower.includes("<failure")) status = "fail";
-    else if (bodyLower.includes("<error")) status = "error";
-    else if (bodyLower.includes("<skipped")) status = "skipped";
-
-    const errorHash =
-      status === "fail" || status === "error"
-        ? createHash("sha256").update(bodyRaw.trim()).digest("hex").slice(0, 8)
-        : null;
-
-    cases.push({
-      id,
-      name,
-      classname,
-      file: (attrs.file ?? "").trim() || null,
-      timeSec,
-      status,
-      errorHash,
-    });
+  if (skipElement !== null) {
+    throw new Error(`Malformed JUnit XML: unclosed <${skipElement}> element`);
+  }
+  if (currentCase !== null) {
+    throw new Error("Malformed JUnit XML: unclosed <testcase> element");
+  }
+  if (!hasRootMarker) {
+    throw new Error("Invalid JUnit XML: missing <testsuites>, <testsuite>, or <testcase> element");
   }
 
   return cases;
@@ -1230,16 +1488,83 @@ function isPlaywrightLastFailedFileNonEmpty(filePath) {
     const raw = readFileSync(filePath, "utf8").trim();
     if (!raw) return false;
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return parsed.length > 0;
-    if (parsed && typeof parsed === "object") {
-      if (Array.isArray(parsed.failedTests)) return parsed.failedTests.length > 0;
-      if (Array.isArray(parsed.failed)) return parsed.failed.length > 0;
-      return Object.keys(parsed).length > 0;
+    if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+      return Array.isArray(parsed.failedTests) && parsed.failedTests.length > 0;
     }
     return false;
   } catch {
     return false;
   }
+}
+
+function looksLikeJsTestFilePath(candidate) {
+  if (typeof candidate !== "string") return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("/") || trimmed.includes("\\")) return true;
+  return /\.(?:[cm]?[jt]sx?)$/i.test(trimmed);
+}
+
+function looksLikeTestFilePath(candidate) {
+  if (typeof candidate !== "string") return false;
+  const trimmed = candidate.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes("/") || trimmed.includes("\\")) return true;
+  return /\.(?:[cm]?[jt]sx?|py|rs|go|swift)$/i.test(trimmed);
+}
+
+function splitXcodebuildTargetSuite(prefix) {
+  const trimmed = String(prefix ?? "").trim();
+  if (!trimmed) return [];
+  if (trimmed.includes("/")) {
+    const parts = trimmed.split("/").filter(Boolean);
+    if (parts.length === 1 && parts[0].includes(".")) {
+      return parts[0].split(".").filter(Boolean);
+    }
+    return parts;
+  }
+  if (trimmed.includes(".")) {
+    return trimmed.split(".").filter(Boolean);
+  }
+  return [trimmed];
+}
+
+function parseXcodebuildSegments(entry) {
+  const rawId = typeof entry.testId === "string" ? entry.testId.trim() : "";
+  if (rawId) {
+    const colonIdx = rawId.indexOf("::");
+    if (colonIdx >= 0) {
+      const left = rawId.slice(0, colonIdx).trim();
+      const right = rawId.slice(colonIdx + 2).trim();
+      const leftSegs = splitXcodebuildTargetSuite(left);
+      return right ? [...leftSegs, right] : leftSegs;
+    }
+    if (rawId.includes("/")) {
+      const slashSegs = rawId.split("/").filter(Boolean);
+      if (slashSegs.length === 2 && slashSegs[0].includes(".")) {
+        return [...slashSegs[0].split(".").filter(Boolean), slashSegs[1]];
+      }
+      return slashSegs;
+    }
+    if (rawId.includes(".")) {
+      const parenIdx = rawId.indexOf("(");
+      if (parenIdx >= 0) {
+        const beforeParen = rawId.slice(0, parenIdx);
+        const dotSegs = beforeParen.split(".").filter(Boolean);
+        if (dotSegs.length > 0) {
+          dotSegs[dotSegs.length - 1] += rawId.slice(parenIdx);
+          return dotSegs;
+        }
+      }
+      return rawId.split(".").filter(Boolean);
+    }
+    return [rawId];
+  }
+  const classname = typeof entry.classname === "string" ? entry.classname.trim() : "";
+  const name = typeof entry.name === "string" ? entry.name.trim() : "";
+  const segs = splitXcodebuildTargetSuite(classname);
+  if (name) segs.push(name);
+  return segs;
 }
 
 function extractFileAndName(entry) {
@@ -1256,7 +1581,7 @@ function extractFileAndName(entry) {
 }
 
 function escapeNextestLiteral(val) {
-  return String(val).replaceAll("\\", "\\\\").replaceAll(")", "\\)");
+  return String(val).replaceAll("\\", "\\\\").replaceAll(")", "\\)").replaceAll(",", "\\,");
 }
 
 export function buildStage1Plan(params) {
@@ -1273,6 +1598,23 @@ export function buildStage1Plan(params) {
 
   const items = Array.isArray(failedTests) ? failedTests.filter((t) => t && typeof t === "object") : [];
   if (items.length === 0) {
+    if (String(runnerOverride || "").trim().toLowerCase() === "pytest" && pytestCachePresent) {
+      return {
+        hasFailedTests: true,
+        totalFailedTests: 0,
+        minExpectedTests: 0,
+        plans: [
+          {
+            runner: "pytest",
+            mode: "native-last-failed",
+            commands: [["pytest", "--lf", "--lfnf=none", "-x"]],
+            failedTestCount: 0,
+            minExpectedTests: 0,
+            warnings: [],
+          },
+        ],
+      };
+    }
     return {
       hasFailedTests: false,
       totalFailedTests: 0,
@@ -1295,7 +1637,7 @@ export function buildStage1Plan(params) {
     const warnings = [];
     let mode = "exact-id";
     let commands = [];
-    const minExpectedTests = group.length;
+    let minExpectedTests = group.length;
 
     if (runner === "vitest") {
       if (isVitest51OrNewer(vitestVersion) && vitestCachePresent) {
@@ -1308,7 +1650,7 @@ export function buildStage1Plan(params) {
         const nameSet = new Set();
         for (const t of group) {
           const { file, name } = extractFileAndName(t);
-          if (file && !fileSet.has(file)) {
+          if (looksLikeJsTestFilePath(file) && !fileSet.has(file)) {
             fileSet.add(file);
             files.push(file);
           }
@@ -1348,7 +1690,7 @@ export function buildStage1Plan(params) {
         const nameSet = new Set();
         for (const t of group) {
           const { file, name } = extractFileAndName(t);
-          if (file && !fileSet.has(file)) {
+          if (looksLikeJsTestFilePath(file) && !fileSet.has(file)) {
             fileSet.add(file);
             files.push(file);
           }
@@ -1372,7 +1714,7 @@ export function buildStage1Plan(params) {
       const nameSet = new Set();
       for (const t of group) {
         const { file, name } = extractFileAndName(t);
-        if (file && !fileSet.has(file)) {
+        if (looksLikeJsTestFilePath(file) && !fileSet.has(file)) {
           fileSet.add(file);
           files.push(file);
         }
@@ -1420,24 +1762,53 @@ export function buildStage1Plan(params) {
       flushBatch();
     } else if (runner === "pytest") {
       const nodeIds = [];
-      const seen = new Set();
+      const seenNodes = new Set();
+      const kNames = [];
+      const seenK = new Set();
       for (const t of group) {
         const tid = typeof t.testId === "string" ? t.testId.trim() : "";
-        const candidate =
-          tid || (t.file && t.name ? `${String(t.file).trim()}::${String(t.name).trim()}` : "");
-        if (candidate && !seen.has(candidate)) {
-          seen.add(candidate);
-          nodeIds.push(candidate);
+        const rawFile = typeof t.file === "string" ? t.file.trim() : "";
+        const { name } = extractFileAndName(t);
+        const tidFilePart = tid.includes("::") ? tid.slice(0, tid.indexOf("::")).trim() : tid;
+
+        let validNodeId = "";
+        if (rawFile && /\.py$/i.test(rawFile)) {
+          validNodeId = tid.startsWith(`${rawFile}::`)
+            ? tid
+            : name
+              ? `${rawFile}::${name}`
+              : rawFile;
+        } else if (tidFilePart && /\.py$/i.test(tidFilePart)) {
+          validNodeId = tid;
+        }
+
+        if (validNodeId) {
+          if (!seenNodes.has(validNodeId)) {
+            seenNodes.add(validNodeId);
+            nodeIds.push(validNodeId);
+          }
+        } else if (name && !seenK.has(name)) {
+          seenK.add(name);
+          kNames.push(name);
         }
       }
-      if (nodeIds.length > 0) {
+      if (nodeIds.length > 0 && kNames.length === 0) {
         commands = [["pytest", ...nodeIds, "-x"]];
+      } else if (nodeIds.length > 0 && kNames.length > 0) {
+        commands = [
+          ["pytest", ...nodeIds, "-x"],
+          ["pytest", "-k", kNames.join(" or "), "-x"],
+        ];
+      } else if (kNames.length > 0) {
+        mode = "keyword-filter";
+        commands = [["pytest", "-k", kNames.join(" or "), "-x"]];
       } else if (pytestCachePresent) {
         mode = "native-last-failed";
         commands = [["pytest", "--lf", "--lfnf=none", "-x"]];
       } else {
-        mode = "native-last-failed";
-        commands = [["pytest", "--lf", "--lfnf=none", "-x"]];
+        minExpectedTests = 0;
+        commands = [];
+        warnings.push("no_valid_pytest_targets_or_cache");
       }
     } else if (runner === "go") {
       // Group slash-free top-level tests with | per package; emit per-subtest ^A$/^B$ commands
@@ -1489,18 +1860,28 @@ export function buildStage1Plan(params) {
       const seen = new Set();
       let usedSuiteFallback = false;
       for (const t of group) {
-        const rawId = (typeof t.testId === "string" && t.testId.trim()) || "";
-        if (!rawId) continue;
-        const segments = rawId.split("/").filter(Boolean);
-        let spec = rawId;
+        const segments = parseXcodebuildSegments(t);
+        if (segments.length === 0) continue;
+        let spec;
         if (segments.length >= 3) {
           const methodPart = segments.slice(2).join("/");
           if (methodPart.includes("(") || methodPart.includes(")")) {
             spec = `${segments[0]}/${segments[1]}`;
             usedSuiteFallback = true;
+          } else {
+            spec = `${segments[0]}/${segments[1]}/${methodPart}`;
           }
+        } else if (segments.length === 2) {
+          if (segments[1].includes("(") || segments[1].includes(")")) {
+            spec = segments[0];
+            usedSuiteFallback = true;
+          } else {
+            spec = `${segments[0]}/${segments[1]}`;
+          }
+        } else {
+          spec = segments[0];
         }
-        if (!seen.has(spec)) {
+        if (spec && !seen.has(spec)) {
           seen.add(spec);
           specs.push(spec);
         }
@@ -1509,9 +1890,15 @@ export function buildStage1Plan(params) {
         mode = "suite-fallback";
         warnings.push("parameterized_swift_test_suite_fallback");
       }
-      commands = [
-        ["xcodebuild", "test-without-building", ...specs.map((s) => `-only-testing:${s}`)],
-      ];
+      if (specs.length === 0) {
+        minExpectedTests = 0;
+        commands = [];
+        warnings.push("no_valid_xcodebuild_test_ids");
+      } else {
+        commands = [
+          ["xcodebuild", "test-without-building", ...specs.map((s) => `-only-testing:${s}`)],
+        ];
+      }
     } else {
       warnings.push(`unsupported_stage1_runner: ${runner}`);
     }
@@ -1564,7 +1951,24 @@ const GLOBAL_INVALIDATION_BASENAMES = new Set([
   "nextest.toml",
 ]);
 
-const DIGEST_SKIP_DIRS = new Set([".git", "node_modules", ".scratch"]);
+const DIGEST_SKIP_DIRS = new Set([
+  ".git",
+  "node_modules",
+  ".scratch",
+  "dist",
+  "target",
+  ".next",
+  ".venv",
+  "venv",
+  "DerivedData",
+  "build",
+  "coverage",
+  ".turbo",
+  ".cache",
+]);
+
+const GIT_ALWAYS_SKIP_DIRS = new Set([".git", "node_modules", ".scratch"]);
+const HASH_CHUNK_SIZE = 64 * 1024;
 
 function isGlobalInvalidationPath(relPosix) {
   const norm = normalizeRepoPath(relPosix);
@@ -1579,8 +1983,124 @@ function isGlobalInvalidationPath(relPosix) {
   return false;
 }
 
+function canonicalizeMaybeNonexistent(absPath) {
+  const resolved = resolve(absPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    const parent = dirname(resolved);
+    if (parent !== resolved) {
+      try {
+        return join(realpathSync(parent), basename(resolved));
+      } catch {
+        return resolved;
+      }
+    }
+    return resolved;
+  }
+}
+
+function isExcludedAbs(absPath, excludedAbsList) {
+  for (const ex of excludedAbsList) {
+    if (isPathInsideDir(absPath, ex)) return true;
+  }
+  return false;
+}
+
+function shouldSkipDigestFilename(name) {
+  return name === ".gate-state.json" || name.endsWith(".tmp");
+}
+
+function hasSkippedDirSegment(relPosix, skipSet) {
+  const parts = relPosix.split("/");
+  for (let i = 0; i < parts.length - 1; i += 1) {
+    if (skipSet.has(parts[i])) return true;
+  }
+  return false;
+}
+
+function hashFileInto(hash, absPath, chunkBuf) {
+  const fd = openSync(absPath, "r");
+  try {
+    while (true) {
+      const bytesRead = readSync(fd, chunkBuf, 0, chunkBuf.length, null);
+      if (bytesRead <= 0) break;
+      hash.update(bytesRead === chunkBuf.length ? chunkBuf : chunkBuf.subarray(0, bytesRead));
+    }
+  } finally {
+    closeSync(fd);
+  }
+}
+
+function collectDirImmediateGlobals(repoDir, dirAbs, collector, excludedAbsList) {
+  if (isExcludedAbs(dirAbs, excludedAbsList)) return;
+  let entries;
+  try {
+    entries = readdirSync(dirAbs, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    if (shouldSkipDigestFilename(entry.name)) continue;
+    const abs = join(dirAbs, entry.name);
+    if (isExcludedAbs(abs, excludedAbsList)) continue;
+    const rel = normalizeRepoPath(relative(repoDir, abs));
+    if (!rel || rel.startsWith("../")) continue;
+    if (!isGlobalInvalidationPath(rel)) continue;
+    if (entry.isFile()) {
+      collector.add(rel);
+    } else if (entry.isSymbolicLink()) {
+      try {
+        if (statSync(abs).isFile()) {
+          collector.add(rel);
+        }
+      } catch {
+        // Broken symlink; ignore safely
+      }
+    }
+  }
+}
+
+function listGitWorkingTreeFiles(repoDir, excludedAbsList) {
+  const inside = runGit(repoDir, ["rev-parse", "--is-inside-work-tree"]);
+  if (inside.status !== 0 || inside.stdout.trim() !== "true") {
+    return null;
+  }
+  const res = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
+    cwd: repoDir,
+    encoding: "utf8",
+    env: sanitizedEnv(),
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (res.status !== 0) {
+    return null;
+  }
+  const files = new Set();
+  for (const raw of res.stdout.split("\0")) {
+    if (!raw) continue;
+    const rel = normalizeRepoPath(raw);
+    if (!rel || rel.startsWith("../")) continue;
+    if (shouldSkipDigestFilename(basename(rel))) continue;
+    if (hasSkippedDirSegment(rel, GIT_ALWAYS_SKIP_DIRS)) continue;
+    const abs = resolve(repoDir, rel);
+    if (isExcludedAbs(abs, excludedAbsList)) continue;
+    try {
+      if (statSync(abs).isFile()) {
+        files.add(rel);
+      }
+    } catch {
+      // Deleted tracked file or dangling symlink
+    }
+  }
+  return files;
+}
+
 function walkWorkingTreeFiles(repoDir, currentDir, collector, options = {}) {
-  const { excludedAbsPaths = new Set(), filterRel = null } = options;
+  const {
+    excludedAbsList = [],
+    filterRel = null,
+    visitedRealDirs = new Set([repoDir]),
+  } = options;
   let entries;
   try {
     entries = readdirSync(currentDir, { withFileTypes: true });
@@ -1589,19 +2109,78 @@ function walkWorkingTreeFiles(repoDir, currentDir, collector, options = {}) {
   }
   for (const entry of entries) {
     const abs = join(currentDir, entry.name);
-    if (excludedAbsPaths.has(abs)) continue;
+    if (isExcludedAbs(abs, excludedAbsList)) continue;
     const rel = normalizeRepoPath(relative(repoDir, abs));
     if (!rel || rel.startsWith("../")) continue;
     if (entry.isDirectory()) {
       if (DIGEST_SKIP_DIRS.has(entry.name)) continue;
-      walkWorkingTreeFiles(repoDir, abs, collector, options);
+      let realDir = abs;
+      try {
+        realDir = realpathSync(abs);
+      } catch {
+        continue;
+      }
+      if (visitedRealDirs.has(realDir)) continue;
+      visitedRealDirs.add(realDir);
+      walkWorkingTreeFiles(repoDir, abs, collector, {
+        excludedAbsList,
+        filterRel,
+        visitedRealDirs,
+      });
     } else if (entry.isFile()) {
-      if (entry.name === ".gate-state.json" || entry.name.endsWith(".tmp")) continue;
+      if (shouldSkipDigestFilename(entry.name)) continue;
       if (!filterRel || filterRel(rel)) {
         collector.add(rel);
       }
+    } else if (entry.isSymbolicLink()) {
+      if (shouldSkipDigestFilename(entry.name)) continue;
+      let targetStat;
+      try {
+        targetStat = statSync(abs);
+      } catch {
+        continue;
+      }
+      if (targetStat.isFile()) {
+        if (!filterRel || filterRel(rel)) {
+          collector.add(rel);
+        }
+      } else if (targetStat.isDirectory() && !DIGEST_SKIP_DIRS.has(entry.name)) {
+        let realTarget;
+        try {
+          realTarget = realpathSync(abs);
+        } catch {
+          continue;
+        }
+        if (isPathInsideDir(realTarget, repoDir) && !visitedRealDirs.has(realTarget)) {
+          visitedRealDirs.add(realTarget);
+          walkWorkingTreeFiles(repoDir, abs, collector, {
+            excludedAbsList,
+            filterRel,
+            visitedRealDirs,
+          });
+        }
+      }
     }
   }
+}
+
+function resolveDigestExcludePaths(repoDir, opts, stateFile, extraExclude = null) {
+  const excludes = [];
+  if (stateFile) excludes.push(stateFile);
+  if (typeof opts["log-dir"] === "string" && opts["log-dir"].trim()) {
+    excludes.push(
+      isAbsolute(opts["log-dir"]) ? opts["log-dir"] : resolve(repoDir, opts["log-dir"]),
+    );
+  }
+  if (typeof opts["stamp-dir"] === "string" && opts["stamp-dir"].trim()) {
+    excludes.push(
+      isAbsolute(opts["stamp-dir"]) ? opts["stamp-dir"] : resolve(repoDir, opts["stamp-dir"]),
+    );
+  } else {
+    excludes.push(resolve(repoDir, ".scratch", "harness-gate-stamps"));
+  }
+  if (extraExclude) excludes.push(extraExclude);
+  return excludes;
 }
 
 export function computeWorkingTreeDigest(params) {
@@ -1621,25 +2200,48 @@ export function computeWorkingTreeDigest(params) {
   } catch {
     // Keep resolved path
   }
-  const excludedAbsPaths = new Set(
-    (Array.isArray(excludePaths) ? excludePaths : [])
-      .filter(Boolean)
-      .map((p) => {
-        const abs = isAbsolute(p) ? resolve(p) : resolve(repoDir, p);
-        try {
-          return realpathSync(abs);
-        } catch {
-          return abs;
-        }
-      }),
-  );
+  const excludedAbsList = [];
+  const excludedSeen = new Set();
+  for (const p of Array.isArray(excludePaths) ? excludePaths : []) {
+    if (!p) continue;
+    const rawAbs = isAbsolute(p) ? resolve(p) : resolve(repoDir, p);
+    const canonAbs = canonicalizeMaybeNonexistent(rawAbs);
+    if (canonAbs === repoDir) continue;
+    if (!excludedSeen.has(canonAbs)) {
+      excludedSeen.add(canonAbs);
+      excludedAbsList.push(canonAbs);
+    }
+  }
 
-  // Always fold global invalidation files across repo working tree (incl. gitignored .env*)
+  const gitFiles = listGitWorkingTreeFiles(repoDir, excludedAbsList);
+
+  // Always fold global invalidation files across repo working tree (incl. gitignored & symlinked .env*)
   const globalSet = new Set();
-  walkWorkingTreeFiles(repoDir, repoDir, globalSet, {
-    excludedAbsPaths,
-    filterRel: isGlobalInvalidationPath,
-  });
+  if (gitFiles !== null) {
+    const manifestDirs = new Set([repoDir]);
+    const dotConfigDir = join(repoDir, ".config");
+    if (existsSync(dotConfigDir)) {
+      manifestDirs.add(dotConfigDir);
+    }
+    for (const rel of gitFiles) {
+      if (isGlobalInvalidationPath(rel)) {
+        globalSet.add(rel);
+        const parent = dirname(resolve(repoDir, rel));
+        if (isPathInsideDir(parent, repoDir)) {
+          manifestDirs.add(parent);
+        }
+      }
+    }
+    for (const dirAbs of manifestDirs) {
+      collectDirImmediateGlobals(repoDir, dirAbs, globalSet, excludedAbsList);
+    }
+  } else {
+    walkWorkingTreeFiles(repoDir, repoDir, globalSet, {
+      excludedAbsList,
+      filterRel: isGlobalInvalidationPath,
+      visitedRealDirs: new Set([repoDir]),
+    });
+  }
 
   const normalizedInputs = Array.isArray(inputPaths)
     ? inputPaths.map((p) => String(p).trim()).filter(Boolean)
@@ -1650,27 +2252,72 @@ export function computeWorkingTreeDigest(params) {
 
   if (!failOpen) {
     for (const rawInput of normalizedInputs) {
-      let absInput = isAbsolute(rawInput) ? resolve(rawInput) : resolve(repoDir, rawInput);
-      try {
-        absInput = realpathSync(absInput);
-      } catch {
-        // Missing path triggers fail-open below
-      }
-      if (!isPathInsideDir(absInput, repoDir) || !existsSync(absInput)) {
+      const lexInput = isAbsolute(rawInput)
+        ? canonicalizeMaybeNonexistent(rawInput)
+        : resolve(repoDir, rawInput);
+      if (!isPathInsideDir(lexInput, repoDir) || !existsSync(lexInput)) {
         failOpen = true;
         break;
       }
-      let st;
+      let lst;
       try {
-        st = lstatSync(absInput);
+        lst = lstatSync(lexInput);
       } catch {
         failOpen = true;
         break;
       }
-      if (st.isFile()) {
-        scopedSet.add(normalizeRepoPath(relative(repoDir, absInput)));
-      } else if (st.isDirectory()) {
-        walkWorkingTreeFiles(repoDir, absInput, scopedSet, { excludedAbsPaths });
+      let targetStat = lst;
+      if (lst.isSymbolicLink()) {
+        try {
+          targetStat = statSync(lexInput);
+        } catch {
+          failOpen = true;
+          break;
+        }
+      }
+      const relInput = normalizeRepoPath(relative(repoDir, lexInput));
+      if (targetStat.isFile()) {
+        if (!isExcludedAbs(lexInput, excludedAbsList) && relInput) {
+          scopedSet.add(relInput);
+        }
+      } else if (targetStat.isDirectory()) {
+        if (lst.isSymbolicLink()) {
+          let realDir;
+          try {
+            realDir = realpathSync(lexInput);
+          } catch {
+            failOpen = true;
+            break;
+          }
+          if (!isPathInsideDir(realDir, repoDir)) {
+            failOpen = true;
+            break;
+          }
+        }
+        collectDirImmediateGlobals(repoDir, lexInput, globalSet, excludedAbsList);
+        if (gitFiles !== null) {
+          const isIgnoredDir =
+            relInput !== "" &&
+            runGit(repoDir, ["check-ignore", "-q", "--", relInput]).status === 0;
+          if (isIgnoredDir) {
+            walkWorkingTreeFiles(repoDir, lexInput, scopedSet, {
+              excludedAbsList,
+              visitedRealDirs: new Set([repoDir]),
+            });
+          } else {
+            const prefix = relInput ? `${relInput}/` : "";
+            for (const rel of gitFiles) {
+              if (!prefix || rel.startsWith(prefix)) {
+                scopedSet.add(rel);
+              }
+            }
+          }
+        } else {
+          walkWorkingTreeFiles(repoDir, lexInput, scopedSet, {
+            excludedAbsList,
+            visitedRealDirs: new Set([repoDir]),
+          });
+        }
       } else {
         failOpen = true;
         break;
@@ -1680,7 +2327,16 @@ export function computeWorkingTreeDigest(params) {
 
   const finalSet = new Set(globalSet);
   if (failOpen) {
-    walkWorkingTreeFiles(repoDir, repoDir, finalSet, { excludedAbsPaths });
+    if (gitFiles !== null) {
+      for (const rel of gitFiles) {
+        finalSet.add(rel);
+      }
+    } else {
+      walkWorkingTreeFiles(repoDir, repoDir, finalSet, {
+        excludedAbsList,
+        visitedRealDirs: new Set([repoDir]),
+      });
+    }
   } else {
     for (const rel of scopedSet) {
       finalSet.add(rel);
@@ -1705,10 +2361,11 @@ export function computeWorkingTreeDigest(params) {
   }
   hash.update("\0");
 
+  const chunkBuf = Buffer.allocUnsafe(HASH_CHUNK_SIZE);
   for (const rel of filesHashed) {
     const abs = resolve(repoDir, rel);
     hash.update(`${rel}\0`);
-    hash.update(readFileSync(abs));
+    hashFileInto(hash, abs, chunkBuf);
     hash.update("\0");
   }
 
@@ -1736,14 +2393,17 @@ export function canReuseStep(record, options) {
   }
   const cachedAtMs = Date.parse(record.cachedAt);
   if (!Number.isFinite(cachedAtMs)) return false;
-  const effectiveTtl =
-    typeof ttlSeconds === "number" && Number.isFinite(ttlSeconds)
-      ? ttlSeconds
-      : typeof record.ttlSeconds === "number" && Number.isFinite(record.ttlSeconds)
-        ? record.ttlSeconds
-        : 86400;
-  const ageSec = (nowMs - cachedAtMs) / 1000;
-  if (ageSec < -60 || ageSec > effectiveTtl) return false;
+  let effectiveTtl;
+  if (ttlSeconds !== null && ttlSeconds !== undefined) {
+    effectiveTtl = typeof ttlSeconds === "number" ? ttlSeconds : NaN;
+  } else if (record.ttlSeconds !== null && record.ttlSeconds !== undefined) {
+    effectiveTtl = typeof record.ttlSeconds === "number" ? record.ttlSeconds : NaN;
+  } else {
+    effectiveTtl = 86400;
+  }
+  if (!Number.isFinite(effectiveTtl) || effectiveTtl <= 0) return false;
+  const ageMs = nowMs - cachedAtMs;
+  if (!Number.isFinite(ageMs) || ageMs < -60_000 || ageMs > effectiveTtl * 1000) return false;
   return true;
 }
 
@@ -1919,13 +2579,18 @@ export function computeLptShards(params) {
   }
 
   const { durations } = normalizeDurationsStore(rawDurations);
-  const knownValues = Object.values(durations).filter((v) => typeof v === "number" && Number.isFinite(v) && v > 0);
-  const defaultDuration = knownValues.length > 0 ? computeP75(knownValues) : 1.0;
+  const knownPositiveValues = Object.values(durations).filter(
+    (v) => typeof v === "number" && Number.isFinite(v) && v > 0,
+  );
+  const defaultDuration = knownPositiveValues.length > 0 ? computeP75(knownPositiveValues) : 1.0;
 
   const weighted = uniqueTests.map((id) => ({
     id,
     duration:
-      Object.prototype.hasOwnProperty.call(durations, id) && Number.isFinite(durations[id]) && durations[id] > 0
+      Object.hasOwn(durations, id) &&
+      typeof durations[id] === "number" &&
+      Number.isFinite(durations[id]) &&
+      durations[id] >= 0
         ? durations[id]
         : defaultDuration,
   }));
@@ -1989,6 +2654,7 @@ export function updateDurationEwma(params) {
     stalled = false,
     criticalPressure = false,
     fullRun = false,
+    pruneAfterMissedFullRuns = 1,
   } = params ?? {};
 
   const store = normalizeDurationsStore(existing);
@@ -2035,21 +2701,34 @@ export function updateDurationEwma(params) {
         ? activeTests.map((t) => String(t).trim()).filter(Boolean)
         : observedKeys,
     );
+    const pruneThreshold =
+      Number.isInteger(pruneAfterMissedFullRuns) && pruneAfterMissedFullRuns > 1
+        ? pruneAfterMissedFullRuns
+        : 1;
     for (const key of Object.keys(durations)) {
       if (!activeSet.has(key)) {
-        delete durations[key];
-        delete missedFullRuns[key];
-        prunedKeys.push(key);
+        if (pruneThreshold <= 1) {
+          delete durations[key];
+          delete missedFullRuns[key];
+          prunedKeys.push(key);
+        } else {
+          const nextMiss = (missedFullRuns[key] ?? 0) + 1;
+          if (nextMiss >= pruneThreshold) {
+            delete durations[key];
+            delete missedFullRuns[key];
+            prunedKeys.push(key);
+          } else {
+            missedFullRuns[key] = nextMiss;
+          }
+        }
       } else {
         delete missedFullRuns[key];
       }
     }
-  } else {
-    const activeSet = Array.isArray(activeTests)
-      ? new Set(activeTests.map((t) => String(t).trim()).filter(Boolean))
-      : null;
+  } else if (Array.isArray(activeTests)) {
+    const activeSet = new Set(activeTests.map((t) => String(t).trim()).filter(Boolean));
     for (const key of Object.keys(durations)) {
-      const presentNow = observedKeys.has(key) || (activeSet !== null && activeSet.has(key));
+      const presentNow = observedKeys.has(key) || activeSet.has(key);
       if (presentNow) {
         delete missedFullRuns[key];
       } else {
@@ -2097,6 +2776,7 @@ export function verifyShardCompleteness(params) {
       const raw = readFileSync(filePath, "utf8");
       const cases = parseJunitXml(raw);
       for (const tc of cases) {
+        if (tc.status === "skipped") continue;
         seenCounts.set(tc.id, (seenCounts.get(tc.id) ?? 0) + 1);
         if (tc.timeSec !== null) {
           observedDurations[tc.id] = tc.timeSec;
@@ -2793,9 +3473,15 @@ function isPathInsideDir(candidateAbs, dirAbs) {
   return normCandidate.replaceAll("\\", "/").startsWith(prefix.replaceAll("\\", "/"));
 }
 
-function listDirtyPaths(repoDir, excludedDirs = []) {
+function inspectGitCleanTree(repoDir, excludedDirs = []) {
+  const inside = runGit(repoDir, ["rev-parse", "--is-inside-work-tree"]);
+  if (inside.status !== 0 || inside.stdout.trim() !== "true") {
+    return { isGitRepo: false, ok: false, reason: "not_a_git_repository", dirtyPaths: [] };
+  }
   const statusRes = runGit(repoDir, ["status", "--porcelain"]);
-  if (statusRes.status !== 0) return [];
+  if (statusRes.status !== 0) {
+    return { isGitRepo: true, ok: false, reason: "git_status_failed", dirtyPaths: [] };
+  }
   const dirtyPaths = [];
   for (const line of statusRes.stdout.split(/\r?\n/)) {
     if (!line.trim()) continue;
@@ -2810,10 +3496,19 @@ function listDirtyPaths(repoDir, excludedDirs = []) {
     }
     dirtyPaths.push(norm);
   }
-  return dirtyPaths;
+  return {
+    isGitRepo: true,
+    ok: dirtyPaths.length === 0,
+    reason: dirtyPaths.length === 0 ? null : "dirty_working_tree",
+    dirtyPaths,
+  };
 }
 
-function runPlanMode(opts) {
+function listDirtyPaths(repoDir, excludedDirs = []) {
+  return inspectGitCleanTree(repoDir, excludedDirs).dirtyPaths;
+}
+
+function runPlanMode(opts, runnerOpt = null) {
   const repoDir = resolve(opts.repo ?? process.cwd());
   const format = opts.format;
   const { config, configUsed } = loadGatePlanConfig(repoDir, opts.config ?? null);
@@ -2910,7 +3605,7 @@ function runPlanMode(opts) {
     payload.stateFile = stateFile;
     payload.stage1Plan = buildStage1Plan({
       failedTests: state.failedTests,
-      runner: opts.runner ?? null,
+      runner: runnerOpt,
       vitestVersion: opts["vitest-version"] ?? null,
       vitestCachePresent: Boolean(opts["vitest-cache"]),
       playwrightLastFailedFile: opts["last-failed-file"] ?? null,
@@ -2931,7 +3626,7 @@ function runPlanMode(opts) {
         argv,
         hostFingerprint,
         inputPaths,
-        excludePaths: [stateFile, stampDir],
+        excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile, stampDir),
       });
       const existingRecord = state.steps[stepId] ?? null;
       const reusable = canReuseStep(existingRecord, {
@@ -3029,25 +3724,38 @@ function runWrappedCommand(params) {
 
     let timedOut = false;
     let childClosed = false;
+    let spawnFailed = false;
     let terminatePromise = null;
-    let killTimer = null;
-    let settleTimer = null;
-    const timeoutMs = Math.max(1, Math.round(timeoutSec * 1000));
-    const effectiveDrainMs = Number.isInteger(drainMs) && drainMs > 0 ? drainMs : DEFAULT_DRAIN_MS;
+    const rawTimeoutMs = Math.round(timeoutSec * 1000);
+    const timeoutMs = Math.min(
+      MAX_TIMEOUT_MS,
+      Math.max(1, Number.isFinite(rawTimeoutMs) ? rawTimeoutMs : 600_000),
+    );
+    const effectiveDrainMs =
+      Number.isInteger(drainMs) && drainMs > 0
+        ? Math.min(MAX_DRAIN_MS, drainMs)
+        : DEFAULT_DRAIN_MS;
+
+    const getValidChildPid = () =>
+      typeof child.pid === "number" && Number.isInteger(child.pid) && child.pid > 0
+        ? child.pid
+        : null;
 
     const killGroupOrChild = (signalName) => {
+      const pid = getValidChildPid();
+      if (pid === null) return;
       try {
-        if (process.platform === "win32" && child.pid) {
+        if (process.platform === "win32") {
           const taskkillArgs =
             signalName === "SIGKILL"
-              ? ["/PID", String(child.pid), "/T", "/F"]
-              : ["/PID", String(child.pid), "/T"];
+              ? ["/PID", String(pid), "/T", "/F"]
+              : ["/PID", String(pid), "/T"];
           const res = spawnSync("taskkill", taskkillArgs, { stdio: "ignore" });
           if (res.error || res.status !== 0) {
             child.kill(signalName);
           }
-        } else if (useProcessGroup && child.pid) {
-          process.kill(-child.pid, signalName);
+        } else if (useProcessGroup) {
+          process.kill(-pid, signalName);
         } else {
           child.kill(signalName);
         }
@@ -3056,15 +3764,36 @@ function runWrappedCommand(params) {
       }
     };
 
-    const terminateChild = () => {
-      if (childClosed) {
-        return Promise.resolve();
+    const isGroupTerminated = () => {
+      if (spawnFailed) return true;
+      const pid = getValidChildPid();
+      if (useProcessGroup && pid !== null) {
+        return childClosed && !isProcessGroupAlive(pid);
       }
+      return childClosed;
+    };
+
+    const terminateChild = () => {
       if (terminatePromise) {
         return terminatePromise;
       }
+      if (isGroupTerminated()) {
+        return Promise.resolve();
+      }
       terminatePromise = new Promise((resolveTerminate) => {
+        let settled = false;
+        let pollTimer = null;
+        let killTimer = null;
+        let settleTimer = null;
+        let sigkillSent = false;
+
         const finishTerminate = () => {
+          if (settled) return;
+          settled = true;
+          if (pollTimer) {
+            clearInterval(pollTimer);
+            pollTimer = null;
+          }
           if (killTimer) {
             clearTimeout(killTimer);
             killTimer = null;
@@ -3073,23 +3802,47 @@ function runWrappedCommand(params) {
             clearTimeout(settleTimer);
             settleTimer = null;
           }
+          child.off("close", onCheckTerminated);
+          child.off("error", onChildError);
           resolveTerminate();
         };
 
-        child.once("close", finishTerminate);
-        child.once("error", finishTerminate);
+        const onCheckTerminated = () => {
+          if (isGroupTerminated()) {
+            finishTerminate();
+          }
+        };
+
+        const onChildError = () => {
+          spawnFailed = true;
+          childClosed = true;
+          finishTerminate();
+        };
+
+        child.once("close", onCheckTerminated);
+        child.once("error", onChildError);
 
         killGroupOrChild("SIGTERM");
 
+        if (useProcessGroup && getValidChildPid() !== null) {
+          pollTimer = setInterval(onCheckTerminated, 25);
+        }
+
         killTimer = setTimeout(() => {
           killTimer = null;
-          if (!childClosed) {
+          if (!settled && !isGroupTerminated()) {
+            sigkillSent = true;
             killGroupOrChild("SIGKILL");
+            onCheckTerminated();
           }
         }, effectiveDrainMs);
 
         settleTimer = setTimeout(() => {
           settleTimer = null;
+          if (!settled && !sigkillSent && !isGroupTerminated()) {
+            sigkillSent = true;
+            killGroupOrChild("SIGKILL");
+          }
           finishTerminate();
         }, effectiveDrainMs + 800);
       });
@@ -3114,17 +3867,7 @@ function runWrappedCommand(params) {
       process.once("SIGHUP", onSignal);
     }
 
-    const cleanupListeners = () => {
-      childClosed = true;
-      clearTimeout(timer);
-      if (killTimer) {
-        clearTimeout(killTimer);
-        killTimer = null;
-      }
-      if (settleTimer) {
-        clearTimeout(settleTimer);
-        settleTimer = null;
-      }
+    const cleanupSignalHooks = () => {
       if (onRegisterTerminator) {
         onRegisterTerminator(null);
       } else {
@@ -3135,15 +3878,27 @@ function runWrappedCommand(params) {
     };
 
     child.on("error", (err) => {
-      cleanupListeners();
+      spawnFailed = true;
+      childClosed = true;
+      clearTimeout(timer);
+      cleanupSignalHooks();
       rejectPromise(err);
     });
 
     child.on("close", (code, signal) => {
-      cleanupListeners();
-      const output = Buffer.concat(chunks).toString("utf8");
-      const commandExitCode = typeof code === "number" ? code : signal ? 128 : 1;
-      resolvePromise({ commandExitCode, signal, timedOut, output });
+      childClosed = true;
+      clearTimeout(timer);
+      const finalizeClose = () => {
+        cleanupSignalHooks();
+        const output = Buffer.concat(chunks).toString("utf8");
+        const commandExitCode = typeof code === "number" ? code : signal ? 128 : 1;
+        resolvePromise({ commandExitCode, signal, timedOut, output });
+      };
+      if (terminatePromise) {
+        terminatePromise.then(finalizeClose, finalizeClose);
+      } else {
+        finalizeClose();
+      }
     });
   });
 }
@@ -3258,22 +4013,41 @@ async function main() {
     process.exit(2);
   }
 
-  const sampleSec = Number(opts["sample-sec"]);
-  if (sampleSec !== 0 && sampleSec !== 1) {
+  const repoDir = resolve(opts.repo ?? process.cwd());
+  if (typeof opts.repo === "string") {
+    if (!opts.repo.trim()) {
+      process.stderr.write("Usage error: --repo must not be empty\n");
+      process.exit(2);
+    }
+    let repoStat;
+    try {
+      repoStat = statSync(repoDir);
+    } catch {
+      process.stderr.write(`Usage error: --repo directory does not exist: "${opts.repo}"\n`);
+      process.exit(2);
+    }
+    if (!repoStat.isDirectory()) {
+      process.stderr.write(`Usage error: --repo is not a directory: "${opts.repo}"\n`);
+      process.exit(2);
+    }
+  }
+
+  const sampleSec = parseStrictNumber(opts["sample-sec"], { integer: true, min: 0, max: 1 });
+  if (sampleSec === null) {
     process.stderr.write(`Usage error: --sample-sec must be 0 or 1 (got "${opts["sample-sec"]}")\n`);
     process.exit(2);
   }
 
-  const otherSlots = Number(opts["other-slots"]);
-  if (!Number.isInteger(otherSlots) || otherSlots < 0) {
+  const otherSlots = parseStrictNumber(opts["other-slots"], { integer: true, min: 0 });
+  if (otherSlots === null) {
     process.stderr.write(`Usage error: --other-slots must be a non-negative integer\n`);
     process.exit(2);
   }
 
   let maxConnections = null;
   if (typeof opts["max-connections"] === "string") {
-    maxConnections = Number(opts["max-connections"]);
-    if (!Number.isInteger(maxConnections) || maxConnections <= 0) {
+    maxConnections = parseStrictNumber(opts["max-connections"], { integer: true, min: 1 });
+    if (maxConnections === null) {
       process.stderr.write(`Usage error: --max-connections must be a positive integer\n`);
       process.exit(2);
     }
@@ -3281,16 +4055,16 @@ async function main() {
 
   let poolMax = null;
   if (typeof opts["pool-max"] === "string") {
-    poolMax = Number(opts["pool-max"]);
-    if (!Number.isInteger(poolMax) || poolMax <= 0) {
+    poolMax = parseStrictNumber(opts["pool-max"], { integer: true, min: 1 });
+    if (poolMax === null) {
       process.stderr.write(`Usage error: --pool-max must be a positive integer\n`);
       process.exit(2);
     }
   }
 
-  const minDiskGb = Number(opts["min-disk-gb"]);
-  if (!Number.isFinite(minDiskGb) || minDiskGb < 0) {
-    process.stderr.write("Usage error: --min-disk-gb must be >= 0\n");
+  const minDiskGb = parseStrictNumber(opts["min-disk-gb"], { min: 0 });
+  if (minDiskGb === null) {
+    process.stderr.write("Usage error: --min-disk-gb must be a finite number >= 0\n");
     process.exit(2);
   }
 
@@ -3305,20 +4079,31 @@ async function main() {
     regime = opts.regime;
   }
 
-  const maxFailures = Number(opts["max-failures"]);
-  if (!Number.isInteger(maxFailures) || maxFailures < 0) {
+  let runnerOpt = null;
+  if (typeof opts.runner === "string") {
+    const normalizedRunner = opts.runner.trim().toLowerCase();
+    if (!VALID_STAGE1_RUNNERS.has(normalizedRunner)) {
+      process.stderr.write(
+        `Usage error: invalid --runner "${opts.runner}" (expected: ${[...VALID_STAGE1_RUNNERS].join(", ")})\n`,
+      );
+      process.exit(2);
+    }
+    runnerOpt = normalizedRunner === "auto" ? null : normalizedRunner;
+  }
+
+  const maxFailures = parseStrictNumber(opts["max-failures"], { integer: true, min: 0 });
+  if (maxFailures === null) {
     process.stderr.write("Usage error: --max-failures must be a non-negative integer\n");
     process.exit(2);
   }
 
-  const maxFailedPkgs = Number(opts["max-failed-pkgs"]);
-  if (!Number.isInteger(maxFailedPkgs) || maxFailedPkgs <= 0) {
+  const maxFailedPkgs = parseStrictNumber(opts["max-failed-pkgs"], { integer: true, min: 1 });
+  if (maxFailedPkgs === null) {
     process.stderr.write("Usage error: --max-failed-pkgs must be a positive integer\n");
     process.exit(2);
   }
 
   if (opts.preflight) {
-    const repoDir = resolve(opts.repo ?? process.cwd());
     const probe = await probeHostResources({ repoDir, sampleSec });
     const reqBins =
       typeof opts["require-bins"] === "string"
@@ -3327,16 +4112,18 @@ async function main() {
             .map((b) => b.trim())
             .filter(Boolean)
         : [];
-    const missingBins = reqBins.filter((bin) => !isBinaryOnPath(bin, process.env));
-    const dirtyPaths = opts["check-clean"] ? listDirtyPaths(repoDir) : [];
+    const missingBins = reqBins.filter((bin) => !isBinaryOnPath(bin, process.env, repoDir));
+    const cleanTree = opts["check-clean"] ? inspectGitCleanTree(repoDir) : null;
     const hooksCheck = opts["check-hooks"] ? checkGitHooksIntegrity(repoDir) : null;
     const preflight = evaluatePreflight({
       probe,
       minDiskGb,
       env: process.env,
       missingBins,
-      dirtyPaths,
+      dirtyPaths: cleanTree ? cleanTree.dirtyPaths : [],
       checkClean: Boolean(opts["check-clean"]),
+      isGitRepo: cleanTree ? cleanTree.isGitRepo : true,
+      cleanTreeReason: cleanTree ? cleanTree.reason : null,
       hooksCheck,
     });
     const payload = { ...preflight, probe };
@@ -3361,7 +4148,6 @@ async function main() {
       );
       process.exit(2);
     }
-    const repoDir = resolve(opts.repo ?? process.cwd());
     const probe = await probeHostResources({ repoDir, sampleSec });
     const sizing = computeWorkers(probe, {
       profile: opts["workers-for"],
@@ -3382,7 +4168,6 @@ async function main() {
   }
 
   if (opts.probe) {
-    const repoDir = resolve(opts.repo ?? process.cwd());
     const probe = await probeHostResources({ repoDir, sampleSec });
     const payload = { ok: true, exitCode: 0, ...probe };
     if (format === "json") {
@@ -3396,15 +4181,14 @@ async function main() {
   }
 
   if (opts["shard-plan"]) {
-    const repoDir = resolve(opts.repo ?? process.cwd());
-    const shardsCount = Number(opts.shards);
-    if (!Number.isInteger(shardsCount) || shardsCount <= 0) {
+    const shardsCount = parseStrictNumber(opts.shards, { integer: true, min: 1 });
+    if (shardsCount === null) {
       process.stderr.write("Usage error: --shards must be a positive integer\n");
       process.exit(2);
     }
-    const bootSec = Number(opts["boot-sec"]);
-    if (!Number.isFinite(bootSec) || bootSec < 0) {
-      process.stderr.write("Usage error: --boot-sec must be >= 0\n");
+    const bootSec = parseStrictNumber(opts["boot-sec"], { min: 0 });
+    if (bootSec === null) {
+      process.stderr.write("Usage error: --boot-sec must be a finite number >= 0\n");
       process.exit(2);
     }
     if (typeof opts["tests-file"] !== "string" || !opts["tests-file"].trim()) {
@@ -3443,7 +4227,6 @@ async function main() {
   }
 
   if (opts["update-durations"]) {
-    const repoDir = resolve(opts.repo ?? process.cwd());
     if (typeof opts["durations-file"] !== "string" || !opts["durations-file"].trim()) {
       process.stderr.write("Usage error: --update-durations requires --durations-file <path>\n");
       process.exit(2);
@@ -3451,8 +4234,8 @@ async function main() {
     const durFile = isAbsolute(opts["durations-file"])
       ? opts["durations-file"]
       : resolve(repoDir, opts["durations-file"]);
-    const runExitCode = Number(opts["run-exit-code"]);
-    if (!Number.isInteger(runExitCode)) {
+    const runExitCode = parseStrictNumber(opts["run-exit-code"], { integer: true });
+    if (runExitCode === null) {
       process.stderr.write("Usage error: --run-exit-code must be an integer\n");
       process.exit(2);
     }
@@ -3507,6 +4290,7 @@ async function main() {
       try {
         const cases = parseJunitXml(readFileSync(jf, "utf8"));
         for (const tc of cases) {
+          if (tc.status === "skipped") continue;
           if (tc.timeSec !== null) {
             observed[tc.id] = tc.timeSec;
           }
@@ -3561,7 +4345,6 @@ async function main() {
   }
 
   if (typeof opts["shard-junits"] === "string" && !opts.cmd) {
-    const repoDir = resolve(opts.repo ?? process.cwd());
     if (typeof opts["tests-file"] !== "string" || !opts["tests-file"].trim()) {
       process.stderr.write("Usage error: --shard-junits verification requires --tests-file <path>\n");
       process.exit(2);
@@ -3595,13 +4378,12 @@ async function main() {
   }
 
   if (opts["resume-plan"]) {
-    const repoDir = resolve(opts.repo ?? process.cwd());
     const hostFingerprint = computeDefaultHostFingerprint();
     const stateFile = resolveStateFilePath(repoDir, opts["state-file"]);
     const state = loadGateState(stateFile, hostFingerprint);
     const stage1Plan = buildStage1Plan({
       failedTests: state.failedTests,
-      runner: opts.runner ?? null,
+      runner: runnerOpt,
       vitestVersion: opts["vitest-version"] ?? null,
       vitestCachePresent: Boolean(opts["vitest-cache"]),
       playwrightLastFailedFile: opts["last-failed-file"] ?? null,
@@ -3616,14 +4398,20 @@ async function main() {
               .map((s) => s.trim())
               .filter(Boolean)
           : [];
-      const argv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
+      let argv;
+      try {
+        argv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
+      } catch (err) {
+        process.stderr.write(`Usage error: ${err.message}\n`);
+        process.exit(2);
+      }
       const digestInfo = computeWorkingTreeDigest({
         repoDir,
         stepId,
         argv,
         hostFingerprint,
         inputPaths,
-        excludePaths: [stateFile],
+        excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile),
       });
       const existingRecord = state.steps[stepId] ?? null;
       stepReuse = {
@@ -3657,7 +4445,7 @@ async function main() {
 
   if (opts.plan) {
     try {
-      runPlanMode(opts);
+      runPlanMode(opts, runnerOpt);
     } catch (err) {
       process.stderr.write(`Error: ${err.message}\n`);
       process.exit(2);
@@ -3672,32 +4460,53 @@ async function main() {
     process.exit(2);
   }
 
+  if (!opts.shell) {
+    try {
+      splitCommandArgs(opts.cmd);
+    } catch (err) {
+      process.stderr.write(`Usage error: ${err.message}\n`);
+      process.exit(2);
+    }
+  }
+
   if (!VALID_PARSERS.has(opts.parser)) {
     process.stderr.write(`Usage error: invalid --parser "${opts.parser}"\n`);
     process.exit(2);
   }
 
-  const minTests = Number(opts["min-tests"]);
-  if (!Number.isInteger(minTests) || minTests < 0) {
+  const minTests = parseStrictNumber(opts["min-tests"], { integer: true, min: 0 });
+  if (minTests === null) {
     process.stderr.write(`Usage error: --min-tests must be a non-negative integer\n`);
     process.exit(2);
   }
 
-  const timeoutSec = Number(opts["timeout-sec"]);
-  if (!Number.isFinite(timeoutSec) || timeoutSec <= 0) {
-    process.stderr.write("Usage error: --timeout-sec must be a positive number\n");
+  const timeoutSec = parseStrictNumber(opts["timeout-sec"], {
+    min: 0,
+    exclusiveMin: true,
+    max: MAX_TIMEOUT_SEC,
+  });
+  if (timeoutSec === null) {
+    process.stderr.write(
+      `Usage error: --timeout-sec must be a positive number <= ${MAX_TIMEOUT_SEC}\n`,
+    );
     process.exit(2);
   }
 
-  const drainMs = Number(opts["drain-ms"]);
-  if (!Number.isInteger(drainMs) || drainMs <= 0) {
-    process.stderr.write("Usage error: --drain-ms must be a positive integer\n");
+  const drainMs = parseStrictNumber(opts["drain-ms"], {
+    integer: true,
+    min: 1,
+    max: MAX_DRAIN_MS,
+  });
+  if (drainMs === null) {
+    process.stderr.write(
+      `Usage error: --drain-ms must be an integer between 1 and ${MAX_DRAIN_MS}\n`,
+    );
     process.exit(2);
   }
 
-  const slotTimeoutSec = Number(opts["slot-timeout-sec"]);
-  if (!Number.isFinite(slotTimeoutSec) || slotTimeoutSec < 0) {
-    process.stderr.write("Usage error: --slot-timeout-sec must be >= 0\n");
+  const slotTimeoutSec = parseStrictNumber(opts["slot-timeout-sec"], { min: 0 });
+  if (slotTimeoutSec === null) {
+    process.stderr.write("Usage error: --slot-timeout-sec must be a finite number >= 0\n");
     process.exit(2);
   }
 
@@ -3711,14 +4520,14 @@ async function main() {
   }
 
   let baselineCoverage = null;
-  const maxDropPp = Number(opts["max-drop-pp"]);
-  if (!Number.isFinite(maxDropPp) || maxDropPp < 0 || maxDropPp > 5.0) {
+  const maxDropPp = parseStrictNumber(opts["max-drop-pp"], { min: 0, max: 5.0 });
+  if (maxDropPp === null) {
     process.stderr.write("Usage error: --max-drop-pp must be between 0 and 5.0\n");
     process.exit(2);
   }
   if (hasBaselineCov) {
-    baselineCoverage = Number(opts["baseline-coverage"]);
-    if (!Number.isFinite(baselineCoverage) || baselineCoverage < 0 || baselineCoverage > 100) {
+    baselineCoverage = parseStrictNumber(opts["baseline-coverage"], { min: 0, max: 100 });
+    if (baselineCoverage === null) {
       process.stderr.write("Usage error: --baseline-coverage must be a number in [0, 100]\n");
       process.exit(2);
     }
@@ -3733,7 +4542,6 @@ async function main() {
     process.exit(2);
   }
 
-  const repoDir = resolve(opts.repo ?? process.cwd());
   const baseResult = {
     ok: false,
     exitCode: 1,
@@ -4008,7 +4816,7 @@ async function main() {
           argv,
           hostFingerprint,
           inputPaths,
-          excludePaths: [stateFile, logDir],
+          excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile, logFile),
         });
         const treeRes = runGit(repoDir, ["rev-parse", "HEAD^{tree}"]);
         const nowIso = new Date().toISOString();
@@ -4037,7 +4845,7 @@ async function main() {
             try {
               const cases = parseJunitXml(readFileSync(junitPath, "utf8"));
               const runnerName =
-                (typeof opts.runner === "string" && opts.runner.trim()) ||
+                runnerOpt ||
                 (baseResult.parser && baseResult.parser !== "auto" && baseResult.parser !== "none"
                   ? baseResult.parser
                   : "vitest");
@@ -4047,7 +4855,7 @@ async function main() {
                     stepId,
                     runner: runnerName,
                     testId: tc.id,
-                    file: tc.file ?? (tc.classname || null),
+                    file: tc.file ?? (looksLikeTestFilePath(tc.classname) ? tc.classname : null),
                     classname: tc.classname || null,
                     name: tc.name,
                     errorHash: tc.errorHash,

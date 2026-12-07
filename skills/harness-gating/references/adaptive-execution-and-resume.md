@@ -26,7 +26,7 @@ node scripts/harness-gate.mjs --probe --workers-for <profile> --sample-sec 0 --o
 C_reserve  = (C_eff >= 4) ? max(1, round(0.12 * C_eff)) : 0
 C_cotenant = S_other * max(1, round(0.12 * C_eff))
 M_reserve  = max(1.5, 0.12 * M_eff)
-C_avail    = min(max(1, C_eff - C_reserve - C_cotenant), floor(C_idle))
+C_avail    = min(max(1, C_eff - C_reserve - C_cotenant), max(1, round(C_idle)))
 M_avail    = max(0.0, M_headroom - M_reserve)
 W          = clamp(min(W_cap, floor(C_avail / cpu_w), floor(M_avail / ram_w_gb)), 1, W_cap)
 ```
@@ -45,7 +45,7 @@ W          = clamp(min(W_cap, floor(C_avail / cpu_w), floor(M_avail / ram_w_gb))
 | `e2e-browser` | Playwright E2E + app stack | `1.5` | `2.0` | `min(8, C_eff / 2)` | `playwright --workers=W` |
 | `pg-integration` | Postgres + API/ORM suites | `1.5` | `2.5` | `min(4, 0.7 * max_conn / pool_max)` | `-j W` + `--max-connections`/`--pool-max` |
 | `rust-nextest` | `cargo` + `cargo-nextest` | `1.0` | `1.0` | `C_avail` | `CARGO_BUILD_JOBS`, `-j W` |
-| `ios-sim` | `xcodebuild` + CoreSimulator | `2.5` | `7.0` | `3` | Dynamic `test-without-building` slots |
+| `ios-sim` | `xcodebuild` + CoreSimulator | `2.5` | `7.0` (+4 GiB build reserve) | `3` | Dynamic `test-without-building` slots |
 
 ## 2. Two-Stage Post-Fix Resumption (`CAP-41`, `REF-13`/`REF-14`)
 

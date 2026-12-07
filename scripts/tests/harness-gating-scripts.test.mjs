@@ -8,6 +8,7 @@ import {
   readFileSync,
   readdirSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
@@ -1782,6 +1783,112 @@ setTimeout(() => {}, 30_000);
   }
 });
 
+test("harness-gate kills SIGTERM-trapping grandchild after fast-exiting parent closes before drain-ms (HIGH #1)", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "hg-orphan-gc-"));
+  const spawnedPids = [];
+  try {
+    const fakeTmp = join(dir, "tmp");
+    const logDir = join(dir, "logs");
+    mkdirSync(fakeTmp, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+
+    const slotName = "orphan-gc";
+    const lockDir = join(fakeTmp, `harness-gate-slot-${slotName}.lock`);
+    const pidsFile = join(dir, "pids.json");
+    const gcReadyFile = join(dir, "gc-ready");
+    const gcScript = join(dir, "grandchild.mjs");
+    const parentScript = join(dir, "parent.mjs");
+
+    // Grandchild ignores SIGTERM and stays alive for 30s with stdio ignored
+    writeFileSync(
+      gcScript,
+      `import { writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {});
+writeFileSync(process.argv[2], String(process.pid), "utf8");
+setTimeout(() => {}, 30_000);
+`,
+      "utf8",
+    );
+
+    // Parent spawns stdio:ignore grandchild and exits 0 immediately on SIGTERM
+    writeFileSync(
+      parentScript,
+      `import { spawn } from "node:child_process";
+import { renameSync, writeFileSync } from "node:fs";
+const gcScript = process.argv[2];
+const gcReadyFile = process.argv[3];
+const pidsFile = process.argv[4];
+const grandchild = spawn(process.execPath, [gcScript, gcReadyFile], { stdio: "ignore" });
+process.on("SIGTERM", () => {
+  process.exit(0);
+});
+writeFileSync(pidsFile + ".tmp", JSON.stringify({ childPid: process.pid, grandchildPid: grandchild.pid }), "utf8");
+renameSync(pidsFile + ".tmp", pidsFile);
+setTimeout(() => {}, 30_000);
+`,
+      "utf8",
+    );
+
+    const gateProc = spawn(
+      process.execPath,
+      [
+        HARNESS_GATE,
+        "--repo",
+        dir,
+        "--log-dir",
+        logDir,
+        "--heavy-slot",
+        "--slot-name",
+        slotName,
+        "--min-disk-gb",
+        "0",
+        "--drain-ms",
+        "200",
+        "--parser",
+        "none",
+        "--min-tests",
+        "0",
+        "--cmd",
+        `"${process.execPath}" "${parentScript}" "${gcScript}" "${gcReadyFile}" "${pidsFile}"`,
+        "--format",
+        "json",
+      ],
+      { cwd: dir, env: { ...process.env, TMPDIR: fakeTmp, TEMP: fakeTmp, TMP: fakeTmp }, stdio: ["ignore", "pipe", "pipe"] },
+    );
+
+    const exitPromise = new Promise((resolvePromise, rejectPromise) => {
+      gateProc.on("error", rejectPromise);
+      gateProc.on("close", (code, sig) => resolvePromise({ code, sig }));
+    });
+
+    await waitForFile(pidsFile, 5000);
+    await waitForFile(gcReadyFile, 5000);
+    const { childPid, grandchildPid } = JSON.parse(readFileSync(pidsFile, "utf8"));
+    spawnedPids.push(childPid, grandchildPid);
+
+    assert.equal(isPidAlive(grandchildPid), true, "Grandchild must be running before SIGTERM");
+    gateProc.kill("SIGTERM");
+
+    const exitInfo = await exitPromise;
+    assert.equal(exitInfo.code, 143, `Expected exit 143 on SIGTERM (got code=${exitInfo.code}, sig=${exitInfo.sig})`);
+    assert.equal(existsSync(lockDir), false, "Heavy-slot lock must be released after process group dies");
+    assert.throws(
+      () => process.kill(grandchildPid, 0),
+      (err) => err && err.code === "ESRCH",
+      `Grandchild pid ${grandchildPid} must be terminated with ESRCH after fast-exiting parent`,
+    );
+  } finally {
+    for (const pid of spawnedPids) {
+      forceKillProcessOrGroup(pid);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("parseMacVmStat parses Apple Silicon 16KB and Intel 4KB vm_stat outputs accurately", async () => {
   const { parseMacVmStat } = await import(HARNESS_GATE);
 
@@ -2346,6 +2453,181 @@ test("buildStage1Plan generates safe failed-first commands for all 7 runners (RE
   ]);
 });
 
+test("buildStage1Plan and JUnit round-trip fix nextest comma escape, xcodebuild ::/empty testId, pytest/jest classname without file, Playwright passed cache, pytestCachePresent, and --runner validation (HIGH #4, LOW #13)", async () => {
+  const { buildStage1Plan } = await import(HARNESS_GATE);
+
+  // 4(a) nextest escapes commas alongside backslashes and closing parens
+  const nextestComma = buildStage1Plan({
+    failedTests: [
+      { runner: "nextest", binaryId: "dummy", name: "case(1, 2)", testId: "dummy::case(1, 2)" },
+      { runner: "nextest", binaryId: "a\\b", name: "x(3, 4)", testId: "a\\b::x(3, 4)" },
+    ],
+  });
+  assert.deepEqual(nextestComma.plans[0].commands, [
+    [
+      "cargo",
+      "nextest",
+      "run",
+      "-E",
+      "(binary_id(=dummy) & test(=case(1\\, 2\\))) | (binary_id(=a\\\\b) & test(=x(3\\, 4\\)))",
+      "--fail-fast",
+    ],
+  ]);
+
+  // 4(b) xcodebuild splits :: and . separators cleanly for parameterized Swift @Test and rejects empty testId
+  const xcodeColon = buildStage1Plan({
+    failedTests: [
+      { runner: "xcodebuild", testId: "AppTests/MathSuite::testAdd(x: 1)" },
+      { runner: "xcodebuild", testId: "AppTests.BillingSuite::testPlain" },
+    ],
+  });
+  assert.equal(xcodeColon.plans[0].mode, "suite-fallback");
+  assert.deepEqual(xcodeColon.plans[0].commands, [
+    [
+      "xcodebuild",
+      "test-without-building",
+      "-only-testing:AppTests/MathSuite",
+      "-only-testing:AppTests/BillingSuite/testPlain",
+    ],
+  ]);
+
+  const xcodeEmpty = buildStage1Plan({
+    failedTests: [{ runner: "xcodebuild", testId: "" }, { runner: "xcodebuild", testId: "   " }],
+  });
+  assert.equal(xcodeEmpty.hasFailedTests, false);
+  assert.deepEqual(xcodeEmpty.plans[0].commands, []);
+
+  // 4(c) pytest dotted classname without .py file uses -k instead of invalid dotted nodeid; jest omits bare suite classname as file filter
+  const pytestDotted = buildStage1Plan({
+    failedTests: [
+      { runner: "pytest", testId: "tests.test_auth::test_login", classname: "tests.test_auth", name: "test_login" },
+      {
+        runner: "pytest",
+        testId: "tests.test_auth.TestLogin::test_expired",
+        classname: "tests.test_auth.TestLogin",
+        name: "test_expired",
+      },
+    ],
+  });
+  assert.deepEqual(pytestDotted.plans[0].commands, [
+    ["pytest", "-k", "test_login or test_expired", "-x"],
+  ]);
+
+  const jestBareSuite = buildStage1Plan({
+    failedTests: [
+      { runner: "jest", testId: "MathSuite::adds numbers", classname: "MathSuite", file: "MathSuite", name: "adds numbers" },
+    ],
+  });
+  assert.deepEqual(jestBareSuite.plans[0].commands, [
+    ["jest", "-t", "adds numbers", "--bail=1"],
+  ]);
+
+  // 4(d) Playwright { "status": "passed" } without failedTests MUST NOT trigger --last-failed
+  withTempDir("hg-pw-passed-", (dir) => {
+    const passedOnlyLf = join(dir, "last-run-passed.json");
+    writeFileSync(passedOnlyLf, JSON.stringify({ status: "passed" }), "utf8");
+    const pwPlan = buildStage1Plan({
+      failedTests: [{ runner: "playwright", file: "e2e/pay.spec.ts", testId: "e2e/pay.spec.ts::pays" }],
+      playwrightLastFailedFile: passedOnlyLf,
+    });
+    assert.ok(!pwPlan.plans[0].commands[0].includes("--last-failed"));
+    assert.deepEqual(pwPlan.plans[0].commands, [
+      ["playwright", "test", "e2e/pay.spec.ts", "--grep", "pays", "-x"],
+    ]);
+
+    // End-to-end JUnit -> exec -> --resume-plan round-trip for pytest & jest without file attr
+    const stateFile = join(dir, ".gate-state.json");
+    const pytestJunit = join(dir, "pytest.xml");
+    writeFileSync(
+      pytestJunit,
+      `<testsuite><testcase classname="tests.test_auth" name="test_login"><failure message="bad">err</failure></testcase></testsuite>`,
+      "utf8",
+    );
+    const pyExec = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      join(dir, "logs"),
+      "--state-file",
+      stateFile,
+      "--step-id",
+      "py",
+      "--runner",
+      "pytest",
+      "--junit-file",
+      pytestJunit,
+      "--parser",
+      "none",
+      "--min-tests",
+      "0",
+      "--cmd",
+      `"${process.execPath}" -e "process.exit(1)"`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(pyExec.status, 1);
+    const pyResume = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, ["--resume-plan", "--repo", dir, "--state-file", stateFile, "--format", "json"]),
+    );
+    assert.deepEqual(pyResume.stage1Plan.plans[0].commands, [["pytest", "-k", "test_login", "-x"]]);
+
+    const jestJunit = join(dir, "jest.xml");
+    const jestState = join(dir, ".gate-state-jest.json");
+    writeFileSync(
+      jestJunit,
+      `<testsuite><testcase classname="MathSuite" name="adds numbers"><failure message="bad">err</failure></testcase></testsuite>`,
+      "utf8",
+    );
+    const jestExec = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      join(dir, "logs"),
+      "--state-file",
+      jestState,
+      "--step-id",
+      "jest",
+      "--runner",
+      "jest",
+      "--junit-file",
+      jestJunit,
+      "--parser",
+      "none",
+      "--min-tests",
+      "0",
+      "--cmd",
+      `"${process.execPath}" -e "process.exit(1)"`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(jestExec.status, 1);
+    const jestResume = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, ["--resume-plan", "--repo", dir, "--state-file", jestState, "--format", "json"]),
+    );
+    assert.deepEqual(jestResume.stage1Plan.plans[0].commands, [["jest", "-t", "adds numbers", "--bail=1"]]);
+  });
+
+  // LOW #13: pytestCachePresent controls cache fallback (no dead branch) & --runner rejects invalid names with exit 2
+  const pytestNoCache = buildStage1Plan({
+    failedTests: [{ runner: "pytest", testId: "" }],
+    pytestCachePresent: false,
+  });
+  assert.equal(pytestNoCache.hasFailedTests, false);
+  assert.deepEqual(pytestNoCache.plans[0].commands, []);
+
+  const pytestEmptyWithCache = buildStage1Plan({
+    failedTests: [],
+    runner: "pytest",
+    pytestCachePresent: true,
+  });
+  assert.equal(pytestEmptyWithCache.hasFailedTests, true);
+  assert.deepEqual(pytestEmptyWithCache.plans[0].commands, [["pytest", "--lf", "--lfnf=none", "-x"]]);
+
+  assert.equal(runNodeScript(HARNESS_GATE, ["--resume-plan", "--runner", "bogus"]).status, 2);
+  assert.equal(runNodeScript(HARNESS_GATE, ["--cmd", "echo ok", "--runner", "bogus"]).status, 2);
+  assert.equal(runNodeScript(HARNESS_GATE, ["--resume-plan", "--runner", "auto"]).status, 0);
+});
+
 test("computeWorkingTreeDigest hashes working-tree bytes + global invalidation files + fail-open, and canReuseStep enforces all 6 invariants (REF-14)", async () => {
   const { computeWorkingTreeDigest, canReuseStep } = await import(HARNESS_GATE);
 
@@ -2614,6 +2896,189 @@ process.exit(1);
       ]),
     );
     assert.equal(planRetried.stepReuse.reusable, false);
+  });
+});
+
+test("computeWorkingTreeDigest respects .gitignore/build dirs, hashes symlinked .env.local safely, and preserves exec -> --resume-plan reuse parity (HIGH #2)", async () => {
+  const { computeWorkingTreeDigest } = await import(HARNESS_GATE);
+
+  // 1. Git repo: .gitignore directories skipped, symlinked .env.local hashed into globalFilesIncluded, dir symlink cycle safe
+  withTempDir("hg-digest-gitignore-", (dir) => {
+    initGitRepo(dir);
+    mkdirSync(join(dir, "src"), { recursive: true });
+    mkdirSync(join(dir, "dist"), { recursive: true });
+    mkdirSync(join(dir, "target", "debug"), { recursive: true });
+    mkdirSync(join(dir, "docs", "ignored-wiki"), { recursive: true });
+    mkdirSync(join(dir, "secrets"), { recursive: true });
+
+    writeFileSync(
+      join(dir, ".gitignore"),
+      `dist/\ntarget/\ndocs/ignored-wiki/\n.env.local\n.gate-logs/\nsecrets/\n`,
+      "utf8",
+    );
+    writeFileSync(join(dir, "package.json"), `{"name":"demo","version":"1.0.0"}\n`, "utf8");
+    writeFileSync(join(dir, "src/index.mjs"), `export const v = 1;\n`, "utf8");
+    writeFileSync(join(dir, "dist/bundle.js"), "A".repeat(1024), "utf8");
+    writeFileSync(join(dir, "target/debug/app.bin"), "B".repeat(1024), "utf8");
+    writeFileSync(join(dir, "docs/ignored-wiki/page.md"), "ignored wiki\n", "utf8");
+    const envTarget = join(dir, "secrets/dev.env");
+    writeFileSync(envTarget, "DB_URL=postgres://localhost/v1\n", "utf8");
+
+    let symlinkCreated = false;
+    try {
+      symlinkSync(envTarget, join(dir, ".env.local"));
+      symlinkSync(dir, join(dir, "loop-self"));
+      symlinkCreated = true;
+    } catch (err) {
+      if (process.platform !== "win32" || (err && err.code !== "EPERM")) {
+        throw err;
+      }
+    }
+
+    git(dir, "add", ".gitignore", "package.json", "src/index.mjs");
+    git(dir, "commit", "-m", "init");
+
+    const d1 = computeWorkingTreeDigest({
+      repoDir: dir,
+      stepId: "unit",
+      argv: ["node", "--test"],
+      hostFingerprint: "test-host",
+      inputPaths: [],
+    });
+    assert.equal(d1.failOpen, true);
+    assert.equal(
+      d1.filesHashed.some((f) => f.startsWith("dist/") || f.startsWith("target/") || f.startsWith("docs/ignored-wiki/")),
+      false,
+      `Gitignored dirs must be excluded from filesHashed, got: ${d1.filesHashed.join(", ")}`,
+    );
+
+    // Mutating gitignored build outputs must NOT change the digest
+    writeFileSync(join(dir, "dist/bundle.js"), "Z".repeat(2048), "utf8");
+    writeFileSync(join(dir, "docs/ignored-wiki/page.md"), "changed wiki\n", "utf8");
+    const dAfterIgnoredEdit = computeWorkingTreeDigest({
+      repoDir: dir,
+      stepId: "unit",
+      argv: ["node", "--test"],
+      hostFingerprint: "test-host",
+      inputPaths: [],
+    });
+    assert.equal(dAfterIgnoredEdit.digest, d1.digest);
+
+    if (symlinkCreated) {
+      assert.ok(
+        d1.globalFilesIncluded.includes(".env.local"),
+        `Symlinked .env.local must appear in globalFilesIncluded, got: ${d1.globalFilesIncluded.join(", ")}`,
+      );
+      // Editing the symlink target MUST invalidate the digest
+      writeFileSync(envTarget, "DB_URL=postgres://localhost/v2\n", "utf8");
+      const dAfterEnvEdit = computeWorkingTreeDigest({
+        repoDir: dir,
+        stepId: "unit",
+        argv: ["node", "--test"],
+        hostFingerprint: "test-host",
+        inputPaths: [],
+      });
+      assert.notEqual(dAfterEnvEdit.digest, d1.digest);
+    }
+
+    // 2. Exec -> --resume-plan round-trip with .gate-logs inside repo
+    const okTest = join(dir, "ok.test.mjs");
+    writeFileSync(okTest, `import test from "node:test";\ntest("ok", () => {});\n`, "utf8");
+    const stateFile = join(dir, ".gate-state.json");
+    const passCmd = `"${process.execPath}" --test "${okTest}"`;
+
+    // Case A: gitignored .gate-logs -> even WITHOUT passing --log-dir to --resume-plan, reusable MUST be true
+    const execGitignored = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      ".gate-logs",
+      "--state-file",
+      stateFile,
+      "--step-id",
+      "unit",
+      "--cmd",
+      passCmd,
+      "--format",
+      "json",
+    ]);
+    assert.equal(execGitignored.status, 0, execGitignored.stdout + execGitignored.stderr);
+
+    const resumeNoLogDir = runNodeScript(HARNESS_GATE, [
+      "--resume-plan",
+      "--repo",
+      dir,
+      "--state-file",
+      stateFile,
+      "--step-id",
+      "unit",
+      "--cmd",
+      passCmd,
+      "--format",
+      "json",
+    ]);
+    assert.equal(resumeNoLogDir.status, 0, resumeNoLogDir.stderr);
+    assert.equal(
+      parseJsonStdout(resumeNoLogDir).stepReuse.reusable,
+      true,
+      "Gitignored --log-dir .gate-logs must yield reusable=true in --resume-plan even without --log-dir",
+    );
+
+    // Case B: UNIGNORED custom log-dir passed to BOTH exec and --resume-plan -> symmetric excludePaths -> reusable=true
+    const execCustomLog = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      ".custom-logs",
+      "--state-file",
+      stateFile,
+      "--step-id",
+      "unit-custom",
+      "--cmd",
+      passCmd,
+      "--format",
+      "json",
+    ]);
+    assert.equal(execCustomLog.status, 0, execCustomLog.stdout + execCustomLog.stderr);
+
+    const resumeWithLogDir = runNodeScript(HARNESS_GATE, [
+      "--resume-plan",
+      "--repo",
+      dir,
+      "--log-dir",
+      ".custom-logs",
+      "--state-file",
+      stateFile,
+      "--step-id",
+      "unit-custom",
+      "--cmd",
+      passCmd,
+      "--format",
+      "json",
+    ]);
+    assert.equal(resumeWithLogDir.status, 0, resumeWithLogDir.stderr);
+    assert.equal(
+      parseJsonStdout(resumeWithLogDir).stepReuse.reusable,
+      true,
+      "Passing symmetric --log-dir .custom-logs to --resume-plan must yield reusable=true",
+    );
+  });
+
+  // 3. Non-git directory skips expanded build/cache dirs (dist, target, .next, .venv, DerivedData, build, coverage, .turbo, .cache)
+  withTempDir("hg-digest-nongit-", (dir) => {
+    for (const skipDir of ["dist", "target", ".next", ".venv", "venv", "DerivedData", "build", "coverage", ".turbo", ".cache"]) {
+      mkdirSync(join(dir, skipDir), { recursive: true });
+      writeFileSync(join(dir, skipDir, "artifact.dat"), "ignored\n", "utf8");
+    }
+    writeFileSync(join(dir, "app.mjs"), "export const x = 1;\n", "utf8");
+    const res = computeWorkingTreeDigest({
+      repoDir: dir,
+      stepId: "unit",
+      argv: ["node", "--test"],
+      hostFingerprint: "test-host",
+      inputPaths: [],
+    });
+    assert.deepEqual(res.filesHashed, ["app.mjs"]);
   });
 });
 
@@ -2943,4 +3408,388 @@ test("verifyShardCompleteness verifies exact planned==union(junits), catches gap
     assert.equal("pkg::stale" in updatedDisk.durations, false);
     assert.equal(updatedDisk.durations["pkg::t3"], 3);
   });
+});
+
+test("JUnit parser ignores CDATA/system-out/comments, unescapes XML entities, and excludes skipped cases from shard completeness and EWMA (HIGH #3)", async () => {
+  const { verifyShardCompleteness } = await import(HARNESS_GATE);
+
+  withTempDir("hg-junit-adv-", (dir) => {
+    // 1. All-skipped testcase MUST fail shard completeness (notRun)
+    const allSkipped = join(dir, "all-skipped.xml");
+    writeFileSync(
+      allSkipped,
+      `<?xml version="1.0"?>
+<testsuite>
+  <testcase classname="pkg" name="t1" time="0"><skipped message="filtered out" /></testcase>
+</testsuite>
+`,
+      "utf8",
+    );
+    const skippedCheck = verifyShardCompleteness({
+      plannedTests: ["pkg::t1"],
+      junitFiles: [allSkipped],
+    });
+    assert.equal(skippedCheck.ok, false);
+    assert.deepEqual(skippedCheck.notRun, ["pkg::t1"]);
+    assert.deepEqual(skippedCheck.runTwice, []);
+
+    // 2. Multi-shard skipped stubs on peer shards MUST NOT cause false runTwice
+    const shardA = join(dir, "shard-a.xml");
+    const shardB = join(dir, "shard-b.xml");
+    writeFileSync(
+      shardA,
+      `<testsuite>
+  <testcase classname="pkg" name="t1" time="1.2" />
+  <testcase classname="pkg" name="t2" time="0"><skipped /></testcase>
+</testsuite>`,
+      "utf8",
+    );
+    writeFileSync(
+      shardB,
+      `<testsuite>
+  <testcase classname="pkg" name="t1" time="0"><skipped /></testcase>
+  <testcase classname="pkg" name="t2" time="2.4" />
+</testsuite>`,
+      "utf8",
+    );
+    const multiShardCheck = verifyShardCompleteness({
+      plannedTests: ["pkg::t1", "pkg::t2"],
+      junitFiles: [shardA, shardB],
+    });
+    assert.equal(multiShardCheck.ok, true);
+    assert.deepEqual(multiShardCheck.notRun, []);
+    assert.deepEqual(multiShardCheck.runTwice, []);
+    assert.deepEqual(multiShardCheck.notSelected, []);
+
+    // 3. Passing test with <failure/> / </testcase> / <testcase name="fake"/> inside <system-out>/CDATA/comments + XML entities
+    const trickyXml = join(dir, "tricky.xml");
+    writeFileSync(
+      trickyXml,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <!-- <testcase classname="pkg" name="commented_fake" /> -->
+  <testsuite name="suite">
+    <testcase classname="pkg" name="checks &lt;a&gt; &amp; &quot;b&quot; &#39;c&#39;" time="0.5">
+      <!-- <failure message="commented failure"/> -->
+      <system-out><![CDATA[<failure message="boom"/> </testcase> <testcase name="fake"/>]]></system-out>
+      <system-err><error message="stderr noise"/> </testcase> <testcase name="fake_err"/></system-err>
+    </testcase>
+    <testcase classname="pkg" name="real_fail" time="0.2">
+      <failure message="assertion failed">expected 1 to equal 2</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
+`,
+      "utf8",
+    );
+    const trickyCheck = verifyShardCompleteness({
+      plannedTests: ['pkg::checks <a> & "b" \'c\'', "pkg::real_fail"],
+      junitFiles: [trickyXml],
+    });
+    assert.equal(trickyCheck.ok, true, JSON.stringify(trickyCheck));
+    assert.deepEqual(trickyCheck.notRun, []);
+    assert.deepEqual(trickyCheck.notSelected, []);
+
+    // Verify exec mode --junit-file does NOT record passing test with <system-out><![CDATA[<failure/>]]></system-out> as failed!
+    const stateFile = join(dir, ".gate-state.json");
+    const execFail = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      join(dir, "logs"),
+      "--state-file",
+      stateFile,
+      "--step-id",
+      "unit",
+      "--runner",
+      "vitest",
+      "--junit-file",
+      trickyXml,
+      "--parser",
+      "none",
+      "--min-tests",
+      "0",
+      "--cmd",
+      `"${process.execPath}" -e "process.exit(1)"`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(execFail.status, 1);
+    const savedState = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.equal(savedState.failedTests.length, 1);
+    assert.equal(savedState.failedTests[0].testId, "pkg::real_fail");
+
+    // 4. --update-durations MUST ignore skipped time="0" so existing 20s EWMA is never poisoned
+    const durFile = join(dir, "durations.json");
+    writeFileSync(durFile, JSON.stringify({ durations: { "pkg::t1": 20 } }), "utf8");
+    const updRes = runNodeScript(HARNESS_GATE, [
+      "--update-durations",
+      "--durations-file",
+      durFile,
+      "--shard-junits",
+      allSkipped,
+      "--format",
+      "json",
+    ]);
+    assert.equal(updRes.status, 0, updRes.stdout + updRes.stderr);
+    const durAfter = JSON.parse(readFileSync(durFile, "utf8"));
+    assert.equal(durAfter.durations["pkg::t1"], 20, "Skipped time=0 must never poison EWMA");
+  });
+});
+
+test("CLI rejects empty/non-numeric args and 32-bit setTimeout overflows with exit 2 (MEDIUM #5, MEDIUM #9)", () => {
+  const invalidCases = [
+    ["--preflight", "--min-disk-gb", ""],
+    ["--preflight", "--min-disk-gb", "   "],
+    ["--cmd", "true", "--parser", "none", "--min-tests", ""],
+    ["--cmd", "true", "--parser", "none", "--min-tests", "1abc"],
+    ["--probe", "--sample-sec", ""],
+    ["--workers-for", "unit", "--other-slots", ""],
+    ["--workers-for", "pg-integration", "--max-connections", ""],
+    ["--workers-for", "pg-integration", "--pool-max", ""],
+    ["--cmd", "true", "--max-failures", ""],
+    ["--cmd", "true", "--max-failed-pkgs", ""],
+    ["--shard-plan", "--tests-file", "x.txt", "--boot-sec", ""],
+    ["--shard-plan", "--tests-file", "x.txt", "--shards", ""],
+    ["--update-durations", "--durations-file", "d.json", "--shard-junits", "a.xml", "--run-exit-code", ""],
+    ["--cmd", "true", "--slot-timeout-sec", ""],
+    ["--cmd", "true", "--max-drop-pp", ""],
+    ["--cmd", "true", "--baseline-coverage", "", "--coverage-file", "lcov.info"],
+    ["--cmd", "true", "--timeout-sec", ""],
+    ["--cmd", "true", "--timeout-sec", "Infinity"],
+    ["--cmd", "true", "--drain-ms", ""],
+    // MEDIUM #9: 32-bit setTimeout overflow guards
+    ["--cmd", "true", "--drain-ms", "3000000000"],
+    ["--cmd", "true", "--drain-ms", "2147483647"],
+    ["--cmd", "true", "--timeout-sec", "3000000"],
+  ];
+
+  for (const args of invalidCases) {
+    const res = runNodeScript(HARNESS_GATE, args);
+    assert.equal(
+      res.status,
+      2,
+      `Expected exit 2 for [${args.join(" ")}], got status=${res.status}, stdout=${res.stdout}, stderr=${res.stderr}`,
+    );
+  }
+});
+
+test("computeLptShards preserves known 0.000s durations without inflating to p75 (MEDIUM #6)", async () => {
+  const { computeLptShards } = await import(HARNESS_GATE);
+
+  const durations = { t_slow: 10 };
+  const tests = ["t_slow"];
+  for (let i = 1; i <= 10; i += 1) {
+    const id = `t_zero_${i}`;
+    tests.push(id);
+    durations[id] = 0;
+  }
+
+  const plan = computeLptShards({ tests, durations, shards: 2, bootSec: 5 });
+  assert.equal(plan.totalDuration, 10);
+  assert.equal(plan.breakEvenMet, false);
+  assert.equal(plan.effectiveShards, 1);
+
+  // Truly unknown test still defaults to p75 of positive durations (10s) -> total 20s >= 20s
+  const withUnknown = computeLptShards({
+    tests: [...tests, "t_brand_new"],
+    durations,
+    shards: 2,
+    bootSec: 5,
+  });
+  assert.equal(withUnknown.defaultDuration, 10);
+  assert.equal(withUnknown.totalDuration, 20);
+  assert.equal(withUnknown.breakEvenMet, true);
+  assert.equal(withUnknown.effectiveShards, 2);
+});
+
+test("updateDurationEwma preserves untouched tests across partial runs without activeTests (MEDIUM #7)", async () => {
+  const { updateDurationEwma } = await import(HARNESS_GATE);
+
+  let state = {
+    durations: { t1: 5, t2: 10, t3: 15 },
+    missedFullRuns: {},
+  };
+  for (let i = 0; i < 4; i += 1) {
+    state = updateDurationEwma({
+      existing: state,
+      observed: { t1: 5 },
+      exitCode: 0,
+      stalled: false,
+      criticalPressure: false,
+      fullRun: false,
+    });
+    assert.equal(state.updated, true);
+    assert.deepEqual(state.prunedKeys, []);
+    assert.equal(state.durations.t2, 10, `Partial run #${i + 1} must not prune t2`);
+    assert.equal(state.durations.t3, 15, `Partial run #${i + 1} must not prune t3`);
+    assert.deepEqual(state.missedFullRuns, {});
+  }
+});
+
+test("preflight --check-clean fails closed in non-git dirs, invalid --repo / unterminated --cmd quote exit 2, and --require-bins resolves relative to --repo (MEDIUM #8, LOW #14)", () => {
+  const cleanEnv = { ...process.env };
+  for (const k of [
+    "PYTEST_ADDOPTS",
+    "VITEST_TEST_NAME_PATTERN",
+    "PLAYWRIGHT_GREP",
+    "NEXTEST_FILTER",
+    "JEST_TEST_NAME_PATTERN",
+  ]) {
+    delete cleanEnv[k];
+  }
+
+  // 1. Non-git dir + --check-clean -> fail closed (exit 75, ok: false, reason: not_a_git_repository)
+  withTempDir("hg-nongit-preflight-", (dir) => {
+    writeFileSync(join(dir, "dirty.txt"), "untracked\n", "utf8");
+    const res = runNodeScript(
+      HARNESS_GATE,
+      ["--preflight", "--repo", dir, "--min-disk-gb", "0", "--check-clean", "--format", "json"],
+      { env: cleanEnv },
+    );
+    assert.equal(res.status, 75, res.stdout + res.stderr);
+    const data = parseJsonStdout(res);
+    assert.equal(data.ok, false);
+    assert.equal(data.exitCode, 75);
+    assert.equal(data.checks.cleanTree.ok, false);
+    assert.equal(data.checks.cleanTree.reason, "not_a_git_repository");
+
+    // 2. LOW #14: relative --require-bins resolved against --repo (not process.cwd())
+    mkdirSync(join(dir, "tools"), { recursive: true });
+    const relBin = join(dir, "tools", "custom-check");
+    writeFileSync(relBin, "#!/bin/sh\nexit 0\n", "utf8");
+    if (process.platform !== "win32") {
+      chmodSync(relBin, 0o755);
+    }
+    const binOk = runNodeScript(
+      HARNESS_GATE,
+      ["--preflight", "--repo", dir, "--min-disk-gb", "0", "--require-bins", "./tools/custom-check", "--format", "json"],
+      { cwd: REPO_ROOT, env: cleanEnv },
+    );
+    assert.equal(binOk.status, 0, binOk.stdout + binOk.stderr);
+    assert.deepEqual(parseJsonStdout(binOk).missingBins, []);
+
+    const binMissing = runNodeScript(
+      HARNESS_GATE,
+      ["--preflight", "--repo", dir, "--min-disk-gb", "0", "--require-bins", "./tools/absent-check", "--format", "json"],
+      { cwd: REPO_ROOT, env: cleanEnv },
+    );
+    assert.equal(binMissing.status, 75);
+    assert.deepEqual(parseJsonStdout(binMissing).missingBins, ["./tools/absent-check"]);
+  });
+
+  // 3. Invalid/nonexistent --repo exits 2 cleanly with no stack trace
+  const bogusRepo = join(tmpdir(), `nonexistent-harness-gate-${Date.now()}`);
+  for (const modeArgs of [
+    ["--probe", "--repo", bogusRepo],
+    ["--preflight", "--repo", bogusRepo],
+    ["--workers-for", "unit", "--repo", bogusRepo],
+  ]) {
+    const res = runNodeScript(HARNESS_GATE, modeArgs);
+    assert.equal(res.status, 2, `Expected exit 2 for ${modeArgs.join(" ")}, got ${res.status}: ${res.stderr}`);
+    assert.equal(res.stderr.includes("ENOENT"), false, `Should not leak raw ENOENT stack trace: ${res.stderr}`);
+  }
+
+  // 4. Unterminated quote in --cmd inside --resume-plan exits 2 cleanly with no stack trace
+  const badQuote = runNodeScript(HARNESS_GATE, ["--resume-plan", "--step-id", "u", "--cmd", 'echo "bad']);
+  assert.equal(badQuote.status, 2, `Expected exit 2, got ${badQuote.status}: ${badQuote.stderr}`);
+  assert.equal(badQuote.stderr.includes("at splitCommandArgs"), false);
+});
+
+test("computeWorkers reports memory_headroom_single_worker, parseLinuxCgroup rejects empty memoryCurrent and walks cgroup root, and canReuseStep rejects ttl<=0 & future clock skew (LOW #10, #11, #12)", async () => {
+  const { computeWorkers, parseLinuxCgroup, readLinuxCgroupTree, canReuseStep } = await import(HARNESS_GATE);
+
+  // LOW #10: memory_headroom_single_worker fires when mAvailGb < 2 * ramWGb
+  const lowHeadroom = computeWorkers(
+    {
+      platform: "linux",
+      cEff: 8,
+      mEffGb: 10,
+      mHeadroomGb: 5.08, // mReserveGb = 1.5 -> mAvailGb = 3.58 < 2 * 2.0 (4.0)
+      cIdle: 7,
+      freeDiskGb: 50,
+      psiMemSome: 0,
+      psiMemFull: 0,
+      psiCpuSome: 0,
+      swapoutsDelta: 0,
+    },
+    { profile: "ts-build", otherSlots: 0, minDiskGb: 5 },
+  );
+  assert.equal(lowHeadroom.admitted, true);
+  assert.equal(lowHeadroom.workers, 1);
+  assert.equal(lowHeadroom.forcedSerial, true);
+  assert.ok(lowHeadroom.forcedSerialReasons.includes("memory_headroom_single_worker"));
+
+  // LOW #11(a): parseLinuxCgroup empty memoryCurrent: "" returns null headroom (never 0 used -> 4 GiB)
+  const GiB = 1024 ** 3;
+  const emptyCur = parseLinuxCgroup({
+    isV2: true,
+    hostNproc: 8,
+    hostMemTotalBytes: 16 * GiB,
+    hostMemAvailableBytes: 12 * GiB,
+    memoryMax: String(4 * GiB),
+    memoryCurrent: "",
+  });
+  assert.equal(emptyCur.memoryCurrentBytes, null);
+  assert.equal(emptyCur.mHeadroomGb, null);
+
+  const wsCur = parseLinuxCgroup({
+    isV2: true,
+    hostNproc: 8,
+    hostMemTotalBytes: 16 * GiB,
+    hostMemAvailableBytes: 12 * GiB,
+    memoryMax: String(4 * GiB),
+    memoryCurrent: "   \n",
+  });
+  assert.equal(wsCur.memoryCurrentBytes, null);
+  assert.equal(wsCur.mHeadroomGb, null);
+
+  // LOW #11(b): readLinuxCgroupTree includes root cgroup dir limits in ancestor walk
+  withTempDir("hg-cgroup-root-", (cgRoot) => {
+    mkdirSync(join(cgRoot, "app"), { recursive: true });
+    writeFileSync(join(cgRoot, "cgroup.controllers"), "cpu memory\n", "utf8");
+    writeFileSync(join(cgRoot, "memory.max"), `${String(2 * GiB)}\n`, "utf8");
+    writeFileSync(join(cgRoot, "memory.high"), "max\n", "utf8");
+    writeFileSync(join(cgRoot, "cpu.max"), "200000 100000\n", "utf8");
+    writeFileSync(join(cgRoot, "app", "memory.max"), "max\n", "utf8");
+    writeFileSync(join(cgRoot, "app", "memory.current"), `${String(512 * 1024 * 1024)}\n`, "utf8");
+
+    const tree = readLinuxCgroupTree(cgRoot, "0::/app\n");
+    assert.equal(tree.ancestorMemoryLimits.length, 1);
+    assert.equal(tree.ancestorMemoryLimits[0].memoryMax.trim(), String(2 * GiB));
+    assert.equal(tree.ancestorCpuMax.length, 1);
+
+    const parsed = parseLinuxCgroup({
+      hostNproc: 8,
+      hostMemTotalBytes: 16 * GiB,
+      hostMemAvailableBytes: 12 * GiB,
+      procSelfCgroup: "0::/app\n",
+      isV2: true,
+      ...tree,
+    });
+    assert.equal(parsed.cEff, 2);
+    assert.equal(parsed.mCgLimitGb, 2);
+    assert.equal(parsed.mHeadroomGb, 1.5);
+  });
+
+  // LOW #12: canReuseStep enforces strict ttlSeconds > 0 and rejects future cachedAt > 60s skew
+  const nowMs = Date.parse("2026-12-07T18:00:00Z");
+  const baseRec = {
+    inputDigest: "digest-ok",
+    status: "pass",
+    exitCode: 0,
+    retried: false,
+    stochastic: false,
+    cachedAt: "2026-12-07T18:00:10Z", // +10s in the future
+    ttlSeconds: 3600,
+    hostFingerprint: "darwin-arm64|node22",
+  };
+  const opts = { inputDigest: "digest-ok", hostFingerprint: "darwin-arm64|node22", nowMs };
+
+  assert.equal(canReuseStep(baseRec, opts), true);
+  assert.equal(canReuseStep(baseRec, { ...opts, ttlSeconds: 0 }), false);
+  assert.equal(canReuseStep(baseRec, { ...opts, ttlSeconds: -5 }), false);
+  assert.equal(canReuseStep({ ...baseRec, ttlSeconds: 0 }, opts), false);
+  assert.equal(canReuseStep({ ...baseRec, ttlSeconds: -5 }, opts), false);
+  assert.equal(canReuseStep({ ...baseRec, cachedAt: "2026-12-07T18:01:05Z" }, opts), false);
 });

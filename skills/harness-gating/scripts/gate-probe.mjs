@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync, statfsSync } from "node:fs";
-import { availableParallelism, freemem, loadavg, totalmem } from "node:os";
+import { availableParallelism, cpus, freemem, loadavg, totalmem } from "node:os";
 import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
@@ -84,6 +84,28 @@ export function sleep(ms) {
   return new Promise((resolvePromise) => {
     setTimeout(resolvePromise, ms);
   });
+}
+
+export function flushAndExit(text, code = 0) {
+  const exitCode = Number.isInteger(code) ? code : 1;
+  process.exitCode = exitCode;
+  const payload = typeof text === "string" ? text : String(text ?? "");
+  let done = false;
+  const finish = () => {
+    if (done) return;
+    done = true;
+    process.stdout.off("error", onError);
+    process.exit(exitCode);
+  };
+  const onError = () => {
+    finish();
+  };
+  process.stdout.once("error", onError);
+  if (payload.length === 0) {
+    finish();
+    return;
+  }
+  process.stdout.write(payload, "utf8", finish);
 }
 
 export function isPidAlive(pid) {
@@ -205,7 +227,7 @@ export function inspectGitCleanTree(repoDir, excludedDirs = []) {
   if (inside.status !== 0 || inside.stdout.trim() !== "true") {
     return { isGitRepo: false, ok: false, reason: "not_a_git_repository", dirtyPaths: [] };
   }
-  const statusRes = runGit(repoDir, ["status", "--porcelain"]);
+  const statusRes = runGit(repoDir, ["-c", "core.quotepath=false", "status", "--porcelain", "-uall"]);
   if (statusRes.status !== 0) {
     return { isGitRepo: true, ok: false, reason: "git_status_failed", dirtyPaths: [] };
   }
@@ -236,7 +258,7 @@ export function listDirtyPaths(repoDir, excludedDirs = []) {
 }
 
 // ============================================================================
-// Adaptive Host / Container Telemetry Probe & Dynamic Worker Sizing (CAP-15v2)
+// Adaptive Host / Container Telemetry Probe & Dynamic Worker Sizing
 // ============================================================================
 
 export const WORKLOAD_PROFILES = {
@@ -245,7 +267,7 @@ export const WORKLOAD_PROFILES = {
     ramWGb: 0.35,
     extraReserveGb: 0,
     knob: "--maxWorkers=W / -n W / -p W",
-    computeCap: ({ cEff }) => (cEff <= 2 ? Math.max(1, cEff) : Math.min(12, Math.floor(0.65 * cEff))),
+    computeCap: ({ cEff }) => Math.min(12, Math.max(Math.min(2, cEff), Math.floor(0.65 * cEff))),
   },
   "ts-build": {
     cpuW: 1.0,
@@ -369,6 +391,9 @@ function parseLinuxCpuMax(raw) {
 }
 
 function parsePositiveLimitBytes(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && raw > 0 ? raw : null;
+  }
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed === "max" || !/^\d+$/.test(trimmed)) return null;
@@ -377,11 +402,45 @@ function parsePositiveLimitBytes(raw) {
 }
 
 function parseNonNegativeIntBytes(raw) {
+  if (typeof raw === "number") {
+    return Number.isFinite(raw) && Number.isInteger(raw) && raw >= 0 ? raw : null;
+  }
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || !/^\d+$/.test(trimmed)) return null;
   const val = Number(trimmed);
   return Number.isFinite(val) && val >= 0 ? val : null;
+}
+
+function parseInactiveFileBytes(memoryStat) {
+  if (typeof memoryStat !== "string") return 0;
+  const inactM = /^inactive_file\s+(\d+)/m.exec(memoryStat);
+  return inactM ? Number(inactM[1]) : 0;
+}
+
+export function computeLinuxEstimatedIdleCpus(cEff, load1, hostNproc) {
+  const safeCeff = Math.max(1, Number(cEff) || 1);
+  const safeLoad1 = Number.isFinite(load1) && load1 >= 0 ? load1 : 0;
+  const safeHostNproc = Math.max(1, Number(hostNproc) || 1);
+  return Number((safeCeff * Math.max(0, 1 - safeLoad1 / safeHostNproc)).toFixed(3));
+}
+
+const CRITICAL_DEGRADED_REASONS = new Set([
+  "sysctl_unavailable",
+  "vm_stat_unavailable",
+  "vm_stat_sample_unavailable",
+  "iostat_unavailable",
+  "proc_meminfo_unavailable",
+  "cgroup_unavailable",
+  "cgroup_v2_unavailable",
+  "cgroup_memory_current_unavailable",
+  "proc_stat_unavailable",
+  "proc_vmstat_unavailable",
+]);
+
+export function isTelemetryDegraded(degradedReasons) {
+  if (!Array.isArray(degradedReasons) || degradedReasons.length === 0) return false;
+  return degradedReasons.some((reason) => CRITICAL_DEGRADED_REASONS.has(reason));
 }
 
 function parsePsiMetrics(raw) {
@@ -452,17 +511,51 @@ export function parseLinuxCgroup(input) {
   const cEff = Math.max(1, Math.min(...cpuCandidates));
 
   const cgMemLimits = [];
+  const constrainedLevels = [];
+  const leafLimitCandidates = [];
+  const leafMaxB = parsePositiveLimitBytes(memoryMax);
+  const leafHighB = parsePositiveLimitBytes(memoryHigh);
+  if (leafMaxB !== null) leafLimitCandidates.push(leafMaxB);
+  if (leafHighB !== null) leafLimitCandidates.push(leafHighB);
+  const leafLimitBytes = leafLimitCandidates.length > 0 ? Math.min(...leafLimitCandidates) : null;
+
+  const memoryCurrentBytes = parseNonNegativeIntBytes(memoryCurrent);
+  const leafInactiveFile = parseInactiveFileBytes(memoryStat);
+
   if (detectedV2) {
-    const allMemEntries = [
-      { memoryMax, memoryHigh },
-      ...(Array.isArray(ancestorMemoryLimits) ? ancestorMemoryLimits : []),
-    ];
-    for (const entry of allMemEntries) {
+    if (leafLimitBytes !== null) {
+      cgMemLimits.push(leafLimitBytes);
+      constrainedLevels.push({
+        limitBytes: leafLimitBytes,
+        hasExplicitCurrent: memoryCurrent !== null && memoryCurrent !== undefined,
+        currentBytes: memoryCurrentBytes,
+        inactiveFileBytes: leafInactiveFile,
+        isLeaf: true,
+      });
+    }
+    const ancestorEntries = Array.isArray(ancestorMemoryLimits) ? ancestorMemoryLimits : [];
+    for (const entry of ancestorEntries) {
       if (!entry || typeof entry !== "object") continue;
+      const levelLimitCandidates = [];
+      const explicitLimitB = parsePositiveLimitBytes(entry.limit);
       const maxB = parsePositiveLimitBytes(entry.memoryMax);
       const highB = parsePositiveLimitBytes(entry.memoryHigh);
-      if (maxB !== null) cgMemLimits.push(maxB);
-      if (highB !== null) cgMemLimits.push(highB);
+      if (explicitLimitB !== null) levelLimitCandidates.push(explicitLimitB);
+      if (maxB !== null) levelLimitCandidates.push(maxB);
+      if (highB !== null) levelLimitCandidates.push(highB);
+      if (levelLimitCandidates.length === 0) continue;
+      const levelLimitBytes = Math.min(...levelLimitCandidates);
+      cgMemLimits.push(levelLimitBytes);
+      const rawLevelCurrent =
+        entry.memoryCurrent !== undefined ? entry.memoryCurrent : entry.current;
+      const rawLevelStat = entry.memoryStat !== undefined ? entry.memoryStat : entry.stat;
+      constrainedLevels.push({
+        limitBytes: levelLimitBytes,
+        hasExplicitCurrent: rawLevelCurrent !== null && rawLevelCurrent !== undefined,
+        currentBytes: parseNonNegativeIntBytes(rawLevelCurrent),
+        inactiveFileBytes: parseInactiveFileBytes(rawLevelStat),
+        isLeaf: false,
+      });
     }
   }
 
@@ -473,19 +566,26 @@ export function parseLinuxCgroup(input) {
   const mEffBytes = effMemCandidates.length > 0 ? Math.min(...effMemCandidates) : 0;
   const mEffGb = Number((mEffBytes / 1024 ** 3).toFixed(4));
 
-  const memoryCurrentBytes = parseNonNegativeIntBytes(memoryCurrent);
   let mHeadroomGb;
   if (detectedV2 && mCgLimitBytes !== null) {
-    if (memoryCurrentBytes === null) {
+    const levelHeadrooms = [];
+    let missingCurrent = false;
+    for (const level of constrainedLevels) {
+      if (level.currentBytes !== null) {
+        const netUsed = Math.max(0, level.currentBytes - level.inactiveFileBytes);
+        levelHeadrooms.push(Math.max(0, level.limitBytes - netUsed));
+      } else if (!level.isLeaf && !level.hasExplicitCurrent && memoryCurrentBytes !== null) {
+        // Root cgroup and legacy fixtures omit ancestor memory.current; fall back to leaf usage
+        const netUsed = Math.max(0, memoryCurrentBytes - leafInactiveFile);
+        levelHeadrooms.push(Math.max(0, level.limitBytes - netUsed));
+      } else {
+        missingCurrent = true;
+      }
+    }
+    if (missingCurrent || levelHeadrooms.length === 0) {
       mHeadroomGb = null;
     } else {
-      let inactiveFile = 0;
-      if (typeof memoryStat === "string") {
-        const inactM = /^inactive_file\s+(\d+)/m.exec(memoryStat);
-        if (inactM) inactiveFile = Number(inactM[1]);
-      }
-      const netUsed = Math.max(0, memoryCurrentBytes - inactiveFile);
-      const cgHeadroom = Math.max(0, mCgLimitBytes - netUsed);
+      const cgHeadroom = Math.min(...levelHeadrooms);
       const headroomBytes =
         Number.isFinite(memAvailBytes) && memAvailBytes >= 0
           ? Math.min(memAvailBytes, cgHeadroom)
@@ -543,6 +643,8 @@ export function readLinuxCgroupTree(cgroupRoot, procSelfCgroup) {
       ancestorMemoryLimits.push({
         memoryMax: readTextIfExists(join(ancDir, "memory.max")),
         memoryHigh: readTextIfExists(join(ancDir, "memory.high")),
+        memoryCurrent: readTextIfExists(join(ancDir, "memory.current")),
+        memoryStat: readTextIfExists(join(ancDir, "memory.stat")),
       });
     }
   }
@@ -684,7 +786,7 @@ export async function probeHostResources({ repoDir, sampleSec = 0 }) {
 
       return {
         platform: "darwin",
-        degraded: false,
+        degraded: isTelemetryDegraded(degradedReasons),
         degradedReasons,
         sampledSec: sampleSec,
         cEff,
@@ -754,7 +856,8 @@ export async function probeHostResources({ repoDir, sampleSec = 0 }) {
       degradedReasons.push("cgroup_memory_current_unavailable");
     }
 
-    let cIdle = Number(Math.max(0, cg.cEff - load1).toFixed(3));
+    const hostNproc = Math.max(1, Array.isArray(cpus()) ? cpus().length : fallbackCeff);
+    let cIdle = computeLinuxEstimatedIdleCpus(cg.cEff, load1, hostNproc);
     let swapoutsDelta = 0;
     if (sampleSec === 1) {
       const cpu0 = parseLinuxProcStatCpu(readTextIfExists("/proc/stat"));
@@ -777,7 +880,7 @@ export async function probeHostResources({ repoDir, sampleSec = 0 }) {
 
     return {
       platform: "linux",
-      degraded: procMeminfo === null || (cgTree.isV2 && cg.mCgLimitGb !== null && cg.memoryCurrentBytes === null),
+      degraded: isTelemetryDegraded(degradedReasons),
       degradedReasons,
       sampledSec: sampleSec,
       cgroupVersion: cg.cgroupVersion,
@@ -847,7 +950,8 @@ export function computeWorkers(probe, options = {}) {
 
   const cEff = Math.max(1, Number(probe?.cEff) || 1);
   const mEffGb = Math.max(0, Number(probe?.mEffGb) || 0);
-  const mHeadroomGb = Math.max(0, Number(probe?.mHeadroomGb) || 0);
+  const mHeadroomUnknown = probe?.mHeadroomGb === null || probe?.mHeadroomGb === undefined;
+  const mHeadroomGb = mHeadroomUnknown ? null : Math.max(0, Number(probe.mHeadroomGb) || 0);
   const freeDiskGb = Number.isFinite(probe?.freeDiskGb) ? probe.freeDiskGb : Infinity;
   const swapoutsDelta = Number(probe?.swapoutsDelta) || 0;
   const cIdle =
@@ -859,14 +963,19 @@ export function computeWorkers(probe, options = {}) {
 
   const cBudget = Math.max(1, cEff - cReserve - cCotenant);
   const cAvail = Math.max(1, Math.min(cBudget, Math.max(1, Math.round(cIdle))));
-  const mAvailGb = Number(Math.max(0, mHeadroomGb - mReserveGb).toFixed(4));
-  const wCap = Math.max(1, spec.computeCap({ cEff, cAvail, mAvailGb, maxConnections, poolMax }));
+  const mAvailGb = mHeadroomUnknown
+    ? null
+    : Number(Math.max(0, mHeadroomGb - mReserveGb).toFixed(4));
+  const wCap = Math.max(
+    1,
+    spec.computeCap({ cEff, cAvail, mAvailGb: mAvailGb ?? 0, maxConnections, poolMax }),
+  );
 
   // Hard refusal checks (exit 75)
   let refusalReason = null;
   if (freeDiskGb < minDiskGb) {
     refusalReason = "disk_below_floor";
-  } else if (mHeadroomGb < spec.ramWGb + 0.5) {
+  } else if (!mHeadroomUnknown && mHeadroomGb < spec.ramWGb + 0.5) {
     refusalReason = "memory_headroom_critical";
   } else if (isCriticalPressure(probe)) {
     refusalReason = "critical_memory_pressure";
@@ -896,10 +1005,13 @@ export function computeWorkers(probe, options = {}) {
   }
 
   const wCpu = Math.floor(cAvail / spec.cpuW);
-  const wMem = Math.floor(mAvailGb / spec.ramWGb);
+  const wMem = mHeadroomUnknown ? 1 : Math.floor(mAvailGb / spec.ramWGb);
   let workers = Math.max(1, Math.min(wCap, wCpu, wMem));
 
   const forcedSerialReasons = [];
+  if (mHeadroomUnknown) {
+    forcedSerialReasons.push("memory_headroom_unavailable");
+  }
   if (probe?.platform === "darwin" && Number(probe?.pressureLevel) >= 2) {
     forcedSerialReasons.push("darwin_memory_pressure_warn");
   }
@@ -920,7 +1032,7 @@ export function computeWorkers(probe, options = {}) {
       forcedSerialReasons.push("linux_psi_cpu_some");
     }
   }
-  if (mAvailGb < 2 * spec.ramWGb) {
+  if (!mHeadroomUnknown && mAvailGb < 2 * spec.ramWGb) {
     forcedSerialReasons.push("memory_headroom_single_worker");
   }
   if (probe?.degraded) {
@@ -958,13 +1070,26 @@ export function computeWorkers(probe, options = {}) {
   };
 }
 
-const NARROWING_ENV_VARS = [
+export const NARROWING_ENV_VARS = [
   "PYTEST_ADDOPTS",
   "VITEST_TEST_NAME_PATTERN",
   "PLAYWRIGHT_GREP",
   "NEXTEST_FILTER",
   "JEST_TEST_NAME_PATTERN",
 ];
+
+export function detectActiveNarrowingEnvVars(envObj = process.env) {
+  const active = [];
+  if (!envObj || typeof envObj !== "object") return active;
+  for (const key of NARROWING_ENV_VARS) {
+    const val = typeof envObj[key] === "string" ? envObj[key].trim() : "";
+    if (val.length > 0) {
+      active.push(key);
+    }
+  }
+  active.sort();
+  return active;
+}
 
 function isExecutableFile(candidatePath) {
   try {
@@ -1048,14 +1173,7 @@ export function evaluatePreflight(params) {
     warnings.push(`fd_soft_limit_low: soft FD limit ${fdSoft} < 8192`);
   }
 
-  const narrowingEnvVars = [];
-  for (const key of NARROWING_ENV_VARS) {
-    const val = env && typeof env[key] === "string" ? env[key].trim() : "";
-    if (val.length > 0) {
-      narrowingEnvVars.push(key);
-    }
-  }
-  narrowingEnvVars.sort();
+  const narrowingEnvVars = detectActiveNarrowingEnvVars(env);
   checks.narrowingEnv = { ok: narrowingEnvVars.length === 0, offending: narrowingEnvVars };
   if (narrowingEnvVars.length > 0) {
     failures.push(`narrowing_env_vars_set: ${narrowingEnvVars.join(", ")}`);
@@ -1138,17 +1256,15 @@ export async function handlePreflightMode(opts, ctx) {
   });
   const payload = { ...preflight, probe };
   if (format === "json") {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  } else {
-    const summary = [
-      `${cliName} --preflight: ${preflight.ok ? "PASS" : "FAIL"} (exit ${preflight.exitCode})`,
-      `  disk=${probe.freeDiskGb}GiB (min=${minDiskGb}GiB) warnings=${preflight.warnings.length} failures=${preflight.failures.length}`,
-    ];
-    for (const w of preflight.warnings) summary.push(`  WARN: ${w}`);
-    for (const f of preflight.failures) summary.push(`  FAIL: ${f}`);
-    process.stdout.write(`${summary.join("\n")}\n`);
+    return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, preflight.exitCode);
   }
-  process.exit(preflight.exitCode);
+  const summary = [
+    `${cliName} --preflight: ${preflight.ok ? "PASS" : "FAIL"} (exit ${preflight.exitCode})`,
+    `  disk=${probe.freeDiskGb}GiB (min=${minDiskGb}GiB) warnings=${preflight.warnings.length} failures=${preflight.failures.length}`,
+  ];
+  for (const w of preflight.warnings) summary.push(`  WARN: ${w}`);
+  for (const f of preflight.failures) summary.push(`  FAIL: ${f}`);
+  return flushAndExit(`${summary.join("\n")}\n`, preflight.exitCode);
 }
 
 export async function handleWorkersForMode(opts, ctx) {
@@ -1178,13 +1294,12 @@ export async function handleWorkersForMode(opts, ctx) {
   });
   const payload = { ...sizing, probe };
   if (format === "json") {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      `${cliName} --workers-for ${sizing.profile}: ${sizing.admitted ? `W=${sizing.workers}` : `REFUSED (${sizing.refusalReason})`} (exit ${sizing.exitCode})\n`,
-    );
+    return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, sizing.exitCode);
   }
-  process.exit(sizing.exitCode);
+  return flushAndExit(
+    `${cliName} --workers-for ${sizing.profile}: ${sizing.admitted ? `W=${sizing.workers}` : `REFUSED (${sizing.refusalReason})`} (exit ${sizing.exitCode})\n`,
+    sizing.exitCode,
+  );
 }
 
 export async function handleProbeMode(ctx) {
@@ -1192,13 +1307,12 @@ export async function handleProbeMode(ctx) {
   const probe = await probeHostResources({ repoDir, sampleSec });
   const payload = { ok: true, exitCode: 0, ...probe };
   if (format === "json") {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      `${cliName} --probe: platform=${probe.platform} cEff=${probe.cEff} mEffGb=${probe.mEffGb} mHeadroomGb=${probe.mHeadroomGb} cIdle=${probe.cIdle} freeDiskGb=${probe.freeDiskGb}\n`,
-    );
+    return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, 0);
   }
-  process.exit(0);
+  return flushAndExit(
+    `${cliName} --probe: platform=${probe.platform} cEff=${probe.cEff} mEffGb=${probe.mEffGb} mHeadroomGb=${probe.mHeadroomGb} cIdle=${probe.cIdle} freeDiskGb=${probe.freeDiskGb}\n`,
+    0,
+  );
 }
 
 async function main() {
@@ -1231,8 +1345,7 @@ async function main() {
 
   const opts = parsed.values;
   if (opts.help) {
-    process.stdout.write(HELP_TEXT);
-    process.exit(0);
+    return flushAndExit(HELP_TEXT, 0);
   }
 
   const format = opts.format;

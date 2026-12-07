@@ -1036,7 +1036,7 @@ function collectPass3Receipts(batch, cliPass3Receipt, maxHexLen) {
   return receipts;
 }
 
-function evaluatePass3Receipts(pass3Receipts, violations) {
+function evaluatePass3Receipts(pass3Receipts, violations, batch) {
   if (pass3Receipts.length === 0) {
     return null;
   }
@@ -1141,16 +1141,33 @@ function evaluatePass3Receipts(pass3Receipts, violations) {
       });
     }
 
+    const nfStatus = isNonEmptyString(receipt.non_functional_gates_status)
+      ? receipt.non_functional_gates_status.trim().toUpperCase()
+      : null;
     if (
       receipt.non_functional_gates_passed === false ||
-      (isNonEmptyString(receipt.non_functional_gates_status) &&
-        !["PASS", "PASSED"].includes(receipt.non_functional_gates_status.trim().toUpperCase()))
+      nfStatus === "FAILED" ||
+      (nfStatus !== null && !["PASS", "PASSED", "NOT_RECORDED"].includes(nfStatus))
     ) {
       violations.push({
         code: 13,
         check: "pass3_receipt_non_functional_gates",
         message: `${label} reported failed non-functional gates`,
       });
+    } else if (
+      nfStatus === "NOT_RECORDED" ||
+      (nfStatus === null && receipt.non_functional_gates_passed === null)
+    ) {
+      const step5NonFuncPassed =
+        isPlainObject(batch?.loop_receipts?.step5_sha_locked_review) &&
+        batch.loop_receipts.step5_sha_locked_review.non_functional_gates_passed === true;
+      if (!step5NonFuncPassed) {
+        violations.push({
+          code: 13,
+          check: "pass3_receipt_non_functional_gates",
+          message: `${label} reported non_functional_gates_status=NOT_RECORDED and step5_sha_locked_review.non_functional_gates_passed is not true`,
+        });
+      }
     }
 
     summary = {
@@ -1745,7 +1762,7 @@ function checkLoopExpandContractAndChesterton(
   const changedFiles = getChangedFiles(repoDir, shas.base_sha, targetSha);
   const changedFileSet = new Set(changedFiles);
 
-  const pass3Summary = evaluatePass3Receipts(pass3Receipts, violations);
+  const pass3Summary = evaluatePass3Receipts(pass3Receipts, violations, batch);
 
   if (effectiveMode === "diagnostic_noop") {
     const hasEdits =
@@ -1894,7 +1911,7 @@ function checkLoopExpandContractAndChesterton(
     }
     const touchingLog = runGit(
       repoDir,
-      ["log", "--format=%H", `${shas.base_sha}..${targetSha}`, "--", locked],
+      ["log", "--full-history", "--format=%H", `${shas.base_sha}..${targetSha}`, "--", locked],
       { allowFail: true },
     );
     const touchingCommits = touchingLog.ok

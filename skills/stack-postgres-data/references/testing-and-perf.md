@@ -53,10 +53,11 @@ Raw `EXPLAIN` text and wall-clock execution milliseconds flake in CI because of 
 - **`pg_verifybackup` is not a restore test:** `pg_verifybackup` verifies backup manifest file checksums and can check required WAL presence/parseability (via `pg_waldump`), yet it **never proves** full WAL replay, role/extension compatibility, application query readiness, or RTO/RPO compliance.
 - **Application-level restore drill & structured handoff receipt:** Restore a real physical/logical backup into an isolated PostgreSQL instance matching the deployed version, run schema/row-count integrity checks plus read-only application smoke queries, and emit one structured restore receipt containing:
   - `backup_id` (restored backup/snapshot identifier and source),
-  - `recovery_point` (restored WAL LSN / timestamp / point-in-time target),
-  - `app_integrity` (schema, row-count, and read-only application smoke-query pass/fail detail),
+  - `last_acked_marker` (last independently witnessed acknowledged write/commit LSN or timestamp before failure),
+  - `recovered_marker` (latest consistently recovered contiguous WAL LSN or point-in-time target),
+  - `app_integrity_result` (schema, row-count, and read-only application smoke-query pass/fail detail),
   - `observed_rto` (measured wall-clock time from restore initiation to application-ready),
-  - `observed_rpo` (measured data-loss interval from last committed transaction to `recovery_point`).
+  - `observed_rpo` (measured data-loss interval from `last_acked_marker` to `recovered_marker`).
 - **Decision boundary (`ops-readiness` owns target sign-off):** This pack emits the factual restore receipt; technical restore completion **never** auto-passes an RTO/RPO target breach. Hand the receipt to `ops-readiness`'s `references/iac-rollback-and-restore.md` in a separate slice if installed so `ops-readiness` compares `observed_rto` and `observed_rpo` against approved RTO/RPO targets and records the Go/No-Go/Defer decision; otherwise compare `observed_rto` and `observed_rpo` directly against the service's approved targets and fail the check whenever either exceeds target.
 
 ## 6. Scope Boundary (Non-PostgreSQL Engines)

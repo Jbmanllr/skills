@@ -495,16 +495,19 @@ function collectPinnedGitDeletions(repoDir, diffBaseSha, liveHeadSha) {
 function isDeletionCovered(targetPath, targetSymbol, deletionAudit) {
   for (const del of deletionAudit) {
     if (!del || typeof del !== "object") continue;
-    const item = typeof del.deleted_item === "string" ? del.deleted_item : "";
-    const delPath = typeof del.path === "string" ? del.path : "";
+    const item = typeof del.deleted_item === "string" ? del.deleted_item.trim() : "";
+    const delPath = typeof del.path === "string" ? del.path.trim() : "";
     if (targetSymbol) {
-      if (
-        item === `${targetPath}::${targetSymbol}` ||
-        item === targetSymbol ||
-        item.includes(targetSymbol) ||
-        delPath === targetPath ||
-        item === targetPath
-      ) {
+      const pathCompatible = !delPath || delPath === targetPath;
+      const isExactSymbolMatch =
+        pathCompatible &&
+        (item === `${targetPath}::${targetSymbol}` ||
+          item === `${targetPath}:${targetSymbol}` ||
+          item === targetSymbol);
+      const isExplicitFileLevel =
+        (delPath === targetPath && (item === "" || item === targetPath)) ||
+        (!delPath && item === targetPath);
+      if (isExactSymbolMatch || isExplicitFileLevel) {
         return true;
       }
     } else if (

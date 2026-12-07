@@ -13,7 +13,7 @@ Premise verification protects against false claims about existing code, but over
 
 ### Invariant 2 — Live-Code Precedence and Controlling Contracts
 - For **what the system currently does**, live implementation, compiler types, schemas, runtime config, and executed test output outrank stale READMEs, comments, issue threads, or older design docs.
-- For **what the system must do**, verify upstream spec/ADR `artifact_revision`, `approval_status` (`APPROVED` or `READY_LOCAL_TWO_WAY` vs `REVISIONS_REQUIRED` / `BLOCKED_UNGROUNDED`), and named `H1` owners before implementing one-way-door changes.
+- For **what the system must do**, verify upstream spec/ADR `artifact_revision`, `approval_status` (`APPROVED` or `APPROVED_LOCAL_TWO_WAY` vs `PENDING_H1_APPROVAL` / `REVISIONS_REQUIRED` / `BLOCKED_UNGROUNDED`), and named `H1` owners before implementing one-way-door changes.
 - When live code and a controlling contract/spec disagree in a way that changes the outcome, resolve the conflict explicitly with both sources rather than silently conforming to stale prose or silently blessing buggy behavior.
 
 ### Invariant 3 — Minimal-Diff Discipline

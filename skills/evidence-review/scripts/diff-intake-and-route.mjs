@@ -1098,7 +1098,7 @@ function main() {
         kind: "not_applied_policy_edit",
         path: isPrivilegePath(relPath) ? relPath : oldPath,
         line: null,
-        detail: `PR (${status}) modifies policy, harness, hook, or CI file; base policy pinned to merge-base and T3 escalation forced`,
+        detail: `PR (${status}) modifies policy, harness, hook, or CI file; base policy pinned to --base ref and T3 escalation forced`,
       });
     } else if (relPath === "package.json" || relPath.endsWith("/package.json")) {
       const hunks = fileHunks.get(relPath);
@@ -1221,7 +1221,11 @@ function main() {
 
     const combinedHunkText = [...hunks.addedText, ...hunks.deletedText].join("\n");
     for (const dim of RISK_DIMENSIONS) {
-      if (dim.pathRe.test(relPath) || (combinedHunkText && dim.hunkRe.test(combinedHunkText))) {
+      if (
+        dim.pathRe.test(relPath) ||
+        (oldPathForRisk && dim.pathRe.test(oldPathForRisk)) ||
+        (combinedHunkText && dim.hunkRe.test(combinedHunkText))
+      ) {
         riskScore = Math.max(riskScore, dim.score);
         riskReasons.push(dim.id);
         globalTierReasons.add(dim.id);

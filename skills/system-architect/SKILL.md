@@ -27,7 +27,7 @@ Design verifiable `L1–L3` architectures (L1–L2 topology/state, L3 boundaries
 
 1. **Policy & smallest branch:** Read `AGENTS.md`, `release_status`, glossary/ADRs, and live modules; yield to local workflows or exit early on trivial edits. Select **only** the reference triggered by the request (one reference per pass; persist draft, anchors, and open decisions between passes if multiple domains apply).
 2. **Author slice:** Load the matching reference below (specs/domain, `L1–L2` topology/state, `L3` boundaries/contracts/ADRs, or safety/threat/privacy models).
-3. **Handoff packet:** Emit the unapproved draft with `artifact_revision`, `approval_status: UNAPPROVED`, `release_status`, QAW scenario IDs, verification plan, revisit triggers, named `H1` questions, and a public-contract-only excerpt for blind `ARID`.
+3. **Handoff packet:** Emit the unapproved draft with `artifact_revision`, `approval_status: DRAFT`, `release_status`, QAW scenario IDs, verification plan, revisit triggers, named `H1` questions, and a public-contract-only excerpt for blind `ARID`.
 
 ### Mode 2 — Fresh-Context Evaluation Mode
 

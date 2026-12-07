@@ -3,6 +3,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
+  readFileSync,
   realpathSync,
   rmSync,
   symlinkSync,
@@ -20,6 +21,20 @@ const GATE_SCRIPT = join(
   "untangle-evolve",
   "scripts",
   "untangle-transition-gate.mjs",
+);
+const PASS0_SCRIPT = join(
+  REPO_ROOT,
+  "skills",
+  "evidence-review",
+  "scripts",
+  "pass0-ledger.mjs",
+);
+const PASS3_SCRIPT = join(
+  REPO_ROOT,
+  "skills",
+  "evidence-review",
+  "scripts",
+  "pass3-verify-gate.mjs",
 );
 
 function cleanGitEnv(extra = {}) {
@@ -2845,5 +2860,363 @@ test("untangle-transition-gate (BR-08): enforces 5.0 pp hard coverage ceiling, s
     assert.equal(jDefaults.pr_batch_caps.max_diff_loc_per_pr, 400);
     assert.equal(jDefaults.pr_batch_caps.max_branch_age_hours, 24);
     assert.equal(jDefaults.pr_batch_caps.max_open_prs, 3);
+  });
+});
+
+test("untangle-transition-gate (P0 cross-script): pass0-ledger -> pass3-verify-gate --mode untangle -> untangle-transition-gate --pass3-receipt honors NOT_RECORDED fallback and rejects FAILED", () => {
+  withTempDir("untangle-cross-p0-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const runDir = join(dir, "evidence-run");
+    const shas = initUntangleRepo(repoDir);
+    const deleteTree = git(repoDir, ["rev-parse", `${shas.deleteSha}^{tree}`]);
+
+    // 1. Run real pass0-ledger.mjs against the untangle repo (default v0_tool_runs: [])
+    const p0Res = spawnSync(
+      process.execPath,
+      [PASS0_SCRIPT, "--repo", repoDir, "--base", shas.baselineSha, "--out-dir", runDir, "--format", "json"],
+      { cwd: REPO_ROOT, env: cleanGitEnv(), encoding: "utf8" },
+    );
+    assert.equal(p0Res.status, 0, `pass0-ledger expected 0, got ${p0Res.status}: ${p0Res.stderr}`);
+    const inventory = JSON.parse(readFileSync(join(runDir, "pass0-inventory.json"), "utf8"));
+    assert.deepEqual(inventory.v0_tool_runs, []);
+
+    // Populate coverage-ledger.json + findings-and-receipts.json + refutation-report.json cleanly
+    const coverageLedger = JSON.parse(readFileSync(join(runDir, "coverage-ledger.json"), "utf8"));
+    const cleanReceipts = [];
+    let crIdx = 0;
+    for (const unit of coverageLedger.units) {
+      if (unit.tier === "OUT_OF_SCOPE") continue;
+      crIdx += 1;
+      const crId = `CR-CROSS-${crIdx}`;
+      const relPath = unit.unit_id.startsWith("file:")
+        ? unit.unit_id.slice("file:".length)
+        : "src/checkout/handler.js";
+      const firstLine = readFileSync(join(repoDir, relPath), "utf8").split(/\r?\n/)[0];
+      unit.status = "INSPECTED_CLEAN";
+      unit.finding_ids = [];
+      unit.clean_receipt_ids = [crId];
+      cleanReceipts.push({
+        receipt_id: crId,
+        unit_id: unit.unit_id,
+        tier: unit.tier,
+        security_or_concurrency: false,
+        invariant_id: "UNTANGLE-FEE-PARITY",
+        guard_anchor: {
+          path: relPath,
+          start_line: 1,
+          end_line: 1,
+          verbatim_lines: [firstLine],
+        },
+        adversarial_scenario_checked: `Verified ${relPath} after retiring legacyCalcFee so checkout fee calculation matches canonical implementation.`,
+        why_guard_holds: `${relPath}:1 binds directly to canonical fee logic with no remaining legacyCalcFee dependency.`,
+        runtime_assumptions: [],
+        spot_audit_status: "VALID",
+      });
+    }
+    writeFileSync(join(runDir, "coverage-ledger.json"), `${JSON.stringify(coverageLedger, null, 2)}\n`, "utf8");
+    writeFileSync(
+      join(runDir, "findings-and-receipts.json"),
+      `${JSON.stringify(
+        {
+          schema_version: "1.0",
+          run_id: inventory.run_id,
+          head_sha: shas.deleteSha,
+          head_tree_oid: deleteTree,
+          premise_checks: [],
+          findings: [],
+          clean_receipts: cleanReceipts,
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+    writeFileSync(
+      join(runDir, "refutation-report.json"),
+      `${JSON.stringify(
+        {
+          schema_version: "1.0",
+          run_id: inventory.run_id,
+          head_sha: shas.deleteSha,
+          head_tree_oid: deleteTree,
+          verdicts: [],
+          dismissal_audit_trail: [],
+          deletion_preservation_audit: [
+            {
+              deleted_item: "src/pricing/legacy.js",
+              path: "src/pricing/legacy.js",
+              kind: "file",
+              contract_preserved: true,
+              preservation_evidence:
+                "legacyCalcFee migrated identically to src/pricing/canonical.js calcFee and src/checkout/handler.js switched cleanly.",
+              verdict: "SAFE_DELETE",
+            },
+          ],
+        },
+        null,
+        2,
+      )}\n`,
+      "utf8",
+    );
+
+    // 2. Run real pass3-verify-gate.mjs --mode untangle -> default v0_tool_runs: [] produces NOT_RECORDED
+    const p3Res = spawnSync(
+      process.execPath,
+      [
+        PASS3_SCRIPT,
+        "--run-dir",
+        runDir,
+        "--repo",
+        repoDir,
+        "--mode",
+        "untangle",
+        "--expected-delete-sha",
+        shas.deleteSha,
+        "--format",
+        "json",
+      ],
+      { cwd: REPO_ROOT, env: cleanGitEnv(), encoding: "utf8" },
+    );
+    assert.equal(p3Res.status, 0, `pass3-verify-gate expected 0, got ${p3Res.status}: ${p3Res.stdout} ${p3Res.stderr}`);
+    const p3Out = JSON.parse(p3Res.stdout);
+    assert.equal(p3Out.status, "PASS");
+    assert.equal(p3Out.non_functional_gates_status, "NOT_RECORDED");
+    assert.equal(p3Out.non_functional_gates_passed, null);
+    assert.equal(p3Out.preservation_passed, true);
+
+    const pass3ReceiptPath = join(runDir, "pass3-gate-receipt.json");
+
+    // 3a. Default NOT_RECORDED PASSES (exit 0) when step5_sha_locked_review.non_functional_gates_passed === true
+    const passLedgerPath = join(dir, "ledger-pass.json");
+    writeFileSync(passLedgerPath, JSON.stringify(makeLedger(shas)), "utf8");
+    const rPass = runGate([
+      "--ledger",
+      passLedgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      pass3ReceiptPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(
+      rPass.status,
+      0,
+      `NOT_RECORDED with step5 non_functional_gates_passed=true expected 0, got ${rPass.status}: ${rPass.stdout} ${rPass.stderr}`,
+    );
+    const jPass = JSON.parse(rPass.stdout);
+    assert.equal(jPass.ok, true);
+    assert.equal(jPass.pass3_receipt.imported, true);
+
+    // 3b. Default NOT_RECORDED FAILS (exit 13) with distinct NOT_RECORDED message when step5 flag is false or omitted
+    const falseStep5Ledger = makeLedger(shas);
+    falseStep5Ledger.pr_batches[0].loop_receipts.step5_sha_locked_review.non_functional_gates_passed = false;
+    const falseStep5Path = join(dir, "ledger-false-step5.json");
+    writeFileSync(falseStep5Path, JSON.stringify(falseStep5Ledger), "utf8");
+    const rFalseStep5 = runGate([
+      "--ledger",
+      falseStep5Path,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      pass3ReceiptPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(
+      rFalseStep5.status,
+      13,
+      `NOT_RECORDED with step5 non_functional_gates_passed=false expected 13, got ${rFalseStep5.status}: ${rFalseStep5.stdout}`,
+    );
+    const vFalse = JSON.parse(rFalseStep5.stdout).violations.find(
+      (v) => v.check === "pass3_receipt_non_functional_gates",
+    );
+    assert.equal(
+      vFalse?.message,
+      "--pass3-receipt reported non_functional_gates_status=NOT_RECORDED and step5_sha_locked_review.non_functional_gates_passed is not true",
+    );
+
+    const omittedStep5FlagLedger = makeLedger(shas);
+    delete omittedStep5FlagLedger.pr_batches[0].loop_receipts.step5_sha_locked_review.non_functional_gates_passed;
+    const omittedStep5FlagPath = join(dir, "ledger-omitted-flag.json");
+    writeFileSync(omittedStep5FlagPath, JSON.stringify(omittedStep5FlagLedger), "utf8");
+    const rOmittedFlag = runGate([
+      "--ledger",
+      omittedStep5FlagPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      pass3ReceiptPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(
+      rOmittedFlag.status,
+      13,
+      `NOT_RECORDED with omitted step5 non_functional_gates_passed expected 13, got ${rOmittedFlag.status}: ${rOmittedFlag.stdout}`,
+    );
+    const vOmitted = JSON.parse(rOmittedFlag.stdout).violations.find(
+      (v) => v.check === "pass3_receipt_non_functional_gates",
+    );
+    assert.equal(
+      vOmitted?.message,
+      "--pass3-receipt reported non_functional_gates_status=NOT_RECORDED and step5_sha_locked_review.non_functional_gates_passed is not true",
+    );
+
+    const omittedReviewObjLedger = makeLedger(shas);
+    delete omittedReviewObjLedger.pr_batches[0].loop_receipts.step5_sha_locked_review;
+    const omittedReviewObjPath = join(dir, "ledger-omitted-review.json");
+    writeFileSync(omittedReviewObjPath, JSON.stringify(omittedReviewObjLedger), "utf8");
+    const rOmittedReview = runGate([
+      "--ledger",
+      omittedReviewObjPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      pass3ReceiptPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(
+      rOmittedReview.status,
+      13,
+      `NOT_RECORDED with omitted step5_sha_locked_review expected 13, got ${rOmittedReview.status}: ${rOmittedReview.stdout}`,
+    );
+    const vOmittedReview = JSON.parse(rOmittedReview.stdout).violations.find(
+      (v) => v.check === "pass3_receipt_non_functional_gates",
+    );
+    assert.equal(
+      vOmittedReview?.message,
+      "--pass3-receipt reported non_functional_gates_status=NOT_RECORDED and step5_sha_locked_review.non_functional_gates_passed is not true",
+    );
+
+    // 3c. Explicit FAILED from v0_tool_runs failure FAILS (exit 13) even when step5 non_functional_gates_passed === true
+    inventory.v0_tool_runs = [{ tool: "test", status: "FAIL", exit_code: 1 }];
+    writeFileSync(join(runDir, "pass0-inventory.json"), `${JSON.stringify(inventory, null, 2)}\n`, "utf8");
+    const p3FailRes = spawnSync(
+      process.execPath,
+      [
+        PASS3_SCRIPT,
+        "--run-dir",
+        runDir,
+        "--repo",
+        repoDir,
+        "--mode",
+        "untangle",
+        "--expected-delete-sha",
+        shas.deleteSha,
+        "--format",
+        "json",
+      ],
+      { cwd: REPO_ROOT, env: cleanGitEnv(), encoding: "utf8" },
+    );
+    assert.equal(p3FailRes.status, 0, `pass3-verify-gate with failed v0_tool_runs expected 0, got ${p3FailRes.status}: ${p3FailRes.stderr}`);
+    const p3FailOut = JSON.parse(p3FailRes.stdout);
+    assert.equal(p3FailOut.non_functional_gates_status, "FAILED");
+    assert.equal(p3FailOut.non_functional_gates_passed, false);
+
+    const rExplicitFail = runGate([
+      "--ledger",
+      passLedgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      pass3ReceiptPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(
+      rExplicitFail.status,
+      13,
+      `FAILED v0_tool_runs expected 13 even with step5=true, got ${rExplicitFail.status}: ${rExplicitFail.stdout}`,
+    );
+    const vFailed = JSON.parse(rExplicitFail.stdout).violations.find(
+      (v) => v.check === "pass3_receipt_non_functional_gates",
+    );
+    assert.equal(vFailed?.message, "--pass3-receipt reported failed non-functional gates");
+  });
+});
+
+test("untangle-transition-gate (P1 merge-history): catches edit-then-revert of locked baseline test across --no-ff merge commit (exit 13)", () => {
+  withTempDir("untangle-merge-baseline-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    // Side branch off migrateSha edits then reverts the locked baseline test file
+    git(repoDir, ["checkout", "-b", "refactor/side-tamper", shas.migrateSha]);
+    writeTree(repoDir, {
+      "test/characterization/pricing.test.js": "// tampered on side branch\nexport const expected = 999;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "test: tamper locked baseline on side branch"], "2026-12-07T16:12:00Z");
+
+    writeTree(repoDir, {
+      "test/characterization/pricing.test.js": "// baseline test\nexport const expected = 5;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "test: revert locked baseline on side branch"], "2026-12-07T16:15:00Z");
+
+    // Return to refactor/ut-01-pricing (at deleteSha) and merge side branch with --no-ff
+    git(repoDir, ["checkout", "refactor/ut-01-pricing"]);
+    git(
+      repoDir,
+      ["merge", "--no-ff", "refactor/side-tamper", "-m", "merge: bring in reverted side branch"],
+      "2026-12-07T16:25:00Z",
+    );
+    const mergeDeleteSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const mergeDeleteTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    // Final tree for the locked baseline test matches baseline byte-for-byte
+    const finalDiff = git(repoDir, [
+      "diff",
+      "--name-only",
+      shas.baselineSha,
+      mergeDeleteSha,
+      "--",
+      "test/characterization/pricing.test.js",
+    ]);
+    assert.equal(finalDiff, "");
+
+    const ledger = makeLedger({
+      baselineSha: shas.baselineSha,
+      baselineTree: shas.baselineTree,
+      migrateSha: shas.migrateSha,
+      deleteSha: mergeDeleteSha,
+    });
+    ledger.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_sha = mergeDeleteSha;
+    ledger.pr_batches[0].loop_receipts.step4_verify_after_delete.tested_tree_oid = mergeDeleteTree;
+    const ledgerPath = join(dir, "merge-revert-ledger.json");
+    writeFileSync(ledgerPath, JSON.stringify(ledger), "utf8");
+
+    const res = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(
+      res.status,
+      13,
+      `merge-commit edit-then-revert of locked baseline expected 13, got ${res.status}: ${res.stdout} ${res.stderr}`,
+    );
+    const payload = JSON.parse(res.stdout);
+    assert.ok(
+      payload.violations.some((v) => v.check === "locked_baseline_tests_immutable"),
+      `expected locked_baseline_tests_immutable violation in ${JSON.stringify(payload.violations)}`,
+    );
   });
 });

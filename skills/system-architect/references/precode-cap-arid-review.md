@@ -40,8 +40,8 @@ Use prospective hindsight strictly to widen failure-mode discovery (never as an 
 Emit a concise, evidence-first evaluation report without editing production source files:
 1. **Handoff Header (consumed by `software-design`):** Record `artifact_revision`, `release_status`, `evaluated_repo_sha`, `verdict`, `approval_status` (`PENDING_H1_APPROVAL` | `APPROVED_LOCAL_TWO_WAY` | `REVISIONS_REQUIRED` | `BLOCKED_UNGROUNDED`), `target_scenario_ids`, and `open_h1_owners`.
 2. **Verdict (mutually exclusive):**
-   - **`READY_FOR_H1_APPROVAL`** — zero blocking grounding defects, zero unmitigated `CAP` risks, `ARID` clean (or justified `N/A`), and one or more listed `H1` owner approvals remain.
-   - **`READY_LOCAL_TWO_WAY`** — same clean criteria on a reversible two-way-door design with an **empty `H1` list**; team may proceed under local authority.
+   - **`READY_FOR_H1_APPROVAL`** (`approval_status: PENDING_H1_APPROVAL`) — zero blocking grounding defects, zero unmitigated `CAP` risks, `ARID` clean (or justified `N/A`), and one or more listed `H1` owner approvals remain.
+   - **`READY_LOCAL_TWO_WAY`** (`approval_status: APPROVED_LOCAL_TWO_WAY`) — same clean criteria on a reversible two-way-door design with an **empty `H1` list**; team may proceed under local authority.
    - **`REVISIONS_REQUIRED`** — concrete `CAP`, `ARID`, or Pre-Mortem gaps with minimal remediations listed.
    - **`BLOCKED_UNGROUNDED`** — descriptive claims contradicted by live code, controlling-contract conflicts, or missing critical grounding evidence.
 3. **Typed Grounding Ledger:** Confirmed anchors, demoted open questions, controlling-contract conflicts, and verbatim contradicting `file:line` quotes.

@@ -2511,3 +2511,277 @@ test("pass3-verify-gate: unions multi-lens ledger_updates, blocks ER09 ungrounde
     assert.equal(er09Res.status, 5, `Expected exit 5 on unlinked unchanged-file PR finding, got ${er09Res.status}`);
   });
 });
+
+test("pass3-verify-gate (P1 deletion coverage): rejects same-file symbol masking and prefix substring matching, accepts explicit per-symbol or file-level audit", () => {
+  withTempDir("er-p3-sym-mask-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const runDir = join(dir, "run");
+    const { headSha, headTreeOid } = initPrRepo(repoDir, {
+      baseFiles: {
+        "src/billing.ts": [
+          "export function keepBilling() { return 1; }",
+          "export function symA() { return 2; }",
+          "export function symB() { return 3; }",
+          "export function pay() { return 4; }",
+          "export function payInvoice() { return 5; }",
+          "",
+        ].join("\n"),
+        "src/legacy-billing.ts": "export function retiredBilling() { return 0; }\n",
+      },
+      prFiles: {
+        "src/billing.ts": "export function keepBilling() { return 1; }\n",
+      },
+    });
+    // Also delete src/legacy-billing.ts in the PR commit so we verify genuine file-level deletion too
+    git(repoDir, ["rm", "src/legacy-billing.ts"]);
+    git(repoDir, ["commit", "--amend", "--no-edit"], "2026-12-01T10:05:00Z");
+    const amendedHead = git(repoDir, ["rev-parse", "HEAD"]);
+    const amendedTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+    assert.notEqual(amendedHead, headSha);
+    assert.notEqual(amendedTree, headTreeOid);
+
+    const intakeRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", runDir, "--format", "json",
+    ]);
+    assert.equal(intakeRes.status, 0, intakeRes.stderr);
+
+    writeFileSync(
+      join(runDir, "findings-and-receipts.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "sym-mask-1",
+        head_sha: amendedHead,
+        head_tree_oid: amendedTree,
+        premise_checks: [],
+        findings: [],
+        clean_receipts: [
+          {
+            receipt_id: "CR-BILL",
+            unit_id: "file:src/billing.ts",
+            tier: "T1_HOTSPOT",
+            security_or_concurrency: true,
+            invariant_id: "BILLING-EXPORTS",
+            guard_anchor: {
+              path: "src/billing.ts",
+              start_line: 1,
+              end_line: 1,
+              verbatim_lines: ["export function keepBilling() { return 1; }"],
+            },
+            adversarial_scenario_checked: "Callers invoking keepBilling after legacy billing helpers were removed",
+            why_guard_holds: "keepBilling remains exported at line 1 with unchanged return value.",
+            runtime_assumptions: [],
+            spot_audit_status: "VALID",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    // 1. Auditing ONLY symA + payInvoice (+ unrelated path for symB) + deleted file MUST fail (exit 6)
+    //    because symB (same file) and pay (prefix of payInvoice) are NOT covered!
+    writeFileSync(
+      join(runDir, "refutation-report.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "sym-mask-1",
+        head_sha: amendedHead,
+        head_tree_oid: amendedTree,
+        verdicts: [],
+        dismissal_audit_trail: [],
+        deletion_preservation_audit: [
+          {
+            deleted_item: "src/legacy-billing.ts",
+            path: "src/legacy-billing.ts",
+            kind: "file",
+            contract_preserved: true,
+            preservation_evidence: "retiredBilling moved to canonical billing module with zero callers remaining.",
+            verdict: "SAFE_DELETE",
+          },
+          {
+            deleted_item: "src/billing.ts::symA",
+            path: "src/billing.ts",
+            kind: "symbol",
+            contract_preserved: true,
+            preservation_evidence: "symA callers migrated to keepBilling with verified unit tests.",
+            verdict: "SAFE_DELETE",
+          },
+          {
+            deleted_item: "src/billing.ts::payInvoice",
+            path: "src/billing.ts",
+            kind: "symbol",
+            contract_preserved: true,
+            preservation_evidence: "payInvoice consolidated into invoice service with parity checks.",
+            verdict: "SAFE_DELETE",
+          },
+          {
+            deleted_item: "symB",
+            path: "src/other.ts",
+            kind: "symbol",
+            contract_preserved: true,
+            preservation_evidence: "Different file entry for symB must not mask src/billing.ts::symB.",
+            verdict: "SAFE_DELETE",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const maskedRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "pr", "--format", "json",
+    ]);
+    assert.equal(maskedRes.status, 6, `Expected exit 6 when symB & pay are unmasked, got ${maskedRes.status}: ${maskedRes.stdout}`);
+    const maskedOut = JSON.parse(maskedRes.stdout);
+    assert.equal(maskedOut.preservation_passed, false);
+    assert.deepEqual(maskedOut.undeclared_deletions, [
+      "src/billing.ts::symB",
+      "src/billing.ts::pay",
+    ]);
+
+    // 2. Auditing ALL removed symbols explicitly (mix of path::sym and path + bare sym) + deleted file -> PASS (exit 0)
+    writeFileSync(
+      join(runDir, "refutation-report.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "sym-mask-1",
+        head_sha: amendedHead,
+        head_tree_oid: amendedTree,
+        verdicts: [],
+        dismissal_audit_trail: [],
+        deletion_preservation_audit: [
+          {
+            deleted_item: "src/legacy-billing.ts",
+            path: "src/legacy-billing.ts",
+            kind: "file",
+            contract_preserved: true,
+            preservation_evidence: "retiredBilling moved to canonical billing module with zero callers remaining.",
+            verdict: "SAFE_DELETE",
+          },
+          {
+            deleted_item: "src/billing.ts::symA",
+            path: "src/billing.ts",
+            kind: "symbol",
+            contract_preserved: true,
+            preservation_evidence: "symA callers migrated to keepBilling with verified unit tests.",
+            verdict: "SAFE_DELETE",
+          },
+          {
+            deleted_item: "symB",
+            path: "src/billing.ts",
+            kind: "symbol",
+            contract_preserved: true,
+            preservation_evidence: "symB unused in repo and replaced by keepBilling.",
+            verdict: "SAFE_DELETE",
+          },
+          {
+            deleted_item: "src/billing.ts::pay",
+            path: "src/billing.ts",
+            kind: "symbol",
+            contract_preserved: true,
+            preservation_evidence: "pay delegated to payment gateway module with parity tests.",
+            verdict: "SAFE_DELETE",
+          },
+          {
+            deleted_item: "src/billing.ts::payInvoice",
+            path: "src/billing.ts",
+            kind: "symbol",
+            contract_preserved: true,
+            preservation_evidence: "payInvoice consolidated into invoice service with parity checks.",
+            verdict: "SAFE_DELETE",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const allExplicitRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "pr", "--format", "json",
+    ]);
+    assert.equal(allExplicitRes.status, 0, `Expected exit 0 with all symbols audited, got ${allExplicitRes.status}: ${allExplicitRes.stdout} ${allExplicitRes.stderr}`);
+    const allExplicitOut = JSON.parse(allExplicitRes.stdout);
+    assert.equal(allExplicitOut.preservation_passed, true);
+    assert.deepEqual(allExplicitOut.undeclared_deletions, []);
+
+    // 3. Explicit file-level deletion entries (item === path or empty item with path) also pass cleanly (exit 0)
+    writeFileSync(
+      join(runDir, "refutation-report.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "sym-mask-1",
+        head_sha: amendedHead,
+        head_tree_oid: amendedTree,
+        verdicts: [],
+        dismissal_audit_trail: [],
+        deletion_preservation_audit: [
+          {
+            deleted_item: "src/legacy-billing.ts",
+            path: "src/legacy-billing.ts",
+            kind: "file",
+            contract_preserved: true,
+            preservation_evidence: "Whole file src/legacy-billing.ts retired after migrating all exports.",
+            verdict: "SAFE_DELETE",
+          },
+          {
+            deleted_item: "src/billing.ts",
+            path: "src/billing.ts",
+            kind: "file",
+            contract_preserved: true,
+            preservation_evidence: "All four retired helpers in src/billing.ts verified unused across repository.",
+            verdict: "SAFE_DELETE",
+          },
+        ],
+      }),
+      "utf8",
+    );
+
+    const fileLevelRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "pr", "--format", "json",
+    ]);
+    assert.equal(fileLevelRes.status, 0, `Expected exit 0 with explicit file-level audit, got ${fileLevelRes.status}: ${fileLevelRes.stdout} ${fileLevelRes.stderr}`);
+    const fileLevelOut = JSON.parse(fileLevelRes.stdout);
+    assert.equal(fileLevelOut.preservation_passed, true);
+    assert.deepEqual(fileLevelOut.undeclared_deletions, []);
+  });
+});
+
+test("diff-intake-and-route (P1 rename risk): R100 rename of high-risk path to neutral doc path routes to T3 with auth risk dimension", () => {
+  withTempDir("er-p1-rename-risk-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const outDir = join(dir, "out");
+    mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Test Author"]);
+    git(repoDir, ["config", "user.email", "author@example.invalid"]);
+    git(repoDir, ["config", "commit.gpgsign", "false"]);
+
+    writeTree(repoDir, {
+      "src/auth.ts": "export const version = 1;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: initial base"], "2026-12-01T10:00:00Z");
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["update-ref", "refs/remotes/origin/main", baseSha]);
+
+    git(repoDir, ["checkout", "-b", "pr/rename-auth"]);
+    mkdirSync(join(repoDir, "docs"), { recursive: true });
+    git(repoDir, ["mv", "src/auth.ts", "docs/notes.md"]);
+    git(repoDir, ["commit", "-m", "refactor: rename auth module to docs/notes.md"], "2026-12-01T10:05:00Z");
+
+    const res = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", outDir, "--format", "json",
+    ]);
+    assert.equal(res.status, 0, `Expected exit 0, got ${res.status}: ${res.stderr}`);
+    const out = JSON.parse(res.stdout);
+    assert.equal(out.tier, "T3");
+    assert.equal(out.docs_only, false);
+    assert.equal(out.fast_exit_eligible, false);
+    assert.ok(
+      out.tier_reasons.includes("auth_tenant_rls"),
+      `Expected auth_tenant_rls in tier_reasons: ${JSON.stringify(out.tier_reasons)}`,
+    );
+    assert.equal(out.files.length, 1);
+    assert.equal(out.files[0].path, "docs/notes.md");
+    assert.match(out.files[0].status, /^R100/);
+    assert.ok(out.files[0].risk_reasons.includes("auth_tenant_rls"));
+    assert.equal(out.files[0].is_docs_only, false);
+  });
+});

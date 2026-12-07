@@ -39,7 +39,7 @@ Use this reference inside a fresh-context review slice (`evidence-review`). Repo
     - *Check:* Require `t.Error` + synchronization or returning errors over a channel to the test goroutine.
 12. **`synctest.Wait()` Misused to Advance Fake Time:**
     - *Failure mode:* Calling `synctest.Wait()` expecting the fake clock to advance deadlocks or evaluates pre-deadline state because `Wait()` only waits for durable blocking.
-    - *Check:* Require `synctest.Sleep(d)` (Go `1.27+`) or `time.Sleep(d)` followed by `synctest.Wait()`.
+    - *Check:* Require Go `1.27+` `synctest.Sleep(d)` (which combines `time.Sleep(d)` + `synctest.Wait()` atomically), or on Go `1.25`--`1.26` require `time.Sleep(d)` followed by `synctest.Wait()`.
 13. **Deferred Cleanup Inside Loops & Ignored Write-Path `Close()` Errors:**
     - *Failure mode:* `defer f.Close()` inside a loop holds all descriptors open until function exit; ignoring `f.Close()` error on writable files/compressors drops buffered flush failures silently.
     - *Check:* Extract per-iteration helper or close explicitly, and check `Close()` error on write handles.
@@ -62,4 +62,4 @@ Do **not** report these intentional, idiomatic Go patterns as defects:
 
 ## 3. Cross-Stack Review Handoff
 
-When a Go diff adds or modifies PostgreSQL DDL migrations, raw SQL queries, indexes, transactions, or RLS policies, check whether the `stack-postgres-data` skill is installed and load its `references/review-footguns.md` and its `references/migrations-rls.md` in a separate fresh slice.
+When a Go diff adds or modifies PostgreSQL DDL migrations, raw SQL queries, indexes, transactions, or RLS policies, check whether the `stack-postgres-data` skill is installed and load its `references/review-footguns.md` and its `references/migrations-rls.md` in a separate fresh slice; otherwise inspect emitted SQL migrations, query plans, and `AGENTS.md` release status directly.

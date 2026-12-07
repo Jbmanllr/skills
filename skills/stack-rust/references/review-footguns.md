@@ -69,3 +69,7 @@ Do **not** file defects against these idiomatic, safe Rust patterns:
 4. **`#[non_exhaustive]` on currently small public enums/structs:** Deliberate SemVer forward-compatibility protection on public library APIs, even when only 2--3 variants exist today.
 5. **Cheap `.clone()` on handles or cold paths:** Cloning `Arc`, `Bytes`, channel senders, small handles, or error-path strings outside a profiled hotspot or `gungraun` regression.
 6. **`#[expect(clippy::..., reason = "...")]` with a real justification:** Preferred modern replacement for `#[allow]` because `rustc` automatically errors if the suppression stops matching.
+
+## 3. Cross-Stack Review Handoff
+
+When a Rust diff adds or modifies PostgreSQL DDL migrations, raw SQL / `sqlx` / Diesel queries, indexes, transactions, or RLS policies, check whether the `stack-postgres-data` skill is installed and load its `references/review-footguns.md` and its `references/migrations-rls.md` in a separate fresh slice; otherwise inspect emitted SQL migrations, query plans, and `AGENTS.md` release status directly.

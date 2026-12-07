@@ -5,14 +5,23 @@ Test Rust crates at real public seams with process-isolated runners, separate do
 ## 1. Test Runner Discipline (`cargo-nextest` + Mandatory `--doc`)
 
 ```bash
-NEXTEST_DOUBLE_SPAWN=0 cargo nextest run --workspace --all-targets
+NEXTEST_DOUBLE_SPAWN=0 cargo nextest run --workspace --all-targets --no-tests=fail
 cargo test --workspace --doc
 ```
-- **Pin `cargo-nextest >= 0.9.148`:** Older versions hit `#3624`, where `--stress-count` could report an overall pass despite intermittent failures.
+- **Pin `cargo-nextest >= 0.9.152` + `leak-timeout`:** Older versions hit `#3624` (`--stress-count` false passes) and `#3686` (`0.9.149` `posix_spawn` pipe-FD false `LEAK`s). Pin **`>= 0.9.152`** and configure `leak-timeout = { period = "1s", result = "fail" }` (`2s` under slower virtualization) in `.config/nextest.toml`.
 - **Set `NEXTEST_DOUBLE_SPAWN=0`:** Avoids double-spawn latency and signal/process edge cases in CI containers while preserving process-per-test isolation (which also protects Edition 2024 `std::env::set_var` tests and isolates static state).
 - **CRITICAL DOCTEST BLIND SPOT:** `cargo-nextest` does **NOT** execute Rust doctests! Always run `cargo test --workspace --doc` as a separate gate so public API doc examples and `compile_fail` checks actually execute.
-- **`compile_fail` Doctest Precision:** Plain `` ```compile_fail `` passes on *any* syntax error or missing import, creating false-green negative proofs. Pin the expected compiler diagnostic code (e.g., `` ```compile_fail,E0382 ``) or use `trybuild` committed `.stderr` snapshots to assert the exact intended compile failure.
-- **Verify `executed_tests >= 1`:** Reject empty filter runs (`0 passed; 0 failed`) using `cargo nextest run --no-tests=fail` (or `harness-gating`'s `scripts/harness-gate.mjs` when installed).
+- **`compile_fail` & `trybuild` Isolation:** Plain `` ```compile_fail `` passes on *any* syntax error or missing import; pin the expected diagnostic code (e.g., `` ```compile_fail,E0382 ``) or use `trybuild` committed `.stderr` snapshots. Isolate `trybuild` inside an exclusive test binary with `[test-groups.compile-fail] max-threads = 1` in `.config/nextest.toml` so parallel compile-fail runs do not contend on Cargo locks or hit `300 s` timeouts.
+- **Cost-Tier Groups & Exclusive `soak::`:** Partition integration tests (`tests/it/`) by cost tier (`hermetic`, `browser`, `container`, `heavy`), cap resource-heavy test groups in `.config/nextest.toml` (e.g., `browser-fleet = 2`, `service-manager = 1`, `timing-sensitive = 4`), and assign `soak::` / `source_build::` exclusive host threads via `threads-required = "num-test-threads"` (eliminating CPU starvation, e.g., `354--578 s` down to `~40 s`).
+- **Stage 1 Post-Fix Resume (`-E` vs `-R latest`):** `cargo nextest run -R latest` requires `[experimental] record = true` + `[record] enabled = true`, reruns cancelled/unrun plus newly added tests, and exits `5` when no rerun record exists. Default Stage 1 resume to JUnit-extracted exact filters: `cargo nextest run -E 'binary_id(=...) & test(=...)' --fail-fast` (delegate adaptive execution to `harness-gating`'s `references/adaptive-execution-and-resume.md` if installed; otherwise rerun failed test IDs from the previous JUnit XML before running the full suite).
+- **Verify `executed_tests >= 1`:** Reject empty filter runs (`0 passed; 0 failed`) using `cargo nextest run --no-tests=fail` (or load `harness-gating`'s `scripts/harness-gate.mjs` if installed; otherwise verify non-zero passed test counts directly from runner output).
+- **Disk Floor, Chrome `TMPDIR` & Target Pruning:** Share **1 Chrome binary in `TMPDIR`** across browser tests rather than copying per failure (`~400 MB` down to `~4 MB` per failure dir), prune stale Cargo target hashes periodically, and enforce a **`>= 65 GB` free-disk floor** on multi-slot CI hosts (`ENOSPC` during linking surfaces as `ld` `SIGBUS` / signal 7).
+- **Compile Speed, Assertions, Snapshots, DB & Coverage:**
+  - Compile hot test dependencies at `-O3` via `[profile.test.package.<dep>] opt-level = 3` (since `test` inherits `dev`'s `opt-level = 0`), and consolidate scattered `tests/*.rs` files into a single `tests/integration/main.rs` module tree to link one integration binary instead of many.
+  - Ban bare `#[should_panic]` without `expected = "..."` (otherwise unrelated panics pass silently).
+  - Use **`insta`** (`cargo insta test --check` in CI to catch unreviewed `help_tree`/`task_list`/codegen snapshot drift), **`expect-test`** (inline snapshots), and **`assert_cmd` / `snapbox` / `trycmd`** for CLI boundary tests.
+  - Separate deferred `#[ignore]` stubs from active subprocess test helpers by annotating helpers explicitly (`#[ignore = "run as a child by <parent_test>"]`), and wire `#[ignore]` and `#[cfg_attr(miri, ignore)]` counts to `harness-gating`'s `scripts/floor-guard.mjs` if installed; otherwise diff `#[ignore]` and `#[cfg_attr(miri, ignore)]` additions manually on every PR.
+  - Use **`#[sqlx::test]`** for isolated per-test Postgres databases with automatic migrations, and **`cargo-llvm-cov`** (supports `cargo-nextest` + nightly MC/DC coverage, replacing `cargo-tarpaulin`).
 
 ## 2. Property-Based Testing & Unified Fuzzing (`proptest`, `bolero`, `cargo-fuzz`)
 
@@ -39,7 +48,7 @@ cargo mutants --in-diff <(git diff origin/main) --test-tool=nextest
 - Scopes AST-level Rust mutations strictly to lines changed in the PR (avoiding full-repo build blowups) and supports CI sharding via `--shard k/n`.
 - Read results by category: separate `unviable` (failed to compile -- normal) from `caught`, `missed` (real oracle gap or equivalent mutant), and `timeout` (adaptive `5x` baseline, `20 s` floor).
 - Reuse `CARGO_TARGET_DIR` and exclude large non-code fixtures (`--exclude` / `.cargo/mutants.toml`) so mutant work copies stay small and fast.
-- For pruning redundant tests or proving `0` unique kills before deleting assertions, coordinate with `proof-pruning`'s `references/diff-mutation-audit.md` if installed.
+- For pruning redundant tests or proving `0` unique kills before deleting assertions, coordinate with `proof-pruning`'s `references/diff-mutation-audit.md` if installed; otherwise inspect every surviving mutant on changed lines and add a concrete failing assertion.
 
 ## 4. Concurrency Model Checking & Distributed Simulation
 
@@ -56,8 +65,8 @@ Choose the verification engine matched to thread count and execution layer:
 ## 5. Deterministic Perf & Allocation Gates (`gungraun`, `dhat-rs`, `samply`)
 
 ### Zero-Jitter PR CI Gates (`V0`)
-- **`gungraun`** (`v0.20.1`, ex-`iai-callgrind`, `Apache-2.0 OR MIT`): runs benchmarks under Valgrind Callgrind/Cachegrind/DHAT on Linux CI to report exact instruction counts, L1/LL cache misses, and heap stats with `~0%` variance on shared cloud runners.
-  - Caveats: requires Linux + Valgrind (`GPL-3.0` standalone CLI; no native Apple Silicon Valgrind), pins toolchain/flags/ISA/hash seeds, and does not measure I/O wait or lock contention.
+- **`gungraun`** (`v0.20.1`, ex-`iai-callgrind`, `Apache-2.0 OR MIT`): runs benchmarks under Valgrind (Callgrind/Cachegrind/DHAT) or Linux `perf` hardware counters on Linux CI to report exact instruction counts, L1/LL cache misses, and heap stats with `~0%` variance on shared cloud runners.
+  - Caveats: requires Linux (`Valgrind` `GPL-3.0` or `perf` `GPL-2.0-only` standalone CLI; no native Apple Silicon Valgrind), pins toolchain/flags/ISA/hash seeds, and does not measure I/O wait or lock contention.
 - **`dhat-rs`** (`0.3.3`, `MIT OR Apache-2.0`): exact heap allocation profiling and deterministic unit assertions (`dhat::assert_eq!(stats.total_blocks, N)`) to prevent accidental `O(N)` allocation regressions in hot parsers and serializers.
 
 ### Wall-Clock Benchmarking (`V1` Advisory Only) & Profiling
@@ -66,5 +75,7 @@ Choose the verification engine matched to thread count and execution layer:
 
 ## 6. Cross-Skill Handoffs
 
-- **Database & counted-work registers:** When verifying SQL query counts (`1+N` regressions) or `heavy-slot` CI isolation, load `harness-gating`'s `references/counted-work-and-load.md` (and `stack-postgres-data`'s `references/testing-and-perf.md` for Postgres suites) if installed.
-- **Spec-blind test authoring:** For Pack A oracle derivation and real-boundary double selection, load `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` if installed.
+- **CI economics, `heavy-slot` & adaptive resume:** Load `harness-gating`'s `references/tiered-ci-and-economics.md` and its `references/adaptive-execution-and-resume.md` if installed; otherwise enforce local `nextest` test-group caps, Stage 1 `-E` JUnit resume, and `>= 65 GB` disk floors directly.
+- **Skip ratchets & flake control:** Load `harness-gating`'s `references/flakiness-and-ratchets.md` and its `scripts/floor-guard.mjs` if installed; otherwise audit every added `#[ignore]` and `#[cfg_attr(miri, ignore)]` directly on PR diffs.
+- **Database & counted-work registers:** When verifying SQL query counts (`1+N` regressions), load `harness-gating`'s `references/counted-work-and-load.md` (and `stack-postgres-data`'s `references/testing-and-perf.md` for Postgres suites) if installed; otherwise assert query counts with `>= 3` parent rows directly in integration tests.
+- **Spec-blind test authoring:** For Pack A oracle derivation and real-boundary double selection, load `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` if installed; otherwise derive behavioral assertions from public crate contracts and real local boundaries.

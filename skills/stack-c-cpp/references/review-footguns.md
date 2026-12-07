@@ -28,7 +28,7 @@ Use this reference during code review (`evidence-review`) after deterministic `V
 - **Defect:** Unsigned loop underflow (`for (size_t i = n - 1; i >= 0; --i)` never terminates), subtraction underflow (`if (len - hdr_len > limit)` wraps to huge positive when `len < hdr_len`), or narrowing `size_t` -> `int` truncating lengths/allocations.
 
 ### 1.8 UBSan Silent Exit-0 CI Trap
-- **Defect:** CI compiles with `-fsanitize=undefined` while omitting **`-fno-sanitize-recover=all`** (or `UBSAN_OPTIONS=halt_on_error=1`). UBSan prints the UB error to stderr and exits `0`, turning broken PRs false-green!
+- **Defect:** CI compiles with `-fsanitize=undefined` while omitting **`-fno-sanitize-recover=all`** (see [testing-and-perf.md](testing-and-perf.md) for the canonical UBSan/sanitizer matrix).
 
 ### 1.9 Format Strings, Buffer Truncation & `strncpy` Non-Termination
 - **Defect:** Passing untrusted strings as format arguments (`printf(user_msg)`), ignoring `snprintf` truncation returns (`>= sizeof(buf)`), or assuming `strncpy` NUL-terminates when source length `>= n`.

@@ -12,6 +12,7 @@ Load this slot in a dedicated fresh-context slice ONLY when the task touches loc
   - Enforce allocator symmetry: objects created inside a shared library are freed only by that library's exported destroy function.
   - Catch all C++ exceptions inside `extern "C"` wrappers and return explicit status codes.
   - Validate caller-provided `(ptr, len)` pairs for nullness (`len == 0 && ptr == nullptr` is UB if passed to `memcpy` / `memcmp` in C11/C++20!) and explicit NUL termination.
+  - **Avoid `packed` structs across C FFI:** `__attribute__((packed))` / `#pragma pack` structs cause widespread `libffi` ABI layout mismatches across targets and unaligned-member UB when taking member addresses. Pass naturally aligned `extern "C"` structs with explicit padding fields, or serialize to explicit byte buffers.
 
 ## 2. Weak-Memory Models & ISA Litmus Portability (`x86-TSO` vs `ARM64`/`RVWMO`)
 
@@ -32,18 +33,28 @@ Per `Winters P1863R1`, C++ ABI breaks corrupt memory silently without link error
 ### Mandatory Dual ABI Gate (`released`)
 1. **DWARF/BTF diff via `abidiff` / `abidw` (`libabigail` `2.9`/`3.0`):**
    ```bash
-   abidiff --fail-on-breaking-change abi-baseline.xml build/libfoo.so
+   set +e
+   abidiff --headers-dir1 base-include --headers-dir2 include --suppressions abi.abignore \
+     abi-baseline.xml build/libfoo.so
+   rc=$?
+   set -e
+   # 8-bit exit bitmask: 1=error, 2=usage, 4=ABI change, 8=ABIDIFF_ABI_INCOMPATIBLE_CHANGE (12=4|8)
+   if (( (rc & 8) != 0 || (rc & 3) != 0 )); then exit 1; fi
    ```
-   *(Verify the actually loaded `.so` path via `ldd` / `readelf -d` before blaming ABI layout vs search-path drift; do not use stale `abi-compliance-checker`.)*
+   - **Exit-bitmask gate (do NOT pass nonexistent `--fail-on-breaking-change`):** `abidiff` encodes status in an 8-bit bitmask (`1` error, `2` usage error, `4` compatible/any ABI change, `8` `ABIDIFF_ABI_INCOMPATIBLE_CHANGE`, `12` = `4 | 8`). Fail CI whenever `(rc & 8) != 0 || (rc & 3) != 0`.
+   - Use `--headers-dir1` / `--headers-dir2` to scope diffing to public headers and `--suppressions <.abignore>` for reviewed private-type changes. Verify the actually loaded `.so` path via `ldd` / `readelf -d` before blaming ABI layout vs search-path drift; retire both `abi-compliance-checker` and `abi-dumper` in favor of `libabigail` (`abidw` + `abidiff`).
 2. **Precompiled N-1 Consumer Smoke Test:** Keep a small consumer binary compiled against the previous release headers/library and run it directly against the new `.so` *without recompiling the consumer* -- catching subtle template/inline behavioral breaks that DWARF-only inspection can miss.
 
 ## 4. Deductive Verification -- `Frama-C WP` (`33.0`, `LGPL-2.1`, C-Only)
 
 ```bash
-frama-c -eva -wp -wp-rte -wp-smoke-tests -wp-prover alt-ergo,z3 src/module.c
+set -euo pipefail
+frama-c -eva -wp -wp-rte -wp-smoke-tests -wp-prover alt-ergo,z3 \
+  src/module.c -then -report | tee frama-c.report
+# Fail CI on any non-zero exit (including 3) OR any unproved/timed-out goal in report
 ```
 - Combine **`Eva`** (abstract interpretation for runtime-error absence: OOB, signed overflow, div-by-zero, uninitialized reads) with **`WP`** (ACSL functional proofs). C only (not modern C++).
-- **MANDATORY SOUNDNESS GUARD 1 -- Exit Code `3` Is a Hard Failure:** `Frama-C` exit code `3` means *"proved under degraded/unsound assumptions"* (e.g., partial model or invalid options). Treat exit `3` as a blocking CI failure, never green!
+- **MANDATORY SOUNDNESS GUARD 1 -- Exit `0` Does NOT Mean All Goals Proved (and Exit `3` = Unimplemented Feature):** Per the Frama-C Manual (§3.5), exit code `3` indicates an *unimplemented feature* (treat any non-zero exit code as a hard CI failure). More critically, **`frama-c -wp` exits `0` even when proof obligations remain unproved or timed out!** Always chain **`-then -report`** and parse the report output to enforce `Proved goals: X / Y` with `X == Y` and `0` timeouts.
 - **MANDATORY SOUNDNESS GUARD 2 -- Vacuity Smoke Check:** Enable `-wp-smoke-tests` (and verify a temporary `/*@ assert \false; */` is **rejected**). If `\false` proves, contradictory `requires` clauses or ACSL axioms made the entire specification vacuously true!
 
 ## 5. Bounded Model Checking -- `CBMC` (`6.11.0`) & `ESBMC` (`v8.8`)

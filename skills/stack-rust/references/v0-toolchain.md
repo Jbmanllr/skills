@@ -21,15 +21,19 @@ cargo fmt --all -- --check
   - Keep `unfulfilled_lint_expectations = "warn"` (or `"deny"` in CI) so stale suppressions fail automatically once the underlying code changes.
   - Reject bare `#[allow(clippy::all)]` or undocumented `#[allow(...)]` suppressions on production code.
 - **Formatting stability (`rustfmt`):** Avoid unstable nightly `rustfmt.toml` options (`imports_granularity`, `group_imports`) in stable-toolchain CI gates unless the exact nightly date is pinned in `rust-toolchain.toml`.
+- **Cross-OS Clippy & Windows CI (`x86_64-pc-windows-gnu`):** Catch `std::os::unix` / POSIX-only API leaks early on Linux by running `cargo clippy --target x86_64-pc-windows-gnu`. Retire local Wine test emulation (which suffers 30 s timeout misses and ConPTY skips) in favor of native `win-x64` CI runners, and stage Windows builds onto a single Dev Drive volume to prevent cross-volume rename failures (`os error 17` / `EXDEV`).
 
 ## 2. Supply Chain, Security & Dependency Hygiene
 
 ### `cargo-audit` (`v0.23.0`) -- Untrusted-Repo Trap
 ```bash
-cargo audit --file Cargo.lock --no-fetch
+tmpdir=$(mktemp -d)
+trap 'rm -rf "$tmpdir"' EXIT
+cp Cargo.lock "$tmpdir/Cargo.lock"
+(cd "$tmpdir" && cargo audit --file "$tmpdir/Cargo.lock" --no-fetch)
 ```
-- **CRITICAL UNTRUSTED-REPO TRAP:** Never run bare `cargo audit` on an untrusted PR or repository! Without `--file Cargo.lock`, `cargo audit` can invoke Cargo resolution/update (`cargo update`), mutating state or executing unexpected resolution steps. Always pass `--file Cargo.lock`.
-- For deterministic offline `V0` CI, pair `--file Cargo.lock` with `--no-fetch` and a pinned RustSec advisory-DB snapshot (`--db <path>`). Treat live advisory-DB fetches as `V1` time-varying scans.
+- **CRITICAL UNTRUSTED-REPO TRAP:** Never run bare `cargo audit` inside an untrusted PR or repository! Without `--file`, `cargo audit` can invoke Cargo resolution/update (`cargo update`), and running inside the untrusted tree risks reading untrusted `.cargo/config.toml` or workspace manifests. Copy `Cargo.lock` into an **isolated temporary directory** first and pass `--file "$tmpdir/Cargo.lock"`.
+- For deterministic offline `V0` CI, pair `--file <tmp>/Cargo.lock` with `--no-fetch` and a pinned RustSec advisory-DB snapshot (`--db <path>`). Treat live advisory-DB fetches as `V1` time-varying scans.
 
 ### `cargo-deny` (`v0.22.3`)
 ```bash
@@ -76,13 +80,19 @@ cargo semver-checks check-release
   - `released`: run `cargo-semver-checks` on every public library crate PR. Pair with `#[non_exhaustive]` on evolving public enums and structs (anti-Hyrum defense).
 - **Known static ceiling:** `cargo-semver-checks` proves source-plane API compatibility via `rustdoc` JSON, but cannot catch pure behavioral breaking changes, runtime protocol changes, or subtle MSRV/macro expansions -- pair with integration tests.
 
+### Workspace Hygiene, Monorepo Splits & Nested Cargo
+- **`cargo-hakari` in a symlinked temp mirror:** Never run `cargo hakari` directly inside an active build tree where mutating `Cargo.lock` mtimes races concurrent Cargo builds; execute it inside a **symlinked temporary mirror** and apply verified diffs atomically.
+- **`xtask` invocation:** Invoke workspace automation via `cargo run --bin xtask` rather than `-p xtask` to avoid package-name ambiguity and unnecessary feature resolution.
+- **Nested Cargo (`child_cargo_guard`) & `sccache`:** Before spawning nested `cargo` subprocesses from tests or `xtask`, strip the **`23` inherited `CARGO_*` environment variables** (via a `child_cargo_guard` helper) to prevent full dependency rebuild cascades (e.g., `ring`). Relativize C/C++ `OUT_DIR` paths in build scripts (e.g., `libduckdb-sys`) so `sccache` hits reliably across worktrees.
+- **Split uncached `cargo check` from JS `turbo typecheck`:** In Rust + JS/TS monorepos, keep `cargo check` separate from JS `turbo typecheck` tasks lacking a shared `CARGO_TARGET_DIR` so JS-only worktrees do not trigger cold-compile storms and severe host load spikes.
+
 ## 4. Quick-Reference Tool & Mode Matrix
 
 | Tool | Defect Class | Mode | Critical Gotcha |
 | :--- | :--- | :---: | :--- |
-| `cargo clippy` | Panics, async lock holds, large futures, unsafe docs | `V0` | Never blanket-deny `pedantic`/`nursery`; prefer `#[expect]` |
+| `cargo clippy` | Panics, async lock holds, large futures, unsafe docs, OS leaks | `V0` | Never blanket-deny `pedantic`/`nursery`; prefer `#[expect]`; run `--target x86_64-pc-windows-gnu` on Linux |
 | `cargo fmt --check` | Formatting drift | `V0` | Avoid nightly-only `rustfmt.toml` options in stable CI |
-| `cargo audit --file Cargo.lock` | Known RustSec advisories / yanked crates | `V0` (`--no-fetch`) / `V1` | Bare `cargo audit` can run `cargo update` on untrusted repos |
+| `cargo audit --file <tmp>/Cargo.lock` | Known RustSec advisories / yanked crates | `V0` (`--no-fetch`) / `V1` | Copy untrusted `Cargo.lock` to an isolated temp dir first; bare `cargo audit` can run `cargo update` |
 | `cargo deny` | Licenses, duplicate majors, banned crates/sources | `V0` (`--offline`) | Pin `targets = [...]` and explicit license `allow` list |
 | `cargo vet` | Unaudited third-party crate diffs (0-day supply chain) | `V0` | Needs initial exemptions + trusted org audit imports |
 | `cargo machete` / `udeps` | Unused `Cargo.toml` deps | `V0` | `machete` is heuristic; `udeps` needs nightly compile |

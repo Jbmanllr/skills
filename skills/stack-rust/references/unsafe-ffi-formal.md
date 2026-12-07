@@ -35,10 +35,10 @@ Load this slot in a dedicated fresh-context slice ONLY when the task designs, mo
 MIRIFLAGS="-Zmiri-tree-borrows -Zmiri-strict-provenance -Zmiri-symbolic-alignment-check" \
   cargo +nightly miri test
 ```
-- **Prefer Tree Borrows (`-Zmiri-tree-borrows`):** Cuts false UB rejections by `-54%` vs Stacked Borrows (PLDI '25) while catching invalid pointer provenance, aliasing violations, uninitialized reads, misalignment, memory leaks, and C++20 weak-memory data races.
+- **Stacked Borrows default vs. Tree Borrows (`-Zmiri-tree-borrows`):** **Stacked Borrows remains Miri's default** aliasing model; audit Stacked-only rejections first to confirm whether code relies on a legitimate Tree Borrows relaxation versus real aliasing UB, then prefer `-Zmiri-tree-borrows` (cuts false UB rejections by `-54%` vs Stacked Borrows, PLDI '25) while catching invalid pointer provenance, aliasing violations, uninitialized reads, misalignment, memory leaks, and C++20 weak-memory data races.
 - **Miri isolation & FFI blind spot:**
   - Miri runs in deterministic isolation (blocking host FS/clock unless `-Zmiri-disable-isolation` is explicitly set) and **cannot interpret arbitrary C FFI calls**.
-  - **Floor-guard `#[cfg_attr(miri, ignore)]`:** Audit every ignored test on PR diffs so authors do not silence real `unsafe` UB by tagging tests Miri-ignored. Cover C-FFI integration paths with nightly `-Z sanitizer=address,leak` or C-side ASan/UBSan harnesses instead.
+  - **Floor-guard `#[cfg_attr(miri, ignore)]`:** Wire `#[cfg_attr(miri, ignore)]` counts to `harness-gating`'s `scripts/floor-guard.mjs` if installed; otherwise audit every added `#[cfg_attr(miri, ignore)]` on PR diffs directly so authors do not silence real `unsafe` UB. Cover C-FFI integration paths with nightly `-Z sanitizer=address,leak` or C-side ASan/UBSan harnesses instead.
 
 ## 4. Kani Bounded Model Checking (`v0.68+`, `Apache-2.0 OR MIT`)
 

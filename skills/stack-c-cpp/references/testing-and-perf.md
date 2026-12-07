@@ -4,30 +4,40 @@ Verify C/C++ code through partitioned sanitizer builds, modern coverage-guided f
 
 ## 1. Partitioned Sanitizer Matrix (Mandatory Build Splits)
 
-Sanitizers cannot all be linked into one binary (`ASan`, `TSan`, and `MSan` conflict). Define dedicated presets in `CMakePresets.json`:
+Sanitizers have strict link and platform incompatibilities; define dedicated presets in `CMakePresets.json`:
 
-### Build 1 -- `ASan` + `LSan` + `UBSan` (Fast Combined PR Gate)
+| Sanitizer | Combines With | Hard Platform & Build Constraints |
+| :--- | :--- | :--- |
+| **`ASan`** (`-fsanitize=address`) | `UBSan`, `LSan` (Linux) | Mutually exclusive with `TSan` and `MSan`; keep `llvm-symbolizer` on `PATH` for symbolized traces |
+| **`UBSan`** (`-fsanitize=undefined`) | Any (`ASan`, `TSan`, `MSan`, `HWASan`) | Always pass `-fno-sanitize-recover=all` and `UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"` |
+| **`LSan`** (`detect_leaks=1` / `-fsanitize=leak`) | `ASan`, `UBSan` | **Linux-only** (unsupported on macOS Apple Clang; incompatible with `TSan` and `MSan`). On macOS use `leaks --atExit` or Instruments |
+| **`TSan`** (`-fsanitize=thread`) | `UBSan` | Mutually exclusive with `ASan`, `MSan`, and `LSan` |
+| **`MSan`** (`-fsanitize=memory`) | `UBSan` | **Clang-only** (not GCC), Linux x86_64/arm64; requires `-O1`/`-O2`, `-fno-omit-frame-pointer`, and full-closure instrumented `libc++`/`.so` deps |
+
+### Build 1 -- `ASan` (+ Linux `LSan`) + `UBSan` (Fast Combined PR Gate)
 ```bash
 CXXFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -O1"
-ASAN_OPTIONS="detect_leaks=1:abort_on_error=1:strict_string_checks=1" \
-UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
-  ctest --preset asan-ubsan --no-tests=error --output-on-failure
+ASAN_OPTS="halt_on_error=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1"
+[ "$(uname -s)" = "Linux" ] && ASAN_OPTS="detect_leaks=1:${ASAN_OPTS}"
+ASAN_OPTIONS="$ASAN_OPTS" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
+  ctest --preset asan-ubsan --no-tests=error --stop-on-failure --output-on-failure -j <N> --timeout 120
 ```
-- **CRITICAL UBSAN EXIT-0 TRAP:** Always compile with **`-fno-sanitize-recover=all`** (and `halt_on_error=1`). Without it, UBSan logs UB to stderr and **exits `0`**, silently passing CI!
-- Catches heap/stack/global buffer overflows, use-after-free, double-free, unreachable leaks (`LSan`), signed overflow, null/misaligned derefs, invalid shifts, and vptr/enum UB with `0%` FP on triggered paths.
+- **CRITICAL UBSAN EXIT-0 TRAP (Canonical Rule):** Always compile with **`-fno-sanitize-recover=all`** and set `UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"`. Without `-fno-sanitize-recover=all`, UBSan prints UB to stderr and **exits `0`**, silently passing CI!
+- **CRITICAL macOS & `abort_on_error` PORTABILITY TRAP:** Never set `ASAN_OPTIONS="detect_leaks=1:abort_on_error=1"` unconditionally: `detect_leaks=1` is unsupported on macOS Apple Clang (and causes Apple Silicon Homebrew FPs), while `abort_on_error=1` raises `SIGABRT` (exit `134`) instead of a clean sanitizer exit. Guard `detect_leaks=1` strictly to Linux (use `leaks --atExit` or Instruments on macOS), default to **`halt_on_error=1`**, enable `check_initialization_order=1:strict_init_order=1` to catch static initialization-order fiasco, and keep `llvm-symbolizer` on `PATH`.
+- Catches heap/stack/global buffer overflows, use-after-free, double-free, Linux unreachable leaks (`LSan`), signed overflow, null/misaligned derefs, invalid shifts, and vptr/enum UB with `0%` FP on triggered paths.
 
 ### Build 2 -- `TSan` (Separate Concurrent Build)
 ```bash
 CXXFLAGS="-fsanitize=thread -fno-omit-frame-pointer -g -O1"
 TSAN_OPTIONS="halt_on_error=1" \
-  ctest --preset tsan --no-tests=error --output-on-failure
+  ctest --preset tsan --no-tests=error --stop-on-failure --output-on-failure -j <N> --timeout 180
 ```
 - Detects unsynchronized data races and lock-order inversions (`0%` FP on standard synchronization).
-- Pair with randomized execution (`--gtest_shuffle --gtest_repeat=5` / Catch2 `--order rand`).
+- Pair with randomized execution (`--gtest_shuffle --gtest_random_seed=<seed> --gtest_repeat=5` / Catch2 `--order rand --rng-seed <seed|time>`).
 - **Dynamic coverage limit:** TSan checks only executed interleavings and running on `x86-TSO` never proves `ARM64`/`RVWMO` weak-memory safety (see [unsafe-ffi-formal.md](unsafe-ffi-formal.md)). Custom futex/inline-asm primitives require TSan annotations.
 
-### Build 3 -- `MSan` (Full-Closure Caveat) & `Valgrind Memcheck` Fallback
-- **MSan (`-fsanitize=memory -fsanitize-memory-track-origins=2`, Clang Linux x86_64/arm64):** Detects reads of uninitialized memory driving branches/syscalls with `0%` FP **ONLY when the entire dependency closure -- including `libc++` and every linked `.so` -- is MSan-instrumented!** Any uninstrumented library (`libstdc++`, `zlib`, `openssl`) triggers massive false positives.
+### Build 3 -- `MSan` (Clang-Only, Full-Closure Caveat) & `Valgrind Memcheck` Fallback
+- **MSan (`-fsanitize=memory -fsanitize-memory-track-origins=2 -fno-omit-frame-pointer -g -O1` or `-O2`, Clang Linux x86_64/arm64 only):** Detects reads of uninitialized memory driving branches/syscalls with `0%` FP **ONLY when the entire dependency closure -- including `libc++` and every linked `.so` -- is MSan-instrumented!** Any uninstrumented library (`libstdc++`, `zlib`, `openssl`) triggers massive false positives.
 - **Fallback when full-closure rebuild is impractical:** Run **`Valgrind Memcheck`** (`v3.28.0`, Linux CLI-only, zero recompilation):
   ```bash
   valgrind --error-exitcode=1 --leak-check=full --track-origins=yes ./build/tests
@@ -37,11 +47,12 @@ TSAN_OPTIONS="halt_on_error=1" \
 ### Build 4 -- `HWASan` (ARM64 / Android Low-RAM Targets)
 - On AArch64 TBI/MTE hardware, `-fsanitize=hwaddress` detects spatial/temporal memory bugs at `~10--35%` RAM overhead (vs `200--300%` for ASan), preventing OOM on memory-constrained targets.
 
-## 2. Modern Fuzzing (`FuzzTest` + `Centipede` & `LibAFL`)
+## 2. Modern Fuzzing (`FuzzTest` + `Centipede`, `libFuzzer` & `LibAFL`)
 
-- **`google/fuzztest` + `Centipede` (`Apache-2.0`):** Preferred for new C++ repositories (`FUZZ_TEST` typed property domains integrated with GoogleTest + out-of-process `Centipede` scaling). Supersedes maintenance-mode `libFuzzer` (`-fsanitize=fuzzer`), which stalls on magic headers without dictionaries.
+- **`google/fuzztest` + `Centipede` (`Apache-2.0`, C++17+ only):** Preferred for C++17+ repositories (`FUZZ_TEST` typed property domains integrated with GoogleTest + out-of-process `Centipede` scaling). Run deterministic **`WithSeeds(...)`** replay inside PR unit suites and bounded **`--fuzz_for=<duration>`** campaigns in scheduled CI.
+- **Pure C & `libFuzzer` targets (`LLVMFuzzerTestOneInput`):** Because `FuzzTest` requires C++17+, pure C libraries (and existing fuzz harnesses) use standalone `LLVMFuzzerTestOneInput(const uint8_t *data, size_t size)` drivers linked with `libFuzzer` (`-fsanitize=fuzzer,address,undefined`), `LibAFL`, or `Centipede`. For `libFuzzer`, structure inputs with `FuzzedDataProvider` (C++), pass `-dict=<tokens.dict>` for magic headers, bound runs with `-max_total_time=<sec>` or `-runs=<N>`, and minimize corpora with `-merge=1`.
 - **`LibAFL` (`Apache-2.0 OR MIT`):** Preferred permissive fuzzer engine when avoiding **`AFL++ v5`'s `AGPL-3.0-or-later`** core (`v5.00c+`; note `afl-compiler-rt` linked into targets remains `Apache-2.0`, so instrumented binaries are not copyleft-tainted, while `afl-fuzz` itself is AGPL).
-- **CI hygiene:** Run bounded fuzz time in scheduled CI (never unbounded interactive fuzz loops) and commit minimized crash inputs as permanent deterministic `V0` regression tests. Always run fuzz targets with `ASan` + `UBSan` (`-fno-sanitize-recover=all`).
+- **DoS oracle bounds & CI hygiene:** Crash-only fuzzing misses algorithmic DoS bugs (e.g., quadratic parsing or unbounded recursion like `Cap'n Proto CVE-2015-2313`); assert explicit CPU-step, memory-allocation, and nesting-depth bounds inside fuzz harnesses. Commit minimized crash inputs as permanent deterministic `V0` regression tests and run fuzz targets with `ASan` + `UBSan` (`-fno-sanitize-recover=all`).
 
 ## 3. Diff-Targeted LLVM IR Mutation Testing (`Mull` `v0.39.1`, `Apache-2.0`)
 
@@ -50,16 +61,22 @@ TSAN_OPTIONS="halt_on_error=1" \
 mull-runner-23 ./build/unit_tests
 ```
 - Evaluates all LLVM IR mutants inside a single compiled binary (`10--100x` faster than source-level recompile-per-mutant tools).
-- **Strict version coupling:** Match the exact **LLVM/Clang major version** and compile with `-g` debug info. Scope mutations to diff-changed lines/functions via `mull.yml` `gitDiffRef` and coordinate survivor triage with `proof-pruning`'s `references/diff-mutation-audit.md` when installed.
+- **Strict version coupling & diff scoping:** Match the exact **LLVM/Clang major version** and compile with `-g` debug info. Scope mutations to diff-changed lines/functions via `mull.yml` `gitDiffRef` paired with **`gitProjectRoot: .`** (required so Mull resolves diff paths reliably). Coordinate survivor triage with `proof-pruning`'s `references/diff-mutation-audit.md` if installed; otherwise inspect every surviving mutant on changed lines and add a concrete behavioral assertion.
 
-## 4. Runner Hygiene, Profiling & Constant-Time Checks
+## 4. Test Runners, Deterministic Perf & Profiling
 
-- **Test runners & real boundaries:** Run GoogleTest with `--gtest_shuffle` or Catch2 with `--order rand` to expose order-dependent global state; prefer real `tmpfs`/tempdir files and loopback sockets over brittle syscall mocks.
-- **Hardware counters & false sharing (Linux):** Use `perf stat` (instruction/branch counts), `perf record -g` (with `-fno-omit-frame-pointer`), and `perf c2c` (`HITM` cache-line false sharing paired with `pahole` struct layout checks). Note `perf` is `GPL-2.0-only` Linux CLI and watch kernel `v6.15` off-CPU BPF double-counting caveats.
-- **Cross-platform profiling (macOS / Linux / Windows):** Use **`samply`** (`v0.13.1`, `Apache-2.0 OR MIT`) where `perf` and `Valgrind` are unavailable (Apple Silicon). Prefer `flamegraph-rs`/`inferno` (`Apache-2.0 OR MIT`) over `CDDL-1.0` Perl FlameGraph scripts.
-- **Constant-time crypto:** Gate secret-dependent branches/table lookups deterministically in CI with `ctgrind` (`Valgrind` taint) and run **`dudect`** (`MIT`, Welch's t-test `|t| > 4.5`) only on **bare-metal pinned CPU cores** (never noisy shared CI VMs; see [unsafe-ffi-formal.md](unsafe-ffi-formal.md)).
+- **CTest fail-fast, resume & timeouts:** Register individual cases with `gtest_discover_tests` (rather than one coarse `add_test`) so CTest granularity works cleanly. Run `ctest --no-tests=error --output-on-failure --stop-on-failure -j <N> --timeout <sec>` (portable across platforms vs GNU `timeout`), use `--schedule-random` to flush ordering dependencies, and run **`ctest --rerun-failed --output-on-failure --stop-on-failure`** for Stage 1 post-fix resume (delegate adaptive resume policy to `harness-gating`'s `references/adaptive-execution-and-resume.md` if installed; otherwise rerun failed tests first before the full preset).
+- **GoogleTest & Catch2 flags:**
+  - **GoogleTest:** Pair `--gtest_shuffle` with `--gtest_random_seed=<seed>` for deterministic replay and `--gtest_fail_fast` for quick local iteration.
+  - **Catch2:** Pair `--order rand` with `--rng-seed <seed|time>`, use `-x 1` / `--abort` for fail-fast, and enable **`--warn NoAssertions`** as a zero-assertion TOGA guard rejecting vacuous tests.
+  - Prefer real `tmpfs`/tempdir files and loopback sockets over brittle syscall mocks.
+- **Microbenchmarks & Mytkowicz measurement bias:**
+  - Use **Google Benchmark** (`benchmark::DoNotOptimize`, `benchmark::ClobberMemory`, `--benchmark_repetitions=10`, and `compare.py` Mann–Whitney U significance tests) or **Catch2 `BENCHMARK`** for structured microbenchmarks.
+  - **Mytkowicz (ASPLOS '09) bias & shared-CI gate rule:** Link order and environment-variable size alone can shift wall-clock timing by `> 10%`. Gate shared multi-tenant CI strictly on deterministic instruction/cache counters (`perf stat -e instructions,cache-misses` or `valgrind --tool=callgrind`) or dedicated pinned bare-metal hosts -- never fail PRs on noisy shared-VM wall-clock latency.
+- **Hardware counters & cross-platform profiling:** On Linux, use `perf stat`, `perf record -g` (with `-fno-omit-frame-pointer`), and `perf c2c` (`HITM` cache-line false sharing paired with `pahole` struct layout checks; note `perf` is `GPL-2.0-only` Linux CLI and watch kernel `v6.15` off-CPU BPF double-counting caveats). Where `perf`/`Valgrind` are unavailable (macOS Apple Silicon, Windows), use **`samply`** (`v0.13.1`, `Apache-2.0 OR MIT`) and prefer `flamegraph-rs`/`inferno` (`Apache-2.0 OR MIT`) over `CDDL-1.0` Perl FlameGraph scripts.
+- **Constant-time crypto:** Follow the canonical `ctgrind` (`V0`) and pinned bare-metal `dudect` protocol in [unsafe-ffi-formal.md](unsafe-ffi-formal.md).
 
 ## 5. Cross-Skill Handoffs
 
-- **Harness isolation & counted-work registers:** Load `harness-gating`'s `references/counted-work-and-load.md` and `harness-gating`'s `references/tiered-ci-and-economics.md` if installed.
-- **Spec-blind oracle authoring:** Load `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` if installed.
+- **Harness isolation, CI economics & Stage 1 resume:** Load `harness-gating`'s `references/counted-work-and-load.md`, its `references/tiered-ci-and-economics.md`, and its `references/adaptive-execution-and-resume.md` if installed; otherwise enforce local CTest `--rerun-failed --stop-on-failure --timeout`, instruction-count perf gates, and explicit concurrency caps directly.
+- **Spec-blind oracle authoring:** Load `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` if installed; otherwise derive behavioral oracles from public contracts and real `tmpfs`/loopback boundaries.

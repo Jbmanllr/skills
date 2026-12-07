@@ -14,13 +14,15 @@ import {
 import { hostname, tmpdir } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import test from "node:test";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const FLOOR_GUARD = resolve(REPO_ROOT, "skills/harness-gating/scripts/floor-guard.mjs");
 const HARNESS_GATE = resolve(REPO_ROOT, "skills/harness-gating/scripts/harness-gate.mjs");
 const GATE_PROBE = resolve(REPO_ROOT, "skills/harness-gating/scripts/gate-probe.mjs");
 const GATE_RESUME = resolve(REPO_ROOT, "skills/harness-gating/scripts/gate-resume.mjs");
+const HARNESS_GATE_URL = pathToFileURL(HARNESS_GATE).href;
+const GATE_RESUME_URL = pathToFileURL(GATE_RESUME).href;
 
 function withTempDir(prefix, fn) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -630,7 +632,7 @@ test("skipped case", { skip: true }, () => {});
       "--log-dir",
       logDir,
       "--cmd",
-      `"${process.execPath}" --test --test-isolation=none --test-name-pattern=^__never_matches__$ "${sampleTest}"`,
+      `"${process.execPath}" --test-name-pattern=^__never_matches__$ "${sampleTest}"`,
       "--format",
       "json",
     ]);
@@ -1903,7 +1905,7 @@ setTimeout(() => {}, 30_000);
 });
 
 test("parseMacVmStat parses Apple Silicon 16KB and Intel 4KB vm_stat outputs accurately", async () => {
-  const { parseMacVmStat } = await import(HARNESS_GATE);
+  const { parseMacVmStat } = await import(HARNESS_GATE_URL);
 
   const armSample = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
 Pages free:                                    16384.
@@ -1939,7 +1941,7 @@ Swapouts:                                          7.
 });
 
 test("parseLinuxCgroup handles cgroup v2 quotas, ancestor memory.high, inactive_file, PSI, and non-v2/no-PSI fallbacks", async () => {
-  const { parseLinuxCgroup } = await import(HARNESS_GATE);
+  const { parseLinuxCgroup } = await import(HARNESS_GATE_URL);
 
   const GiB = 1024 ** 3;
   const v2 = parseLinuxCgroup({
@@ -1986,7 +1988,7 @@ test("parseLinuxCgroup handles cgroup v2 quotas, ancestor memory.high, inactive_
 });
 
 test("computeWorkers implements REF-11 2c/7GiB ts-build W=2, 7 profiles, hysteresis, anti-starvation, and hard refusals (CAP-15v2)", async () => {
-  const { computeWorkers } = await import(HARNESS_GATE);
+  const { computeWorkers } = await import(HARNESS_GATE_URL);
 
   // 1. REF-11 critical proof: 2c / 7 GiB CI runner with ts-build MUST return W=2, NOT W=1!
   const ci2c = computeWorkers(
@@ -2179,7 +2181,7 @@ test("harness-gate --probe and --workers-for CLI work end-to-end with fast defau
 });
 
 test("evaluatePreflight validates disk, critical pressure, FD soft limit warning, narrowing env vars, bins, dirty tree, and hooks (CAP-40)", async () => {
-  const { evaluatePreflight } = await import(HARNESS_GATE);
+  const { evaluatePreflight } = await import(HARNESS_GATE_URL);
 
   const healthyProbe = {
     platform: "darwin",
@@ -2339,7 +2341,7 @@ test("harness-gate --preflight CLI checks narrowing env vars, --require-bins, --
 });
 
 test("buildStage1Plan generates safe failed-first commands for all 7 runners (REF-13)", async () => {
-  const { buildStage1Plan } = await import(HARNESS_GATE);
+  const { buildStage1Plan } = await import(HARNESS_GATE_URL);
 
   // 1a. Vitest >= 5.1 with cache -> native --last-failed --bail=1
   const vitestNative = buildStage1Plan({
@@ -2467,7 +2469,7 @@ test("buildStage1Plan generates safe failed-first commands for all 7 runners (RE
 });
 
 test("buildStage1Plan and JUnit round-trip fix nextest comma escape, xcodebuild ::/empty testId, pytest/jest classname without file, Playwright passed cache, pytestCachePresent, and --runner validation (HIGH #4, LOW #13)", async () => {
-  const { buildStage1Plan } = await import(HARNESS_GATE);
+  const { buildStage1Plan } = await import(HARNESS_GATE_URL);
 
   // 4(a) nextest escapes commas alongside backslashes and closing parens
   const nextestComma = buildStage1Plan({
@@ -2642,7 +2644,7 @@ test("buildStage1Plan and JUnit round-trip fix nextest comma escape, xcodebuild 
 });
 
 test("computeWorkingTreeDigest hashes working-tree bytes + global invalidation files + fail-open, and canReuseStep enforces all 6 invariants (REF-14)", async () => {
-  const { computeWorkingTreeDigest, canReuseStep } = await import(HARNESS_GATE);
+  const { computeWorkingTreeDigest, canReuseStep } = await import(HARNESS_GATE_URL);
 
   withTempDir("hg-digest-", (dir) => {
     initGitRepo(dir);
@@ -2917,7 +2919,7 @@ process.exit(1);
 });
 
 test("computeWorkingTreeDigest respects .gitignore/build dirs, hashes symlinked .env.local safely, and preserves exec -> --resume-plan reuse parity (HIGH #2)", async () => {
-  const { computeWorkingTreeDigest } = await import(HARNESS_GATE);
+  const { computeWorkingTreeDigest } = await import(HARNESS_GATE_URL);
 
   // 1. Git repo: .gitignore directories skipped, symlinked .env.local hashed into globalFilesIncluded, dir symlink cycle safe
   withTempDir("hg-digest-gitignore-", (dir) => {
@@ -3100,7 +3102,7 @@ test("computeWorkingTreeDigest respects .gitignore/build dirs, hashes symlinked 
 });
 
 test("evaluateFailFast implements 3-regime policy (preflight, local, ci circuit breaker) while preserving green records (CAP-40)", async () => {
-  const { evaluateFailFast } = await import(HARNESS_GATE);
+  const { evaluateFailFast } = await import(HARNESS_GATE_URL);
 
   // 1. Preflight regime
   assert.deepEqual(
@@ -3184,7 +3186,7 @@ test("evaluateFailFast implements 3-regime policy (preflight, local, ci circuit 
 });
 
 test("computeLptShards balances descending onto lowest-load shards, defaults unknown to p75/1.0, and enforces break-even gate (CAP-42)", async () => {
-  const { computeLptShards } = await import(HARNESS_GATE);
+  const { computeLptShards } = await import(HARNESS_GATE_URL);
 
   // 1. Unknown durations default to p75 of known durations ([2, 4, 6, 8] -> p75 = 6)
   const balanced = computeLptShards({
@@ -3228,7 +3230,7 @@ test("computeLptShards balances descending onto lowest-load shards, defaults unk
 });
 
 test("updateDurationEwma clamps outliers, prunes stale keys on fullRun and >=3 partial misses, and skips poisoned runs (TF-11)", async () => {
-  const { updateDurationEwma } = await import(HARNESS_GATE);
+  const { updateDurationEwma } = await import(HARNESS_GATE_URL);
 
   // 1. Clamped EWMA + fullRun stale key pruning
   const res1 = updateDurationEwma({
@@ -3301,7 +3303,7 @@ test("updateDurationEwma clamps outliers, prunes stale keys on fullRun and >=3 p
 });
 
 test("verifyShardCompleteness verifies exact planned==union(junits), catches gaps/dups/extras/corrupt XML without ReDoS, and works via CLI", async () => {
-  const { verifyShardCompleteness } = await import(HARNESS_GATE);
+  const { verifyShardCompleteness } = await import(HARNESS_GATE_URL);
 
   withTempDir("hg-shards-", (dir) => {
     const j1 = join(dir, "shard1.xml");
@@ -3428,7 +3430,7 @@ test("verifyShardCompleteness verifies exact planned==union(junits), catches gap
 });
 
 test("JUnit parser ignores CDATA/system-out/comments, unescapes XML entities, and excludes skipped cases from shard completeness and EWMA (HIGH #3)", async () => {
-  const { verifyShardCompleteness } = await import(HARNESS_GATE);
+  const { verifyShardCompleteness } = await import(HARNESS_GATE_URL);
 
   withTempDir("hg-junit-adv-", (dir) => {
     // 1. All-skipped testcase MUST fail shard completeness (notRun)
@@ -3592,7 +3594,7 @@ test("CLI rejects empty/non-numeric args and 32-bit setTimeout overflows with ex
 });
 
 test("computeLptShards preserves known 0.000s durations without inflating to p75 (MEDIUM #6)", async () => {
-  const { computeLptShards } = await import(HARNESS_GATE);
+  const { computeLptShards } = await import(HARNESS_GATE_URL);
 
   const durations = { t_slow: 10 };
   const tests = ["t_slow"];
@@ -3621,7 +3623,7 @@ test("computeLptShards preserves known 0.000s durations without inflating to p75
 });
 
 test("updateDurationEwma preserves untouched tests across partial runs without activeTests (MEDIUM #7)", async () => {
-  const { updateDurationEwma } = await import(HARNESS_GATE);
+  const { updateDurationEwma } = await import(HARNESS_GATE_URL);
 
   let state = {
     durations: { t1: 5, t2: 10, t3: 15 },
@@ -3714,7 +3716,7 @@ test("preflight --check-clean fails closed in non-git dirs, invalid --repo / unt
 });
 
 test("computeWorkers reports memory_headroom_single_worker, parseLinuxCgroup rejects empty memoryCurrent and walks cgroup root, and canReuseStep rejects ttl<=0 & future clock skew (LOW #10, #11, #12)", async () => {
-  const { computeWorkers, parseLinuxCgroup, readLinuxCgroupTree, canReuseStep } = await import(HARNESS_GATE);
+  const { computeWorkers, parseLinuxCgroup, readLinuxCgroupTree, canReuseStep } = await import(HARNESS_GATE_URL);
 
   // LOW #10: memory_headroom_single_worker fires when mAvailGb < 2 * ramWGb
   const lowHeadroom = computeWorkers(
@@ -3858,8 +3860,8 @@ test("gate-probe.mjs and gate-resume.mjs work as standalone CLIs and computeLptS
   assert.equal(regimeData.reason, "max_failures_exceeded");
 
   // 3. computeLptShards indivisible straggler bound: K <= Math.max(1, Math.ceil(totalSec / maxItemSec))
-  const { computeLptShards } = await import(GATE_RESUME);
-  const { computeLptShards: reexportedLpt } = await import(HARNESS_GATE);
+  const { computeLptShards } = await import(GATE_RESUME_URL);
+  const { computeLptShards: reexportedLpt } = await import(HARNESS_GATE_URL);
   assert.equal(computeLptShards, reexportedLpt);
 
   // Giant straggler (100s) + four 5s tests -> total 120s, maxItem 100s -> stragglerCap = ceil(120/100) = 2
@@ -4202,7 +4204,7 @@ test("harness-gate preserves exact 128+sigNum commandExitCode, blocks pass stamp
     return;
   }
 
-  const { signalExitCode } = await import(HARNESS_GATE);
+  const { signalExitCode } = await import(HARNESS_GATE_URL);
   assert.equal(signalExitCode("SIGHUP"), 129);
   assert.equal(signalExitCode("SIGINT"), 130);
   assert.equal(signalExitCode("SIGKILL"), 137);
@@ -4351,7 +4353,7 @@ setTimeout(() => {}, 30_000);
 });
 
 test("parseGoTests handles mixed multi-package [no test files], go test -json terminal leaf events, parent-only subtest guard, and Go Stage 1 RE2/space/slash escaping (P0-04)", async () => {
-  const { parseGoTests, parseExecutedTests, buildStage1Plan } = await import(HARNESS_GATE);
+  const { parseGoTests, parseExecutedTests, buildStage1Plan } = await import(HARNESS_GATE_URL);
 
   // 1. Mixed multi-package verbose run: pkgA has [no test files], pkgB runs 2 tests -> MUST return 2 (not 0)
   const mixedVerbose = [
@@ -4521,7 +4523,7 @@ test("harness-gate auto-mode parses Playwright list/line, JSON, JUnit, and zero-
 });
 
 test("pytest Stage 1 pre-checks non-empty .pytest_cache/v/cache/lastfailed and handles exit 5 (NO_TESTS_COLLECTED) by widening instead of exit 7 (P0-04)", async () => {
-  const { buildStage1Plan, isPytestLastFailedCacheNonEmpty, evaluateStage1Exit } = await import(GATE_RESUME);
+  const { buildStage1Plan, isPytestLastFailedCacheNonEmpty, evaluateStage1Exit } = await import(GATE_RESUME_URL);
 
   withTempDir("hg-pytest-exit5-", (dir) => {
     const cacheDir = join(dir, ".pytest_cache", "v", "cache");
@@ -4591,8 +4593,8 @@ test("pytest Stage 1 pre-checks non-empty .pytest_cache/v/cache/lastfailed and h
 });
 
 test("withGateStateLock serializes concurrent .gate-state.json read-modify-write updates, recovers stale locks, and cleans up on throw", async () => {
-  const { withGateStateLock } = await import(GATE_RESUME);
-  const { withGateStateLock: reexportedLock } = await import(HARNESS_GATE);
+  const { withGateStateLock } = await import(GATE_RESUME_URL);
+  const { withGateStateLock: reexportedLock } = await import(HARNESS_GATE_URL);
   assert.equal(withGateStateLock, reexportedLock);
 
   const dir = mkdtempSync(join(tmpdir(), "hg-state-lock-"));
@@ -5009,7 +5011,7 @@ test("harness-gate --plan --resume honors recorded --stamp-ttl-sec without defau
 });
 
 test("Stage 2 .gate-state.json persists parser/minTests/executedTests and rejects --parser none or raised --min-tests on reuse (P1-2)", async () => {
-  const { canReuseStep, evaluateStepReuse } = await import(GATE_RESUME);
+  const { canReuseStep, evaluateStepReuse } = await import(GATE_RESUME_URL);
 
   const nowMs = Date.parse("2026-12-07T18:00:00Z");
   const goodRec = {

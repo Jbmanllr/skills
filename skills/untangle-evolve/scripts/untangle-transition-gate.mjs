@@ -290,7 +290,7 @@ function parseCli(argv) {
     throw new GateError(2, `Not a git worktree: ${repoDir}`);
   }
   const topLevelRes = runGit(repoDir, ["rev-parse", "--show-toplevel"]);
-  const repoRoot = realpathSync(topLevelRes.stdout.trim());
+  const repoRoot = canonicalRealpath(topLevelRes.stdout.trim());
 
   const patterns = (values["check-legacy-pattern"] ?? []).map((raw) => compilePattern(raw));
 
@@ -1317,8 +1317,28 @@ const MAX_REPORTED_LEGACY_MATCHES = 200;
 const CAT_FILE_BATCH_MAX_BYTES = 32 * 1024 * 1024;
 const CAT_FILE_BATCH_MAX_ITEMS = 500;
 
+function canonicalRealpath(p) {
+  const resolved =
+    typeof realpathSync.native === "function" ? realpathSync.native(p) : realpathSync(p);
+  const stripped = process.platform === "win32" ? resolved.replace(/^\\\\\?\\/, "") : resolved;
+  return process.platform === "win32" && /^[A-Z]:/.test(stripped)
+    ? stripped[0].toLowerCase() + stripped.slice(1)
+    : stripped;
+}
+
 function toRepoRelativePosix(realRepoRoot, candidatePath) {
-  const rel = relative(realRepoRoot, candidatePath);
+  let rel = relative(realRepoRoot, candidatePath);
+  if (
+    process.platform === "win32" &&
+    (!rel || isAbsolute(rel) || rel.startsWith(".."))
+  ) {
+    const rootLower = realRepoRoot.toLowerCase();
+    const candLower = candidatePath.toLowerCase();
+    const prefix = rootLower.endsWith("\\") ? rootLower : `${rootLower}\\`;
+    if (candLower.startsWith(prefix)) {
+      rel = candidatePath.slice(prefix.length);
+    }
+  }
   if (!rel || rel === "." || isAbsolute(rel)) return null;
   const norm = posix.normalize(rel.replaceAll("\\", "/")).replace(/^(?:\.\/)+/, "");
   if (!norm || norm === "." || norm === ".." || norm.startsWith("../")) return null;
@@ -1326,13 +1346,13 @@ function toRepoRelativePosix(realRepoRoot, candidatePath) {
 }
 
 function computeSkipRelPaths(repoDir, filePaths) {
-  const realRepoRoot = realpathSync(repoDir);
+  const realRepoRoot = canonicalRealpath(repoDir);
   const skipRelPaths = new Set();
   for (const filePath of filePaths) {
     if (!filePath) continue;
     if (existsSync(filePath)) {
       try {
-        const realFile = realpathSync(filePath);
+        const realFile = canonicalRealpath(filePath);
         const rel = toRepoRelativePosix(realRepoRoot, realFile);
         if (rel) skipRelPaths.add(rel);
       } catch {
@@ -1342,7 +1362,7 @@ function computeSkipRelPaths(repoDir, filePaths) {
     const parentDir = dirname(filePath);
     if (existsSync(parentDir)) {
       try {
-        const realParent = realpathSync(parentDir);
+        const realParent = canonicalRealpath(parentDir);
         const linkRel = toRepoRelativePosix(realRepoRoot, resolve(realParent, basename(filePath)));
         if (linkRel) skipRelPaths.add(linkRel);
       } catch {

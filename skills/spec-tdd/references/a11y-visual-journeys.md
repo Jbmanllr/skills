@@ -1,47 +1,53 @@
-# Accessibility (WCAG 2.2 AA), Visual Baselines, and User Journeys
+# Cross-Platform Accessibility (WCAG 2.2 AA), Visual Baselines, and User Journeys
 
-Use this reference when designing UI tests covering WCAG 2.2 AA accessibility, keyboard and assistive-technology semantics, RTL/dynamic text scaling, visual regression snapshots, or critical end-to-end user journeys.
+Use this reference when designing automated CI accessibility, visual baseline, and `@J0001` user-journey oracles across Web, iOS, and Android.
 
-## 1. Beyond Automated Accessibility Scanners
+## 1. Three-Way Accessibility Boundary (DRY)
 
-Automated accessibility rule engines catch roughly `30%–57%` of distinct WCAG barriers — a clean automated scan NEVER certifies WCAG 2.2 AA compliance on its own. Pair automated checks with explicit behavioral oracles:
+- **`spec-tdd` (this reference):** Owns cross-platform (Web + iOS/Android) automated CI oracles, keyboard/focus/assistive-tech contracts, dynamic scaling/RTL/locale invariants, visual baseline hygiene, and `@J0001` critical user journeys.
+- **`stack-web-ui`:** Owns Web/CSS/ARIA/Playwright WCAG 2.2 AA rules, browser rendering checks, and web accessibility scanner wiring via `stack-web-ui`'s `references/a11y-rendering.md` (if installed).
+- **`exploratory-qa`:** Owns live post-build unscripted accessibility discovery (unopened overlay states, manual focus-return walkthroughs, reflow probes) via `exploratory-qa`'s `references/telemetry-a11y-security-probes.md` (if installed) before graduating defects into CI specs here.
 
-1. **Keyboard-only traversal and focus management:**
-   - Every interactive control is reachable and activatable via `Tab`, `Shift+Tab`, `Enter`, `Space`, and `Escape` (no mouse-only click handlers on non-interactive elements).
-   - Opening a dialog, drawer, or popover moves focus inside and traps focus while open; pressing `Escape` or dismissing returns focus to the triggering element.
-   - Verify visible focus indicator presence and non-obscured focus (WCAG 2.2 Focus Not Obscured: sticky headers/footers must not hide the focused control).
-2. **Accessible names, roles, and live announcements:**
-   - Assert accessible role and computed accessible name (rather than brittle CSS selectors or internal test IDs alone) for forms, validation errors, icon-only buttons, and status toasts.
-   - Verify form errors bind programmatically to their inputs (`aria-describedby` / `aria-invalid`) and announce via polite/assertive live regions without stealing focus unexpectedly.
-3. **Target size and contrast across themes:**
-   - Run automated WCAG contrast and structure checks across **both light and dark themes** and on interactive overlays (modals, dropdowns, error banners), not just static initial page loads — waiting for layout animations and async data to settle first.
-   - Check WCAG 2.2 minimum target size (`24x24` CSS px) on compact icon controls and mobile touch targets.
-4. **Irreducible human assistive-tech check (`H1`):** Screen-reader ergonomics (VoiceOver, NVDA, JAWS), reading order nuance, and cognitive clarity remain `UNVERIFIED_RUNTIME` until tested with real assistive technology; record that boundary explicitly instead of claiming full conformance from headless runs.
+## 2. Cross-Platform Automated CI Oracles Beyond Scanners
 
-## 2. Dynamic Text Scaling, Viewport Overflow, and RTL / Locale Oracles
+Automated accessibility rule engines detect roughly `30%–57%` of distinct WCAG barriers — `0` automated scanner findings NEVER certifies WCAG 2.2 AA compliance alone. Pair rule scans with behavioral CI oracles across Web and native mobile:
 
-Layout bugs hide at default `1440px` English viewports and break real users under localization or accessibility scaling:
+1. **Keyboard / switch traversal and focus contract:**
+   - Every interactive control is reachable and activatable via keyboard (`Tab`, `Shift+Tab`, `Enter`, `Space`, `Escape`) or platform switch control — no pointer-only handlers on non-interactive elements.
+   - Opening a dialog, sheet, drawer, or popover moves focus inside and traps focus while open; dismissing restores focus to the triggering control (or to the surviving neighbor when the action deletes the trigger).
+   - Verify visible focus indicators remain non-obscured by sticky headers, footers, or floating bars.
+2. **Accessible roles, names, and programmatic errors:**
+   - Assert semantic role and computed accessible name/label (web ARIA or native iOS/Android accessibility labels, traits, and hints) rather than brittle internal selectors or test IDs alone.
+   - Bind form validation errors programmatically to their inputs and announce dynamic status updates cleanly without stealing focus unexpectedly.
+3. **Interactive states, themes, and target sizes:**
+   - Run contrast and structure checks across **both light and dark themes** and across interactive states (open overlays, validation errors, empty/loading views) after animations and async data settle — never only on static initial loads.
+   - Enforce minimum touch/pointer target sizes (`>= 24x24` CSS px on web; platform touch minimums on iOS/Android) on compact controls.
+4. **Irreducible human assistive-tech check (`H1`):** Real screen-reader ergonomics (VoiceOver, TalkBack, NVDA, JAWS), reading-order nuance, and cognitive clarity remain `UNVERIFIED_RUNTIME` until verified with real assistive technology; record that boundary explicitly instead of claiming full conformance from headless runs.
 
-- **No horizontal overflow at mobile & zoomed viewports:** Assert `scrollWidth <= clientWidth` across narrow viewports (`320px`/`375px`), desktop (`1024x768`), and `200%` text zoom / Dynamic Type large categories.
-- **RTL mirroring and locale isolation:** Run an explicit right-to-left (`dir="rtl"`, Arabic/Hebrew) test plan without leaking default `en`/`US` locale overrides into the RTL runner configuration. Verify logical spacing, directional icons, and bidirectional number/currency formatting.
-- **Deterministic locale and timezone:** Pin browser viewport, locale, timezone (`UTC`), and reduced-motion preference in test setup so assertions never drift across developer laptops and CI runners.
+## 3. Dynamic Text Scaling, Viewport Overflow, and RTL / Locale Oracles
 
-## 3. Visual Regression Baseline Hygiene
+Layout defects hide at default desktop English viewports and break under localization or accessibility scaling:
 
-Visual snapshots catch CSS regressions that DOM queries miss, but undisciplined screenshots create constant churn:
+- **No horizontal overflow or clipping under scaling:** Assert zero unintended horizontal overflow (`scrollWidth <= clientWidth` on web; zero clipped controls on native) across narrow mobile viewports (`320px`/`375px`), desktop (`1024x768`), `200%` text zoom / `400%` reflow, and iOS Dynamic Type / Android large font scales.
+- **RTL mirroring and locale isolation:** Run an explicit right-to-left (`dir="rtl"`, Arabic/Hebrew) plan without leaking default `en`/`US` locale overrides into the RTL runner. Verify logical spacing, directional icons, and bidirectional number/currency formatting.
+- **Deterministic locale and timezone:** Pin viewport, locale, timezone (`UTC`), and reduced-motion preferences in test setup so assertions never drift across laptops and CI runners.
 
-- **Render baselines in a pinned environment:** Generate and compare PNG baselines inside the same container/OS font stack used in CI to eliminate subpixel font-antialiasing diffs across macOS and Linux.
-- **Stabilize before capture:** Wait for fonts, images, and settled layout state (`prefers-reduced-motion: reduce`), and mask strictly volatile regions (live timestamps, random IDs) rather than raising global pixel-diff tolerances until real regressions slip through.
-- **Scope snapshots tightly:** Snapshot stable component states and critical full-page breakpoints rather than hundreds of redundant intermediate frames.
+## 4. Visual Regression Baseline Hygiene
 
-## 4. Critical User Journeys (`@J0001` Tagging)
+Visual snapshots catch rendering regressions that semantic queries miss, but undisciplined captures create churn:
 
-Tag each end-to-end journey guarding a core user capability with a stable identifier (for example `@J0001`–`@J0099`) so test selection, coverage audits, and failure triage map directly to user-visible flows:
+- **Render baselines in a pinned environment:** Generate and compare PNG baselines inside the same container/OS font and simulator runtime used in CI to eliminate subpixel antialiasing diffs across hosts.
+- **Stabilize before capture:** Wait for fonts, images, and settled layout state (`prefers-reduced-motion: reduce`), and mask strictly volatile regions (live timestamps, random IDs) rather than loosening global pixel-diff tolerances.
+- **Scope snapshots tightly:** Snapshot stable component states and critical breakpoints rather than hundreds of redundant intermediate frames.
 
-- Each journey crosses the **real rendered boundary** (real routing, auth session, persistence, and error recovery), testing non-sitemap/authenticated routes alongside public pages.
-- One journey asserts the end-to-end outcome and visible state transitions; keep exhaustive edge-case permutations in faster unit/integration specs.
+## 5. Critical User Journeys (`@J0001` Tagging)
 
-## 5. Stack Delegation and Fallback
+Tag each end-to-end journey guarding a core user capability with a stable identifier (e.g. `@J0001`–`@J0099`) so selection, coverage audits, and failure triage map directly to user-visible flows:
 
-- For framework rendering, real-browser component testing, and accessibility tooling specifics, load `stack-web-ui`'s `references/a11y-rendering.md` and `harness-gating`'s `references/real-browser-harnesses.md` if installed.
-- *Standalone fallback:* run UI tests in a real browser engine (avoiding synthetic DOM shims for layout, focus, or sanitization checks) and pair automated WCAG scans with explicit keyboard-focus and RTL assertions.
+- Cross the **real rendered boundary** (real routing, auth session, persistence, and error recovery), testing authenticated/non-sitemap routes alongside public screens.
+- Assert the end-to-end outcome and visible state transitions per journey; keep exhaustive edge-case permutations in faster unit/integration specs.
+
+## 6. Delegation and Standalone Fallback
+
+- For Web/CSS/ARIA/Playwright WCAG 2.2 AA rules and rendering specifics load `stack-web-ui`'s `references/a11y-rendering.md`, for real-browser harnesses load `harness-gating`'s `references/real-browser-harnesses.md`, and for live post-build unscripted probes load `exploratory-qa`'s `references/telemetry-a11y-security-probes.md` if installed.
+- *Standalone fallback:* execute UI tests in a real browser engine or native simulator (avoiding synthetic DOM shims for layout, focus, or sanitization), pair automated accessibility rule scans with explicit keyboard/focus and scaling/RTL assertions, and record real screen-reader verification as `UNVERIFIED_RUNTIME`.

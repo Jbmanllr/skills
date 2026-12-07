@@ -1,24 +1,24 @@
 # Security, Non-Superuser RLS, and Authorization Matrix Oracles
 
-Use this reference when designing tests for multi-tenant isolation, role-based or attribute-based authorization (RBAC/ABAC), transport TLS verification, server-function entry points, or security-sensitive test fixtures.
+Use this reference when designing deterministic automated CI specs for multi-tenant isolation, role- or attribute-based authorization (RBAC/ABAC), negative TLS verification, server-function entry points, or security-sensitive fixtures. Automated CI security specs live here; live unscripted runtime probes live in `exploratory-qa`'s `references/telemetry-a11y-security-probes.md` if installed (otherwise verify live runtime flows manually before graduating defects into CI specs below).
 
-## 1. Two-Tenant Non-Superuser RLS Probes
+## 1. Engine-Agnostic Multi-Tenant Non-Superuser Isolation Oracles
 
-Row-Level Security (RLS) tests executed as a database superuser or table owner with `BYPASSRLS` pass vacuously because policies are bypassed. Always verify RLS through a dedicated **non-superuser, non-`BYPASSRLS` application role** with `FORCE ROW LEVEL SECURITY` enabled on tenant tables.
+Row-Level Security (RLS) or tenant-isolation tests executed as a database superuser or privileged bypass role pass vacuously. Always execute tenant-isolation specs through a dedicated **non-superuser, non-bypass application role** across two seeded tenants (`tenant_a`, `tenant_b`) plus an unauthenticated/unset session context:
 
-Cover all **seven probes** across two seeded tenants (`tenant_a`, `tenant_b`) plus an unauthenticated/unset session context:
+- **Cross-tenant `SELECT`:** Scoped to `tenant_a`, queries return `tenant_a` rows and zero `tenant_b` rows without relying solely on application `WHERE` clauses.
+- **Cross-tenant `INSERT`:** Inserting a row carrying `tenant_b`'s tenant ID while scoped to `tenant_a` fails with a policy violation error.
+- **Cross-tenant `UPDATE`:** Updating a `tenant_b` row affects `0` rows, and attempting to rewrite `tenant_id` from `tenant_a` to `tenant_b` fails.
+- **Cross-tenant `DELETE`:** Deleting a `tenant_b` row by primary key affects `0` rows and leaves `tenant_b`'s record intact.
+- **Missing or empty tenant context:** Leaving the session tenant context unset or empty returns `0` rows and denies writes (fail-closed, never leaking all rows or falling back to a default tenant).
+- **Derived views and elevated helpers:** Views, aggregates, and elevated helper functions enforce explicit schema resolution and tenant boundaries without cross-tenant data or error side channels.
+- **Connection-pool isolation:** Reusing a pooled connection across sequential `tenant_a` and `tenant_b` requests (with transaction-scoped tenant context rather than sticky session state) never bleeds `tenant_a`'s context into `tenant_b`.
 
-1. **Cross-tenant `SELECT`:** Role scoped to `tenant_a` reads `tenant_a` rows and receives zero `tenant_b` rows (never relying solely on `WHERE` clauses in application SQL).
-2. **Cross-tenant `INSERT` (`WITH CHECK`):** Attempting to insert a row carrying `tenant_b`'s ID while scoped to `tenant_a` fails with a policy violation error.
-3. **Cross-tenant `UPDATE` (`USING` + `WITH CHECK`):** Updating a `tenant_b` row affects `0` rows, and attempting to rewrite `tenant_id` from `tenant_a` to `tenant_b` fails.
-4. **Cross-tenant `DELETE`:** Deleting a `tenant_b` row by primary key affects `0` rows and leaves `tenant_b`'s record intact.
-5. **Missing / reset tenant context:** Leaving the session tenant setting unset or empty returns `0` rows and denies writes (fail-closed, never leaking all rows).
-6. **Join, view, and `SECURITY DEFINER` leakage:** Views, materialized helpers, and `SECURITY DEFINER` functions pin explicit `search_path` (excluding untrusted `PUBLIC` schemas) and do not bypass tenant filtering or expose cross-tenant aggregates/error side channels.
-7. **Connection-pool bleed:** After resetting a pooled connection between `tenant_a` and `tenant_b` requests (using transaction-local settings rather than sticky session variables), verify `tenant_b` never inherits `tenant_a`'s context.
+For the canonical PostgreSQL RLS & Catalog Matrix (`FORCE ROW LEVEL SECURITY`, `SAVEPOINT` rollback, `TRUNCATE`/FK/`security_invoker`, `GENERIC_PLAN`, `LEAKPROOF`, `SECURITY DEFINER` `search_path`/`PUBLIC`, and `relrowsecurity` checks), load `stack-postgres-data`'s `references/migrations-rls.md` if installed.
 
 ## 2. Authorization Matrix (BOLA / BFLA / Server Functions)
 
-Test every protected route, RPC handler, GraphQL resolver, and directly-callable server action/function against a **role × action × resource-owner** matrix:
+Test every protected route, RPC handler, GraphQL resolver, and directly-callable server action/function against a **role x action x resource-owner** matrix:
 
 - **Unauthenticated caller:** Returns exact `401` (or typed auth error) with no sensitive data or side effect.
 - **Authenticated non-owner (BOLA / IDOR):** Caller in `tenant_b` (or non-owner user) supplying a valid `tenant_a` resource ID receives exact `403` or `404` (per contract), never `200` and never mutating state.
@@ -28,7 +28,7 @@ Test every protected route, RPC handler, GraphQL resolver, and directly-callable
 
 ## 3. Negative TLS and Certificate Verification Oracles
 
-Default TLS client libraries frequently downgrade certificate verification silently when configured with loose flags (such as `sslmode=require` without CA pinning or `rejectUnauthorized: false`).
+Default TLS client libraries frequently downgrade certificate verification silently when configured with loose flags (such as skipping CA pinning or disabling peer certificate validation):
 
 - **Positive control:** Connection to a local test server signed by the pinned test CA succeeds.
 - **Negative control (mandatory):** Connection to a server presenting a **self-signed**, **expired**, or **hostname-mismatched** certificate MUST fail with a TLS verification error. If the negative control connects, certificate verification is broken.
@@ -43,5 +43,6 @@ Opaque binary test blobs can hide backdoors or malicious payloads inside test su
 
 ## 5. Stack Delegation and Fallback
 
-- For PostgreSQL DDL, migration lock safety, and RLS harness wiring, load `stack-postgres-data`'s `references/migrations-rls.md` and `harness-gating`'s `references/db-isolation-teardown.md` if installed.
-- *Standalone fallback:* execute RLS and authz tests against a real disposable database engine using a non-superuser role and verify exact status/error codes on every negative matrix cell.
+- For the canonical PostgreSQL RLS & Catalog Matrix load `stack-postgres-data`'s `references/migrations-rls.md`, for PostgreSQL connection pooling and driver TLS verification load its `references/testing-and-perf.md`, and for disposable database harnesses load `harness-gating`'s `references/db-isolation-teardown.md` if installed.
+- For live post-build unscripted security and authorization runtime probes, load `exploratory-qa`'s `references/telemetry-a11y-security-probes.md` if installed.
+- *Standalone fallback:* execute multi-tenant isolation, authz, and negative TLS specs against a real disposable database engine using a non-privileged role and assert exact status/error codes on every negative matrix cell.

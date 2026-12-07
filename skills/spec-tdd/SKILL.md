@@ -1,6 +1,6 @@
 ---
 name: spec-tdd
-description: "Write spec-blind unit, integration, and regression tests via vertical TDD slices, risk seams, real doubles over mocks, and scientific bug reproduction. Use when designing feature or bug-fix oracles, property or contract specs, RLS authz, or WCAG accessibility."
+description: "Write spec-blind unit, integration, and regression tests via vertical TDD slices, risk seams, and real doubles over mocks. Use for feature or bug-fix oracles, property or contract specs, RLS authz, or WCAG accessibility."
 license: MIT
 compatibility: Language-agnostic; optional weak-assert-scan script requires Node.js >= 22.0.0
 metadata:
@@ -30,7 +30,7 @@ Pick the smallest public boundary (route, service entry, CLI, domain module, or 
 ### Step 2 — Author Spec-Blind RED Tests
 
 1. Encode boundary cases (`.5` rounding edges, zero/empty/max inputs, denied roles, error shapes) from independent specs or hand calculations — never by calling the SUT or copying its formula.
-2. For unknown bugs, isolate a 1-minimal reproducer via [references/scientific-debugging.md](references/scientific-debugging.md) and promote it to a permanent `RED` test before editing production code.
+2. For unknown bugs, load `diagnosing-bugs` first when installed for deep root-cause diagnosis, then convert its 1-minimal reproducer into a permanent Pack A `RED` test via [references/scientific-debugging.md](references/scientific-debugging.md) (use that reference standalone if `diagnosing-bugs` is absent).
 3. Run the focused test and record the observed `RED` assertion failure.
 
 ### Step 3 — Minimal GREEN and Oracle Check
@@ -59,10 +59,11 @@ Load one reference at a time when its branch applies:
 
 ## Handoffs and Fallbacks
 
+- **Exploratory QA `P0/P1` graduation:** Consume `{trigger, preconditions, minimal_steps, deterministic_oracle, cheapest_layer}` handoffs from `exploratory-qa`'s `references/agentic-protocol-and-graduation.md` if installed into Pack A `RED` specs. *Fallback:* require a minimal repro spec before authoring a regression test.
 - **Harnesses, isolation, CI gates, flakiness:** Load `harness-gating`'s `references/db-isolation-teardown.md` or `harness-gating`'s `references/tiered-ci-and-economics.md` if installed. *Fallback:* follow repo test configs, keep exit codes unmasked, use real services, avoid fixed sleeps.
 - **Pruning suites, prod seams, or diff mutation:** Load `proof-pruning`'s `references/diff-mutation-audit.md` if installed. *Fallback:* prove `0` unique mutant kills before deleting any existing test.
 - **Skill behavioral evals:** Keep `evals/` and holdouts out of `skills/<name>/`; load `author-skill`'s `references/llm-eval-handoff.md` if installed (else hand off to the external eval repo).
-- **Stack idioms:** Load `stack-typescript`'s `references/testing-and-perf.md`, `stack-postgres-data`'s `references/migrations-rls.md`, `stack-web-ui`'s `references/a11y-rendering.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`, or `stack-c-cpp`'s `references/testing-and-perf.md` if installed. *Fallback:* read repo manifests and sibling boundary tests.
+- **Stack idioms:** Load `stack-typescript`'s `references/testing-and-perf.md`, `stack-postgres-data`'s `references/testing-and-perf.md` and its `references/migrations-rls.md`, `stack-web-ui`'s `references/a11y-rendering.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`, or `stack-c-cpp`'s `references/testing-and-perf.md` if installed. *Fallback (including Apple/Swift and edge/desktop/mobile/CLI stacks):* inspect repository build/manifest configs, sibling boundary tests, and any optional per-repo stack packs when installed.
 
 ## Done When
 

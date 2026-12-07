@@ -1,6 +1,6 @@
 ---
 name: proof-pruning
-description: "Audit and prune redundant, tautological, or coupled tests, delete leaked test-only production seams, and run diff-scoped mutation reviews with contract preservation. Use when cleaning bloated test suites, merging duplicate layers, or verifying test deletions."
+description: "Audit and prune redundant, tautological, or coupled tests, delete leaked production seams, and run diff-scoped mutation reviews with contract preservation. Use for cleaning bloated tests, merging layers, or verifying deletions."
 license: MIT
 compatibility: Language-agnostic; optional seam-scan script requires Node.js >= 22.0.0
 metadata:
@@ -61,7 +61,7 @@ Prune redundant, tautological, or coupled tests and leaked production seams with
 - **Preservation Review (`Law T4`):** Load `evidence-review`'s `references/pass3-refutation-and-preservation.md` if installed; *fallback:* clean-reset audit in Invariant 4.
 - **Stronger oracles:** Load `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` and `spec-tdd`'s `scripts/weak-assert-scan.mjs` if installed; *fallback:* derive expected values from specs.
 - **Test-floor updates:** Load `harness-gating`'s `references/flakiness-and-ratchets.md` and `harness-gating`'s `scripts/floor-guard.mjs` if installed; *fallback:* log removals; never loosen floors unilaterally.
-- **Stack mutation and dead-export tools:** Load `stack-typescript`'s `references/testing-and-perf.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`, or `stack-c-cpp`'s `references/testing-and-perf.md` if installed; *fallback:* run repo checks.
+- **Stack mutation and dead-export tools:** Load `stack-typescript`'s `references/testing-and-perf.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`, or `stack-c-cpp`'s `references/testing-and-perf.md` if installed. *Fallback (including Apple/Swift and edge/desktop/mobile/CLI stacks):* inspect repository manifests, runner configs, and any optional per-repo stack packs when installed.
 
 ## Done When
 

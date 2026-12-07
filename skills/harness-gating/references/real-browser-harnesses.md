@@ -1,6 +1,6 @@
 # Real-Browser Component and E2E Harnesses
 
-Use this reference when setting up or stabilizing browser component tests, end-to-end user journeys, visual snapshots, or network-boundary mocks.
+Use this reference when setting up or stabilizing browser component tests, end-to-end user journeys, Lightpanda fast functional smoke suites, visual snapshots, or network-boundary stubs.
 
 ## 1. Real Browser vs. Synthetic DOM Boundary (`Law T3`)
 
@@ -31,15 +31,40 @@ Eliminate host-dependent flake sources at harness initialization:
 ## 4. Wire-Level Network Interception
 
 - Intercept outbound browser/API requests at the **service-worker or loopback HTTP boundary** rather than monkey-patching internal client modules.
-- Configure strict fail-closed handling for unexpected traffic (`onUnhandledRequest: "error"`, and strict unhandled WebSocket frame checks where supported) so tests cannot silently reach live external hosts.
+- Configure strict fail-closed handling for unexpected traffic (`onUnhandledFrame: "error"` in MSW 3, or `onUnhandledRequest: "error"` in MSW 2) so tests cannot silently reach live external hosts.
 - Reset per-test request overrides in an `afterEach` hook (`resetHandlers`) so a failure-injection stub in one test never leaks into subsequent tests.
 
-## 5. Harness Config Self-Tests and Seeded Probe
+## 5. Lightpanda `1.0.7` Fast Functional Smoke Tier (`CAP-14v2`)
+
+Use Lightpanda `1.0.7` strictly as an optional fast functional smoke tier (`*.smoke.spec.ts`) for pre-push or fast PR feedback while keeping **Playwright/Chromium as the mandatory full baseline**:
+
+- **AGPL-3.0, telemetry, and OS guardrails:** Run Lightpanda strictly as an **external dev/CI test binary** — never bundle it into shipped products or skills, and never expose a modified instance as a network service without AGPL-3.0 source compliance. Export `LIGHTPANDA_DISABLE_TELEMETRY=true`. Supported hosts: Linux with glibc `>= 2.35` (`x64`) / `>= 2.38` (`arm64`) (no Alpine/musl), native macOS, and Windows WSL2 only.
+- **Canonical CLI-first CDP contract:** Prefer the stable CLI over Node wrapper packages whose launch signatures vary across majors:
+  ```bash
+  LIGHTPANDA_DISABLE_TELEMETRY=true lightpanda serve --host 127.0.0.1 --port <ephemeral> --load-resources stylesheet
+  ```
+  Raw CLI skips CSS unless `--load-resources stylesheet` is passed. Poll `http://127.0.0.1:<port>/json/version` until ready, attach `playwright-core` via `chromium.connectOverCDP(wsEndpoint)`, and delegate `-pgid` process-group teardown to `scripts/harness-gate.mjs` ([adaptive-execution-and-resume.md](adaptive-execution-and-resume.md)).
+- **Hard routing gate (`lightpanda-io/browser#3076`) — Eligible (`*.smoke.spec.ts`):**
+  - Navigation/URL transitions, cookies/auth flows, ARIA/role/label/text/testId queries, forms (`fill`/`check`/`select`/`press`), CRUD API flows (`page.route`, `waitForDownload`), and direct `setInputFiles` on `<input type="file">`.
+- **Hard routing gate — 11 Chromium-mandatory exclusions (never route to Lightpanda):**
+  1. Screenshots, visual snapshots, or PDF generation.
+  2. CSS layout geometry, overflow, `z-index`, or element occlusion checks.
+  3. `<canvas>` 2D or WebGL rendering.
+  4. `scrollIntoView` or below-the-fold scroll interactions.
+  5. `dragTo` or slider interactions.
+  6. JavaScript dialogs (`alert`, `confirm`, `prompt`).
+  7. Hidden `filechooser` event flows.
+  8. `emulateMedia` feature checks.
+  9. `setViewportSize` `resize` event listeners.
+  10. Iframe host-page listeners.
+  11. Visual/manual accessibility verification (contrast, reflow, obscured focus) and visual exploratory QA.
+
+## 6. Harness Config Self-Tests and Seeded Probe
 
 - Keep a fast unit test verifying harness configuration invariants (browser binary/deps list, non-overlapping ports, active journey tags, non-zero timeout bounds, and no orphaned spec files excluded by runner globs).
 - **Seeded fault probe:** Break one visible user assertion or trigger one unmocked external request and verify the browser harness fails deterministically with a captured failure trace and non-zero exit code.
 
-## 6. Stack Delegation
+## 7. Stack Delegation
 
 - If `stack-web-ui` is installed, load its `references/testing-and-perf.md` and its `references/a11y-rendering.md` for framework browser tooling, rendering checks, and accessibility automation; otherwise inspect the repository's browser test configuration and package scripts.
 - If `stack-typescript` is installed, load its `references/testing-and-perf.md` for TypeScript runner and module resolution settings; otherwise inspect `package.json` and `tsconfig.json`.

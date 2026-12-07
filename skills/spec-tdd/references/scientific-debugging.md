@@ -1,6 +1,6 @@
 # Scientific Debugging to Minimal RED Regression Test
 
-Use this reference when diagnosing a failing test, production defect, or intermittent bug before editing production code. The goal is to convert an ambiguous failure into a **minimal, deterministic `RED` regression test** at the real public seam.
+When the `diagnosing-bugs` skill is installed, load it first for deep root-cause diagnosis and return to Section 5 below to convert its 1-minimal reproducer into a permanent Pack A `RED` regression test at the owning public seam. Follow Sections 1–4 below as the standalone fallback for single-skill installs when `diagnosing-bugs` is absent.
 
 ## 1. Duhem-Quine Falsification Discipline
 

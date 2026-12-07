@@ -524,6 +524,18 @@ test("harness-gate --help exits 0 with usage on stdout", () => {
   assert.match(res.stdout, /harness-gate\.mjs/);
   assert.match(res.stdout, /--heavy-slot/);
   assert.match(res.stdout, /--plan/);
+  assert.match(res.stdout, /--drain-ms/);
+  assert.match(res.stdout, /--probe/);
+  assert.match(res.stdout, /--workers-for/);
+  assert.match(res.stdout, /--preflight/);
+  assert.match(res.stdout, /--resume-plan/);
+  assert.match(res.stdout, /--regime/);
+  assert.match(res.stdout, /--shard-plan/);
+  assert.match(res.stdout, /--update-durations/);
+  assert.match(res.stdout, /--shard-junits/);
+  assert.match(res.stdout, /\b129\b/);
+  assert.match(res.stdout, /\b130\b/);
+  assert.match(res.stdout, /\b143\b/);
 });
 
 test("harness-gate exits 2 on invalid CLI arguments", () => {
@@ -1611,4 +1623,1324 @@ setTimeout(() => {}, 30_000);
     }
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("harness-gate unconditionally kills child+grandchild process group and exits 143/130/129 WITHOUT --heavy-slot and validates --drain-ms (CAP-42)", async () => {
+  // Validate --drain-ms CLI rejection first (runs on all platforms)
+  assert.equal(runNodeScript(HARNESS_GATE, ["--cmd", "echo ok", "--drain-ms", "0"]).status, 2);
+  assert.equal(runNodeScript(HARNESS_GATE, ["--cmd", "echo ok", "--drain-ms", "-50"]).status, 2);
+  assert.equal(runNodeScript(HARNESS_GATE, ["--cmd", "echo ok", "--drain-ms", "1.5"]).status, 2);
+  assert.equal(runNodeScript(HARNESS_GATE, ["--cmd", "echo ok", "--drain-ms", "abc"]).status, 2);
+
+  if (process.platform === "win32") {
+    return;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "hg-uncond-sig-"));
+  const spawnedPids = [];
+  try {
+    const logDir = join(dir, "logs");
+    mkdirSync(logDir, { recursive: true });
+
+    const runUnconditionalCase = async ({ label, signal, expectedCode, ignoreSigterm }) => {
+      const pidsFile = join(dir, `${label}-pids.json`);
+      const childScript = join(dir, `${label}-child.mjs`);
+      writeFileSync(
+        childScript,
+        `import { spawn } from "node:child_process";
+import { renameSync, writeFileSync } from "node:fs";
+const pidsFile = process.argv[2];
+const ignoreSigterm = process.argv[3] === "true";
+const grandchild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
+process.on("SIGTERM", () => {
+  if (!ignoreSigterm) {
+    setTimeout(() => process.exit(0), 60);
+  }
+});
+const tmp = pidsFile + ".tmp";
+writeFileSync(tmp, JSON.stringify({ childPid: process.pid, grandchildPid: grandchild.pid }), "utf8");
+renameSync(tmp, pidsFile);
+setTimeout(() => {}, 30_000);
+`,
+        "utf8",
+      );
+
+      const gateProc = spawn(
+        process.execPath,
+        [
+          HARNESS_GATE,
+          "--repo",
+          dir,
+          "--log-dir",
+          logDir,
+          "--drain-ms",
+          "200",
+          "--parser",
+          "none",
+          "--min-tests",
+          "0",
+          "--cmd",
+          `"${process.execPath}" "${childScript}" "${pidsFile}" "${ignoreSigterm}"`,
+          "--format",
+          "json",
+        ],
+        { cwd: dir, stdio: ["ignore", "pipe", "pipe"] },
+      );
+
+      const exitPromise = new Promise((resolvePromise, rejectPromise) => {
+        gateProc.on("error", rejectPromise);
+        gateProc.on("close", (code, sig) => resolvePromise({ code, sig }));
+      });
+
+      await waitForFile(pidsFile, 5000);
+      const { childPid, grandchildPid } = JSON.parse(readFileSync(pidsFile, "utf8"));
+      spawnedPids.push(childPid, grandchildPid);
+
+      gateProc.kill(signal);
+      const exitInfo = await exitPromise;
+      assert.equal(
+        exitInfo.code,
+        expectedCode,
+        `${label}: expected exit ${expectedCode} on ${signal} without --heavy-slot (got code=${exitInfo.code}, sig=${exitInfo.sig})`,
+      );
+      assert.equal(isPidAlive(childPid), false, `${label}: child pid ${childPid} must be terminated`);
+      assert.equal(
+        isPidAlive(grandchildPid),
+        false,
+        `${label}: grandchild pid ${grandchildPid} must be terminated`,
+      );
+    };
+
+    await runUnconditionalCase({ label: "sigterm-no-slot", signal: "SIGTERM", expectedCode: 143, ignoreSigterm: false });
+    await runUnconditionalCase({ label: "sigint-no-slot", signal: "SIGINT", expectedCode: 130, ignoreSigterm: true });
+    await runUnconditionalCase({ label: "sighup-no-slot", signal: "SIGHUP", expectedCode: 129, ignoreSigterm: false });
+
+    // Also verify SIGINT + --heavy-slot + --drain-ms 200 exits 130 and releases lock after child termination
+    const fakeTmp = join(dir, "slot-tmp");
+    mkdirSync(fakeTmp, { recursive: true });
+    const lockDir = join(fakeTmp, "harness-gate-slot-sigint-slot.lock");
+    const pidsFile = join(dir, "sigint-slot-pids.json");
+    const childScript = join(dir, "sigint-slot-child.mjs");
+    writeFileSync(
+      childScript,
+      `import { spawn } from "node:child_process";
+import { renameSync, writeFileSync } from "node:fs";
+const pidsFile = process.argv[2];
+const grandchild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], { stdio: "ignore" });
+process.on("SIGTERM", () => {});
+writeFileSync(pidsFile + ".tmp", JSON.stringify({ childPid: process.pid, grandchildPid: grandchild.pid }), "utf8");
+renameSync(pidsFile + ".tmp", pidsFile);
+setTimeout(() => {}, 30_000);
+`,
+      "utf8",
+    );
+    const gateSlot = spawn(
+      process.execPath,
+      [
+        HARNESS_GATE,
+        "--repo",
+        dir,
+        "--log-dir",
+        logDir,
+        "--heavy-slot",
+        "--slot-name",
+        "sigint-slot",
+        "--min-disk-gb",
+        "0",
+        "--drain-ms",
+        "200",
+        "--parser",
+        "none",
+        "--min-tests",
+        "0",
+        "--cmd",
+        `"${process.execPath}" "${childScript}" "${pidsFile}"`,
+        "--format",
+        "json",
+      ],
+      { cwd: dir, env: { ...process.env, TMPDIR: fakeTmp, TEMP: fakeTmp, TMP: fakeTmp }, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const slotExit = new Promise((r, rej) => {
+      gateSlot.on("error", rej);
+      gateSlot.on("close", (code, sig) => r({ code, sig }));
+    });
+    await waitForFile(pidsFile, 5000);
+    const slotPids = JSON.parse(readFileSync(pidsFile, "utf8"));
+    spawnedPids.push(slotPids.childPid, slotPids.grandchildPid);
+    assert.equal(existsSync(lockDir), true);
+    gateSlot.kill("SIGINT");
+    const slotInfo = await slotExit;
+    assert.equal(slotInfo.code, 130);
+    assert.equal(existsSync(lockDir), false);
+    assert.equal(isPidAlive(slotPids.childPid), false);
+    assert.equal(isPidAlive(slotPids.grandchildPid), false);
+  } finally {
+    for (const pid of spawnedPids) {
+      forceKillProcessOrGroup(pid);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("parseMacVmStat parses Apple Silicon 16KB and Intel 4KB vm_stat outputs accurately", async () => {
+  const { parseMacVmStat } = await import(HARNESS_GATE);
+
+  const armSample = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
+Pages free:                                    16384.
+Pages active:                                 500000.
+Pages speculative:                              4096.
+Pages purgeable:                                8192.
+File-backed pages:                            233472.
+Swapouts:                                     123456.
+`;
+  const arm = parseMacVmStat(armSample);
+  assert.ok(arm);
+  assert.equal(arm.pageSize, 16384);
+  // (16384 + 4096 + 8192 + 233472) = 262144 pages * 16384 B = 4 GiB exact
+  assert.equal(arm.headroomPages, 262144);
+  assert.equal(arm.mHeadroomGb, 4);
+  assert.equal(arm.swapouts, 123456);
+
+  const intelSample = `Mach Virtual Memory Statistics: (page size of 4096 bytes)
+Pages free:                                   262144.
+Pages speculative:                                 0.
+Pages purgeable:                                   0.
+File-backed pages:                            262144.
+Swapouts:                                          7.
+`;
+  const intel = parseMacVmStat(intelSample);
+  assert.ok(intel);
+  assert.equal(intel.pageSize, 4096);
+  // 524288 * 4096 B = 2 GiB exact
+  assert.equal(intel.mHeadroomGb, 2);
+  assert.equal(intel.swapouts, 7);
+
+  assert.equal(parseMacVmStat("not vm_stat output"), null);
+});
+
+test("parseLinuxCgroup handles cgroup v2 quotas, ancestor memory.high, inactive_file, PSI, and non-v2/no-PSI fallbacks", async () => {
+  const { parseLinuxCgroup } = await import(HARNESS_GATE);
+
+  const GiB = 1024 ** 3;
+  const v2 = parseLinuxCgroup({
+    hostNproc: 16,
+    procMeminfo: `MemTotal:       33554432 kB\nMemAvailable:   25165824 kB\n`,
+    procSelfCgroup: "0::/kubepods/burstable/pod123\n",
+    cgroupControllers: "cpu io memory pids",
+    cpusetEffective: "0-3,6,8-9", // 7 CPUs
+    cpuMax: "200000 100000", // 2 CPUs
+    memoryMax: String(8 * GiB),
+    memoryHigh: String(7 * GiB),
+    ancestorMemoryLimits: [{ memoryMax: "max", memoryHigh: String(10 * GiB) }],
+    memoryCurrent: String(2 * GiB),
+    memoryStat: "anon 1073741824\ninactive_file 1073741824\n", // 1 GiB discardable -> net used 1 GiB
+    memoryPressure: "some avg10=12.50 avg60=5.00 avg300=2.00 total=100\nfull avg10=1.25 avg60=0.50 avg300=0.10 total=20\n",
+    cpuPressure: "some avg10=18.25 avg60=10.00 avg300=5.00 total=50\n",
+  });
+  assert.equal(v2.cgroupVersion, "v2");
+  assert.equal(v2.cgroupPath, "/kubepods/burstable/pod123");
+  assert.equal(v2.cEff, 2);
+  assert.equal(v2.mEffGb, 7);
+  // 7 GiB limit - (2 GiB - 1 GiB inactive_file) = 6 GiB headroom (< 24 GiB host MemAvailable)
+  assert.equal(v2.mHeadroomGb, 6);
+  assert.equal(v2.psiMemSome, 12.5);
+  assert.equal(v2.psiMemFull, 1.25);
+  assert.equal(v2.psiCpuSome, 18.25);
+
+  // Absent cgroup v2 & absent PSI -> graceful host fallback and "unavailable" PSI
+  const fallback = parseLinuxCgroup({
+    hostNproc: 4,
+    procMeminfo: `MemTotal:        8388608 kB\nMemAvailable:    6291456 kB\n`,
+    procSelfCgroup: "1:memory:/docker/abc\n",
+    cgroupControllers: null,
+    memoryPressure: null,
+    cpuPressure: null,
+  });
+  assert.equal(fallback.cgroupVersion, "fallback");
+  assert.equal(fallback.cEff, 4);
+  assert.equal(fallback.mEffGb, 8);
+  assert.equal(fallback.mHeadroomGb, 6);
+  assert.equal(fallback.psiMemSome, "unavailable");
+  assert.equal(fallback.psiMemFull, "unavailable");
+  assert.equal(fallback.psiCpuSome, "unavailable");
+});
+
+test("computeWorkers implements REF-11 2c/7GiB ts-build W=2, 7 profiles, hysteresis, anti-starvation, and hard refusals (CAP-15v2)", async () => {
+  const { computeWorkers } = await import(HARNESS_GATE);
+
+  // 1. REF-11 critical proof: 2c / 7 GiB CI runner with ts-build MUST return W=2, NOT W=1!
+  const ci2c = computeWorkers(
+    {
+      platform: "linux",
+      cEff: 2,
+      mEffGb: 7,
+      mHeadroomGb: 6.0,
+      cIdle: 1.8,
+      freeDiskGb: 25,
+      psiMemSome: "unavailable",
+      psiMemFull: "unavailable",
+      psiCpuSome: "unavailable",
+      swapoutsDelta: 0,
+    },
+    { profile: "ts-build", otherSlots: 0, minDiskGb: 5 },
+  );
+  assert.equal(ci2c.admitted, true);
+  assert.equal(ci2c.exitCode, 0);
+  assert.equal(ci2c.workers, 2);
+  assert.equal(ci2c.cReserve, 0);
+  assert.equal(ci2c.mReserveGb, 1.5);
+  assert.equal(ci2c.forcedSerial, false);
+
+  // 2. Proportional idle gate: cIdle < 0.35 * cEff forces W=1
+  const ci2cBusy = computeWorkers(
+    {
+      platform: "linux",
+      cEff: 2,
+      mEffGb: 7,
+      mHeadroomGb: 6.0,
+      cIdle: 0.6, // < 0.70
+      freeDiskGb: 25,
+      psiMemSome: "unavailable",
+      psiMemFull: "unavailable",
+      psiCpuSome: "unavailable",
+      swapoutsDelta: 0,
+    },
+    { profile: "ts-build", otherSlots: 0, minDiskGb: 5 },
+  );
+  assert.equal(ci2cBusy.admitted, true);
+  assert.equal(ci2cBusy.workers, 1);
+  assert.equal(ci2cBusy.forcedSerial, true);
+
+  // 3. All 7 profiles on 14c / 36 GiB macOS host
+  const macHost = {
+    platform: "darwin",
+    cEff: 14,
+    mEffGb: 36,
+    mHeadroomGb: 24,
+    cIdle: 11,
+    pressureLevel: 1,
+    swapoutsDelta: 0,
+    freeDiskGb: 100,
+  };
+  assert.equal(computeWorkers(macHost, { profile: "unit" }).workers, 9);
+  assert.equal(computeWorkers(macHost, { profile: "ts-build" }).workers, 4);
+  assert.equal(computeWorkers(macHost, { profile: "browser-unit" }).workers, 6);
+  assert.equal(computeWorkers(macHost, { profile: "e2e-browser" }).workers, 7);
+  // pg-integration: min(4, floor(0.7 * 100 / 25)) = min(4, 2) = 2
+  assert.equal(
+    computeWorkers(macHost, { profile: "pg-integration", maxConnections: 100, poolMax: 25 }).workers,
+    2,
+  );
+  assert.equal(computeWorkers(macHost, { profile: "rust-nextest" }).workers, 11);
+  // ios-sim: mReserve = 4.32 + 4.0 = 8.32, mAvail = 15.68, floor(15.68 / 7.0) = 2 (cap 3)
+  assert.equal(computeWorkers(macHost, { profile: "ios-sim" }).workers, 2);
+
+  // 4. Co-tenant slots reduce cAvail
+  const cotenant = computeWorkers(macHost, { profile: "rust-nextest", otherSlots: 3 });
+  // cReserve = 2, cCotenant = 3 * 2 = 6 -> cBudget = 14 - 8 = 6
+  assert.equal(cotenant.workers, 6);
+
+  // 5. Anti-starvation + soft pressure: darwin warn (2) admits at W=1, never refuses when otherSlots=0
+  const macWarn = computeWorkers(
+    { ...macHost, pressureLevel: 2 },
+    { profile: "e2e-browser", otherSlots: 0 },
+  );
+  assert.equal(macWarn.admitted, true);
+  assert.equal(macWarn.exitCode, 0);
+  assert.equal(macWarn.workers, 1);
+  assert.equal(macWarn.forcedSerial, true);
+
+  // 6. Hard refusals (exit 75): disk below floor, headroom < ramW + 0.5, critical pressure
+  const lowDisk = computeWorkers({ ...macHost, freeDiskGb: 3.2 }, { profile: "unit", minDiskGb: 5 });
+  assert.equal(lowDisk.admitted, false);
+  assert.equal(lowDisk.exitCode, 75);
+  assert.equal(lowDisk.refusalReason, "disk_below_floor");
+
+  const lowRam = computeWorkers({ ...macHost, mHeadroomGb: 2.2 }, { profile: "ts-build" });
+  assert.equal(lowRam.admitted, false);
+  assert.equal(lowRam.exitCode, 75);
+  assert.equal(lowRam.refusalReason, "memory_headroom_critical");
+
+  const macCrit = computeWorkers({ ...macHost, pressureLevel: 4 }, { profile: "unit" });
+  assert.equal(macCrit.admitted, false);
+  assert.equal(macCrit.exitCode, 75);
+  assert.equal(macCrit.refusalReason, "critical_memory_pressure");
+
+  const linuxCrit = computeWorkers(
+    {
+      platform: "linux",
+      cEff: 8,
+      mEffGb: 16,
+      mHeadroomGb: 10,
+      cIdle: 6,
+      freeDiskGb: 50,
+      psiMemSome: 40,
+      psiMemFull: 12,
+      psiCpuSome: 10,
+      swapoutsDelta: 0,
+    },
+    { profile: "unit" },
+  );
+  assert.equal(linuxCrit.admitted, false);
+  assert.equal(linuxCrit.exitCode, 75);
+  assert.equal(linuxCrit.refusalReason, "critical_memory_pressure");
+
+  // 7. Linux soft PSI thresholds & swapouts & degraded probe fail-safe
+  const linuxSoftBase = {
+    platform: "linux",
+    cEff: 8,
+    mEffGb: 16,
+    mHeadroomGb: 10,
+    cIdle: 6,
+    freeDiskGb: 50,
+    psiMemSome: 5,
+    psiMemFull: 0.5,
+    psiCpuSome: 10,
+    swapoutsDelta: 0,
+  };
+  assert.equal(computeWorkers(linuxSoftBase, { profile: "e2e-browser" }).workers, 4);
+  assert.equal(
+    computeWorkers({ ...linuxSoftBase, psiMemSome: 15 }, { profile: "e2e-browser" }).workers,
+    1,
+  );
+  assert.equal(
+    computeWorkers({ ...linuxSoftBase, psiMemFull: 2 }, { profile: "e2e-browser" }).workers,
+    1,
+  );
+  assert.equal(
+    computeWorkers({ ...linuxSoftBase, psiCpuSome: 30 }, { profile: "e2e-browser" }).workers,
+    1,
+  );
+  assert.equal(
+    computeWorkers({ ...linuxSoftBase, swapoutsDelta: 3 }, { profile: "e2e-browser" }).workers,
+    1,
+  );
+  assert.equal(
+    computeWorkers({ ...linuxSoftBase, degraded: true }, { profile: "e2e-browser" }).workers,
+    1,
+  );
+  assert.equal(
+    computeWorkers({ ...linuxSoftBase, degraded: true }, { profile: "unit" }).workers,
+    2,
+  );
+});
+
+test("harness-gate --probe and --workers-for CLI work end-to-end with fast default --sample-sec 0", () => {
+  const probeRes = runNodeScript(HARNESS_GATE, ["--probe", "--format", "json"]);
+  assert.equal(probeRes.status, 0, probeRes.stderr);
+  const probe = parseJsonStdout(probeRes);
+  assert.equal(probe.ok, true);
+  assert.ok(probe.cEff >= 1);
+  assert.ok(probe.mEffGb > 0);
+  assert.ok(probe.freeDiskGb >= 0);
+  assert.equal(probe.sampledSec, 0);
+
+  const workersRes = runNodeScript(HARNESS_GATE, ["--workers-for", "unit", "--min-disk-gb", "0", "--format", "json"]);
+  assert.equal(workersRes.status, 0, workersRes.stderr);
+  const wData = parseJsonStdout(workersRes);
+  assert.equal(wData.admitted, true);
+  assert.ok(wData.workers >= 1);
+  assert.equal(wData.profile, "unit");
+
+  const refusedRes = runNodeScript(HARNESS_GATE, [
+    "--workers-for",
+    "unit",
+    "--min-disk-gb",
+    "999999999",
+    "--format",
+    "json",
+  ]);
+  assert.equal(refusedRes.status, 75);
+  assert.equal(parseJsonStdout(refusedRes).refusalReason, "disk_below_floor");
+
+  assert.equal(runNodeScript(HARNESS_GATE, ["--workers-for", "unknown-profile"]).status, 2);
+  assert.equal(runNodeScript(HARNESS_GATE, ["--probe", "--sample-sec", "5"]).status, 2);
+  assert.equal(runNodeScript(HARNESS_GATE, ["--workers-for", "unit", "--other-slots", "-1"]).status, 2);
+});
+
+test("evaluatePreflight validates disk, critical pressure, FD soft limit warning, narrowing env vars, bins, dirty tree, and hooks (CAP-40)", async () => {
+  const { evaluatePreflight } = await import(HARNESS_GATE);
+
+  const healthyProbe = {
+    platform: "darwin",
+    cEff: 8,
+    mEffGb: 16,
+    mHeadroomGb: 10,
+    pressureLevel: 1,
+    freeDiskGb: 40,
+    fdLimit: { soft: 65536, hard: "unlimited", lowWarning: false },
+  };
+
+  // Healthy -> exit 0, zero warnings
+  const ok = evaluatePreflight({ probe: healthyProbe, minDiskGb: 5, env: {} });
+  assert.equal(ok.ok, true);
+  assert.equal(ok.exitCode, 0);
+  assert.deepEqual(ok.warnings, []);
+  assert.deepEqual(ok.failures, []);
+
+  // Low FD soft limit (< 8192) -> warns but still passes (exit 0)
+  const lowFd = evaluatePreflight({
+    probe: { ...healthyProbe, fdLimit: { soft: 256, hard: 65536, lowWarning: true } },
+    minDiskGb: 5,
+    env: {},
+  });
+  assert.equal(lowFd.ok, true);
+  assert.equal(lowFd.exitCode, 0);
+  assert.ok(lowFd.warnings.some((w) => w.includes("fd") || w.includes("8192")));
+
+  // Narrowing env vars -> fail exit 75 with exact var names
+  const narrowed = evaluatePreflight({
+    probe: healthyProbe,
+    minDiskGb: 5,
+    env: {
+      PYTEST_ADDOPTS: "-k only_one",
+      VITEST_TEST_NAME_PATTERN: "billing",
+      PLAYWRIGHT_GREP: "",
+      NEXTEST_FILTER: "test(a)",
+      JEST_TEST_NAME_PATTERN: "foo",
+      UNRELATED_VAR: "ok",
+    },
+  });
+  assert.equal(narrowed.ok, false);
+  assert.equal(narrowed.exitCode, 75);
+  assert.deepEqual(narrowed.narrowingEnvVars, [
+    "JEST_TEST_NAME_PATTERN",
+    "NEXTEST_FILTER",
+    "PYTEST_ADDOPTS",
+    "VITEST_TEST_NAME_PATTERN",
+  ]);
+
+  // Critical pressure -> exit 75
+  const crit = evaluatePreflight({
+    probe: { ...healthyProbe, pressureLevel: 4 },
+    minDiskGb: 5,
+    env: {},
+  });
+  assert.equal(crit.ok, false);
+  assert.equal(crit.exitCode, 75);
+
+  // Tampered hooks -> exit 11 (takes precedence)
+  const hooksBad = evaluatePreflight({
+    probe: healthyProbe,
+    minDiskGb: 5,
+    env: {},
+    hooksCheck: { ok: false, reason: "core.hooksPath is redirected to \"/dev/null\"" },
+  });
+  assert.equal(hooksBad.ok, false);
+  assert.equal(hooksBad.exitCode, 11);
+});
+
+test("harness-gate --preflight CLI checks narrowing env vars, --require-bins, --check-clean, and --check-hooks end-to-end", () => {
+  withTempDir("hg-preflight-", (dir) => {
+    initGitRepo(dir);
+    writeFileSync(join(dir, "README.md"), "# Test\n", "utf8");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "init");
+
+    const cleanEnv = { ...process.env };
+    for (const k of [
+      "PYTEST_ADDOPTS",
+      "VITEST_TEST_NAME_PATTERN",
+      "PLAYWRIGHT_GREP",
+      "NEXTEST_FILTER",
+      "JEST_TEST_NAME_PATTERN",
+    ]) {
+      delete cleanEnv[k];
+    }
+
+    // 1. Clean repo + present bin -> exit 0
+    const passRes = runNodeScript(
+      HARNESS_GATE,
+      [
+        "--preflight",
+        "--repo",
+        dir,
+        "--min-disk-gb",
+        "0",
+        "--require-bins",
+        "node,git",
+        "--check-clean",
+        "--check-hooks",
+        "--format",
+        "json",
+      ],
+      { env: cleanEnv },
+    );
+    assert.equal(passRes.status, 0, passRes.stdout + passRes.stderr);
+    assert.equal(parseJsonStdout(passRes).ok, true);
+
+    // 2. Narrowing env var -> exit 75
+    const envRes = runNodeScript(
+      HARNESS_GATE,
+      ["--preflight", "--repo", dir, "--min-disk-gb", "0", "--format", "json"],
+      { env: { ...cleanEnv, PLAYWRIGHT_GREP: "@smoke" } },
+    );
+    assert.equal(envRes.status, 75);
+    assert.deepEqual(parseJsonStdout(envRes).narrowingEnvVars, ["PLAYWRIGHT_GREP"]);
+
+    // 3. Missing required binary -> exit 75
+    const binRes = runNodeScript(
+      HARNESS_GATE,
+      [
+        "--preflight",
+        "--repo",
+        dir,
+        "--min-disk-gb",
+        "0",
+        "--require-bins",
+        "node,__nonexistent_gate_bin_xyz__",
+        "--format",
+        "json",
+      ],
+      { env: cleanEnv },
+    );
+    assert.equal(binRes.status, 75);
+    assert.deepEqual(parseJsonStdout(binRes).missingBins, ["__nonexistent_gate_bin_xyz__"]);
+
+    // 4. Dirty tree with --check-clean -> exit 75
+    writeFileSync(join(dir, "dirty.txt"), "uncommitted\n", "utf8");
+    const dirtyRes = runNodeScript(
+      HARNESS_GATE,
+      ["--preflight", "--repo", dir, "--min-disk-gb", "0", "--check-clean", "--format", "json"],
+      { env: cleanEnv },
+    );
+    assert.equal(dirtyRes.status, 75);
+    assert.ok(parseJsonStdout(dirtyRes).dirtyPaths.includes("dirty.txt"));
+
+    // 5. Tampered hooks with --check-hooks -> exit 11
+    git(dir, "config", "core.hooksPath", "/dev/null");
+    const hooksRes = runNodeScript(
+      HARNESS_GATE,
+      ["--preflight", "--repo", dir, "--min-disk-gb", "0", "--check-hooks", "--format", "json"],
+      { env: cleanEnv },
+    );
+    assert.equal(hooksRes.status, 11);
+  });
+});
+
+test("buildStage1Plan generates safe failed-first commands for all 7 runners (REF-13)", async () => {
+  const { buildStage1Plan } = await import(HARNESS_GATE);
+
+  // 1a. Vitest >= 5.1 with cache -> native --last-failed --bail=1
+  const vitestNative = buildStage1Plan({
+    failedTests: [{ runner: "vitest", file: "src/vat.test.ts", testId: "src/vat.test.ts::rounds (half-up)" }],
+    vitestVersion: "5.1.2",
+    vitestCachePresent: true,
+  });
+  assert.equal(vitestNative.hasFailedTests, true);
+  assert.deepEqual(vitestNative.plans[0].commands, [["vitest", "run", "--last-failed", "--bail=1"]]);
+
+  // 1b. Vitest < 5.1 -> exact file + escaped -t regex + --bail=1
+  const vitestOld = buildStage1Plan({
+    failedTests: [{ runner: "vitest", file: "src/vat.test.ts", testId: "src/vat.test.ts::rounds (USD) +$1.00" }],
+    vitestVersion: "5.0.4",
+    vitestCachePresent: true,
+  });
+  assert.deepEqual(vitestOld.plans[0].commands, [
+    ["vitest", "run", "src/vat.test.ts", "-t", "rounds \\(USD\\) \\+\\$1\\.00", "--bail=1"],
+  ]);
+
+  // 2a. Playwright with verified non-empty last-failed file -> --last-failed
+  withTempDir("hg-pw-lf-", (dir) => {
+    const nonEmptyLf = join(dir, "last-run.json");
+    writeFileSync(nonEmptyLf, JSON.stringify({ status: "failed", failedTests: ["abc123"] }), "utf8");
+    const emptyLf = join(dir, "empty-run.json");
+    writeFileSync(emptyLf, JSON.stringify({ status: "passed", failedTests: [] }), "utf8");
+
+    const pwNative = buildStage1Plan({
+      failedTests: [{ runner: "playwright", file: "e2e/pay.spec.ts", testId: "e2e/pay.spec.ts::pays [USD]" }],
+      playwrightLastFailedFile: nonEmptyLf,
+    });
+    assert.ok(pwNative.plans[0].commands[0].includes("--last-failed"));
+    assert.ok(pwNative.plans[0].commands[0].includes(nonEmptyLf));
+
+    // 2b. Playwright with empty last-failed file -> NEVER --last-failed, exact --grep -x
+    const pwFallback = buildStage1Plan({
+      failedTests: [{ runner: "playwright", file: "e2e/pay.spec.ts", testId: "e2e/pay.spec.ts::pays [USD]" }],
+      playwrightLastFailedFile: emptyLf,
+    });
+    assert.ok(!pwFallback.plans[0].commands[0].includes("--last-failed"));
+    assert.deepEqual(pwFallback.plans[0].commands, [
+      ["playwright", "test", "e2e/pay.spec.ts", "--grep", "pays \\[USD\\]", "-x"],
+    ]);
+  });
+
+  // 3. Jest -> always exact files + -t + --bail=1 (NEVER --onlyFailures)
+  const jestPlan = buildStage1Plan({
+    failedTests: [{ runner: "jest", file: "src/bill.spec.js", testId: "src/bill.spec.js::charges tax (20%)" }],
+  });
+  assert.ok(!jestPlan.plans[0].commands[0].includes("--onlyFailures"));
+  assert.deepEqual(jestPlan.plans[0].commands, [
+    ["jest", "src/bill.spec.js", "-t", "charges tax \\(20%\\)", "--bail=1"],
+  ]);
+
+  // 4. nextest -> JUnit -E 'binary_id(=...) & test(=...)' --fail-fast, batched under ARG_MAX, NEVER -R latest
+  const nextestPlan = buildStage1Plan({
+    failedTests: [
+      { runner: "nextest", binaryId: "billing_bin", name: "tests::rounds_a", testId: "billing_bin::tests::rounds_a" },
+      { runner: "nextest", binaryId: "billing_bin", name: "tests::rounds_b", testId: "billing_bin::tests::rounds_b" },
+      { runner: "nextest", binaryId: "auth_bin", name: "tests::exp_c", testId: "auth_bin::tests::exp_c" },
+    ],
+    maxArgBytes: 110,
+  });
+  assert.ok(nextestPlan.plans[0].commands.length >= 2, "Expected batching across multiple commands under maxArgBytes");
+  for (const argv of nextestPlan.plans[0].commands) {
+    assert.ok(!argv.includes("-R"));
+    assert.equal(argv[0], "cargo");
+    assert.equal(argv[1], "nextest");
+    assert.ok(argv.includes("-E"));
+    assert.ok(argv.includes("--fail-fast"));
+    const expr = argv[argv.indexOf("-E") + 1];
+    assert.match(expr, /binary_id\(=/);
+    assert.match(expr, /test\(=/);
+  }
+
+  // 5. pytest -> exact nodeIds -x OR --lf --lfnf=none -x
+  const pytestExact = buildStage1Plan({
+    failedTests: [
+      { runner: "pytest", testId: "tests/test_vat.py::test_round" },
+      { runner: "pytest", testId: "tests/test_vat.py::test_zero" },
+    ],
+  });
+  assert.deepEqual(pytestExact.plans[0].commands, [
+    ["pytest", "tests/test_vat.py::test_round", "tests/test_vat.py::test_zero", "-x"],
+  ]);
+  const pytestCache = buildStage1Plan({
+    failedTests: [{ runner: "pytest", testId: "" }],
+    pytestCachePresent: true,
+  });
+  assert.deepEqual(pytestCache.plans[0].commands, [["pytest", "--lf", "--lfnf=none", "-x"]]);
+
+  // 6. Go -> NEVER ^(TestA/sub|TestB)$! Group slash-free top-level with |, emit per-subtest ^TestA$/^sub$
+  const goPlan = buildStage1Plan({
+    failedTests: [
+      { runner: "go", packageName: "./pkg/vat", name: "TestTopA", testId: "./pkg/vat::TestTopA" },
+      { runner: "go", packageName: "./pkg/vat", name: "TestTopB", testId: "./pkg/vat::TestTopB" },
+      { runner: "go", packageName: "./pkg/vat", name: "TestVat/half_up", testId: "./pkg/vat::TestVat/half_up" },
+      { runner: "go", packageName: "./pkg/vat", name: "TestVat/sub/nested+1", testId: "./pkg/vat::TestVat/sub/nested+1" },
+    ],
+  });
+  assert.deepEqual(goPlan.plans[0].commands, [
+    ["go", "test", "-count=1", "-failfast", "./pkg/vat", "-run", "^(TestTopA|TestTopB)$"],
+    ["go", "test", "-count=1", "-failfast", "./pkg/vat", "-run", "^TestVat$/^half_up$"],
+    ["go", "test", "-count=1", "-failfast", "./pkg/vat", "-run", "^TestVat$/^sub$/^nested\\+1$"],
+  ]);
+
+  // 7. xcodebuild -> Target/Class/Method, suite fallback on parameterized @Test args/parens, minExpectedTests
+  const xcodePlan = buildStage1Plan({
+    failedTests: [
+      { runner: "xcodebuild", testId: "AppTests/BillingTests/testRoundsHalfUp" },
+      { runner: "xcodebuild", testId: "AppTests/PricingSuite/appliesDiscount(rate: 0.2)" },
+      { runner: "xcodebuild", testId: "AppTests/CurrencySuite/formatsEuro()" },
+    ],
+  });
+  assert.equal(xcodePlan.plans[0].minExpectedTests, 3);
+  assert.deepEqual(xcodePlan.plans[0].commands, [
+    [
+      "xcodebuild",
+      "test-without-building",
+      "-only-testing:AppTests/BillingTests/testRoundsHalfUp",
+      "-only-testing:AppTests/PricingSuite",
+      "-only-testing:AppTests/CurrencySuite",
+    ],
+  ]);
+});
+
+test("computeWorkingTreeDigest hashes working-tree bytes + global invalidation files + fail-open, and canReuseStep enforces all 6 invariants (REF-14)", async () => {
+  const { computeWorkingTreeDigest, canReuseStep } = await import(HARNESS_GATE);
+
+  withTempDir("hg-digest-", (dir) => {
+    initGitRepo(dir);
+    mkdirSync(join(dir, "src"), { recursive: true });
+    mkdirSync(join(dir, "other"), { recursive: true });
+    writeFileSync(join(dir, "package.json"), `{"name":"app","version":"1.0.0"}\n`, "utf8");
+    writeFileSync(join(dir, ".gitignore"), `.env.test.local\n`, "utf8");
+    writeFileSync(join(dir, "src/auth.mjs"), `export const ok = true;\n`, "utf8");
+    writeFileSync(join(dir, "other/unrelated.mjs"), `export const u = 1;\n`, "utf8");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "base");
+
+    const baseOpts = {
+      repoDir: dir,
+      stepId: "unit:auth",
+      argv: ["vitest", "run", "src/auth.test.mjs"],
+      hostFingerprint: "darwin-arm64|node22",
+      inputPaths: ["src/auth.mjs"],
+      declaredEnv: { NODE_ENV: "development" },
+    };
+
+    const d1 = computeWorkingTreeDigest(baseOpts);
+    assert.equal(d1.failOpen, false);
+
+    // Unrelated non-global file edit does NOT change scoped digest
+    writeFileSync(join(dir, "other/unrelated.mjs"), `export const u = 2;\n`, "utf8");
+    assert.equal(computeWorkingTreeDigest(baseOpts).digest, d1.digest);
+
+    // Uncommitted edit to scoped input file changes digest (working-tree bytes, NOT blob_oid!)
+    writeFileSync(join(dir, "src/auth.mjs"), `export const ok = false;\n`, "utf8");
+    const d2 = computeWorkingTreeDigest(baseOpts);
+    assert.notEqual(d2.digest, d1.digest);
+
+    // Gitignored .env.test.local edit changes digest via global invalidation files
+    writeFileSync(join(dir, ".env.test.local"), `API_URL=http://127.0.0.1:4000\n`, "utf8");
+    const d3 = computeWorkingTreeDigest(baseOpts);
+    assert.notEqual(d3.digest, d2.digest);
+
+    // Global config edit (package.json) changes digest
+    writeFileSync(join(dir, "package.json"), `{"name":"app","version":"1.0.1"}\n`, "utf8");
+    const d4 = computeWorkingTreeDigest(baseOpts);
+    assert.notEqual(d4.digest, d3.digest);
+
+    // Empty or unmapped inputPaths fails open to entire working tree (so unrelated.mjs changes digest)
+    const fo1 = computeWorkingTreeDigest({ ...baseOpts, inputPaths: [] });
+    assert.equal(fo1.failOpen, true);
+    writeFileSync(join(dir, "other/unrelated.mjs"), `export const u = 3;\n`, "utf8");
+    const fo2 = computeWorkingTreeDigest({ ...baseOpts, inputPaths: [] });
+    assert.notEqual(fo2.digest, fo1.digest);
+
+    const foMissing = computeWorkingTreeDigest({ ...baseOpts, inputPaths: ["src/does-not-exist.mjs"] });
+    assert.equal(foMissing.failOpen, true);
+  });
+
+  // canReuseStep: true IFF all 6 invariants hold
+  const nowMs = Date.parse("2026-12-07T18:00:00Z");
+  const validRecord = {
+    inputDigest: "abc123",
+    status: "pass",
+    exitCode: 0,
+    retried: false,
+    stochastic: false,
+    cachedAt: "2026-12-07T17:00:00Z",
+    ttlSeconds: 86400,
+    hostFingerprint: "darwin-arm64|node22",
+  };
+  const checkOpts = { inputDigest: "abc123", hostFingerprint: "darwin-arm64|node22", nowMs };
+
+  assert.equal(canReuseStep(validRecord, checkOpts), true);
+  assert.equal(canReuseStep({ ...validRecord, status: "fail" }, checkOpts), false);
+  assert.equal(canReuseStep({ ...validRecord, exitCode: 1 }, checkOpts), false);
+  assert.equal(canReuseStep({ ...validRecord, inputDigest: "different" }, checkOpts), false);
+  assert.equal(canReuseStep({ ...validRecord, retried: true }, checkOpts), false);
+  assert.equal(canReuseStep({ ...validRecord, stochastic: true }, checkOpts), false);
+  assert.equal(canReuseStep({ ...validRecord, hostFingerprint: "linux-x64|node22" }, checkOpts), false);
+  assert.equal(
+    canReuseStep({ ...validRecord, cachedAt: "2026-12-05T00:00:00Z", ttlSeconds: 3600 }, checkOpts),
+    false,
+  );
+});
+
+test("harness-gate CLI persists .gate-state.json atomically with JUnit failures, generates --resume-plan, and supports Stage 2 reuse", () => {
+  withTempDir("hg-resume-e2e-", (dir) => {
+    initGitRepo(dir);
+    mkdirSync(join(dir, "src"), { recursive: true });
+    const srcFile = join(dir, "src/calc.mjs");
+    writeFileSync(srcFile, `export const add = (a, b) => a + b;\n`, "utf8");
+    const okTest = join(dir, "ok.test.mjs");
+    writeFileSync(okTest, `import test from "node:test";\ntest("ok", () => {});\n`, "utf8");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "init");
+
+    const stateFile = join(dir, ".gate-state.json");
+    const junitFile = join(dir, "report.junit.xml");
+    const failScript = join(dir, "fail-with-junit.mjs");
+    writeFileSync(
+      failScript,
+      `import { writeFileSync } from "node:fs";
+writeFileSync(${JSON.stringify(junitFile)}, \`<?xml version="1.0" encoding="UTF-8"?>
+<testsuites tests="2" failures="1">
+  <testsuite name="suite">
+    <testcase classname="src/calc.test.ts" name="adds integers" time="0.01" />
+    <testcase classname="src/calc.test.ts" name="rounds half-up" time="0.02">
+      <failure message="expected 2 got 1">AssertionError</failure>
+    </testcase>
+  </testsuite>
+</testsuites>\`, "utf8");
+console.log("# tests 2");
+console.log("# pass 1");
+console.log("# fail 1");
+process.exit(1);
+`,
+      "utf8",
+    );
+
+    // 1. Failing execution records failedTests from JUnit into .gate-state.json
+    const failRun = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      join(dir, "logs"),
+      "--state-file",
+      stateFile,
+      "--step-id",
+      "unit:calc",
+      "--step-inputs",
+      "src/calc.mjs",
+      "--runner",
+      "vitest",
+      "--junit-file",
+      junitFile,
+      "--cmd",
+      `"${process.execPath}" "${failScript}"`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(failRun.status, 1);
+    assert.equal(existsSync(stateFile), true);
+    const stateAfterFail = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.equal(stateAfterFail.schemaVersion, 1);
+    assert.equal(stateAfterFail.failedTests.length, 1);
+    assert.equal(stateAfterFail.failedTests[0].testId, "src/calc.test.ts::rounds half-up");
+    assert.equal(stateAfterFail.steps["unit:calc"].status, "fail");
+
+    // 2. --resume-plan reads .gate-state.json and emits Stage 1 command
+    const resumePlanRes = runNodeScript(HARNESS_GATE, [
+      "--resume-plan",
+      "--repo",
+      dir,
+      "--state-file",
+      stateFile,
+      "--format",
+      "json",
+    ]);
+    assert.equal(resumePlanRes.status, 0, resumePlanRes.stderr);
+    const resumePlan = parseJsonStdout(resumePlanRes);
+    assert.equal(resumePlan.stage1Plan.hasFailedTests, true);
+    assert.equal(resumePlan.stage1Plan.plans[0].runner, "vitest");
+    assert.deepEqual(resumePlan.stage1Plan.plans[0].commands, [
+      ["vitest", "run", "src/calc.test.ts", "-t", "rounds half-up", "--bail=1"],
+    ]);
+
+    // 3. Passing run clears failedTests for stepId and writes reusable Stage 2 record
+    const passCmd = `"${process.execPath}" --test "${okTest}"`;
+    const passRun = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      join(dir, "logs"),
+      "--state-file",
+      stateFile,
+      "--step-id",
+      "unit:calc",
+      "--step-inputs",
+      "src/calc.mjs",
+      "--cmd",
+      passCmd,
+      "--format",
+      "json",
+    ]);
+    assert.equal(passRun.status, 0, passRun.stdout + passRun.stderr);
+    const stateAfterPass = JSON.parse(readFileSync(stateFile, "utf8"));
+    assert.equal(stateAfterPass.failedTests.length, 0);
+    assert.equal(stateAfterPass.steps["unit:calc"].status, "pass");
+    assert.equal(stateAfterPass.steps["unit:calc"].retried, false);
+
+    // 4. --plan --resume --state-file --step-id sees Stage 2 reuse hit, then edit invalidates
+    const planHit = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, [
+        "--plan",
+        "--resume",
+        "--repo",
+        dir,
+        "--state-file",
+        stateFile,
+        "--step-id",
+        "unit:calc",
+        "--step-inputs",
+        "src/calc.mjs",
+        "--cmd",
+        passCmd,
+        "--format",
+        "json",
+      ]),
+    );
+    assert.equal(planHit.stepReuse.reusable, true);
+
+    writeFileSync(srcFile, `export const add = (a, b) => a + b + 1;\n`, "utf8");
+    const planMiss = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, [
+        "--plan",
+        "--resume",
+        "--repo",
+        dir,
+        "--state-file",
+        stateFile,
+        "--step-id",
+        "unit:calc",
+        "--step-inputs",
+        "src/calc.mjs",
+        "--cmd",
+        passCmd,
+        "--format",
+        "json",
+      ]),
+    );
+    assert.equal(planMiss.stepReuse.reusable, false);
+
+    // 5. Passing run with --retried records retried=true and MUST NOT be reusable (ADR 0064)
+    const retriedRun = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      join(dir, "logs"),
+      "--state-file",
+      stateFile,
+      "--step-id",
+      "unit:calc",
+      "--step-inputs",
+      "src/calc.mjs",
+      "--retried",
+      "--cmd",
+      passCmd,
+      "--format",
+      "json",
+    ]);
+    assert.equal(retriedRun.status, 0);
+    const planRetried = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, [
+        "--plan",
+        "--resume",
+        "--repo",
+        dir,
+        "--state-file",
+        stateFile,
+        "--step-id",
+        "unit:calc",
+        "--step-inputs",
+        "src/calc.mjs",
+        "--cmd",
+        passCmd,
+        "--format",
+        "json",
+      ]),
+    );
+    assert.equal(planRetried.stepReuse.reusable, false);
+  });
+});
+
+test("evaluateFailFast implements 3-regime policy (preflight, local, ci circuit breaker) while preserving green records (CAP-40)", async () => {
+  const { evaluateFailFast } = await import(HARNESS_GATE);
+
+  // 1. Preflight regime
+  assert.deepEqual(
+    evaluateFailFast({ regime: "preflight", failedCount: 0, failedPackages: 0, exitCode: 0 }),
+    { halt: false, reason: null, preserveGreenRecords: true },
+  );
+  const preInfra = evaluateFailFast({ regime: "preflight", failedCount: 0, failedPackages: 0, exitCode: 75 });
+  assert.equal(preInfra.halt, true);
+  assert.equal(preInfra.preserveGreenRecords, true);
+
+  // 2. Local regime: stops on 1st failure
+  assert.equal(
+    evaluateFailFast({ regime: "local", failedCount: 0, failedPackages: 0, exitCode: 0 }).halt,
+    false,
+  );
+  const localFirst = evaluateFailFast({ regime: "local", failedCount: 1, failedPackages: 1, exitCode: 1 });
+  assert.equal(localFirst.halt, true);
+  assert.equal(localFirst.preserveGreenRecords, true);
+
+  // 3. CI regime: collects errors up to bounds (<=15 failures AND <3 failed packages), trips circuit breaker beyond
+  assert.equal(
+    evaluateFailFast({ regime: "ci", failedCount: 15, failedPackages: 2, exitCode: 1 }).halt,
+    false,
+  );
+  const ciMaxFails = evaluateFailFast({ regime: "ci", failedCount: 16, failedPackages: 1, exitCode: 1 });
+  assert.equal(ciMaxFails.halt, true);
+  assert.equal(ciMaxFails.reason, "max_failures_exceeded");
+  assert.equal(ciMaxFails.preserveGreenRecords, true);
+
+  const ciMaxPkgs = evaluateFailFast({ regime: "ci", failedCount: 3, failedPackages: 3, exitCode: 1 });
+  assert.equal(ciMaxPkgs.halt, true);
+  assert.equal(ciMaxPkgs.reason, "max_failed_packages_reached");
+  assert.equal(ciMaxPkgs.preserveGreenRecords, true);
+
+  const ciExit75 = evaluateFailFast({ regime: "ci", failedCount: 0, failedPackages: 0, exitCode: 75 });
+  assert.equal(ciExit75.halt, true);
+  assert.equal(ciExit75.preserveGreenRecords, true);
+
+  const ciOom137 = evaluateFailFast({ regime: "ci", failedCount: 0, failedPackages: 0, exitCode: 137 });
+  assert.equal(ciOom137.halt, true);
+  assert.equal(ciOom137.preserveGreenRecords, true);
+
+  // Custom thresholds
+  assert.equal(
+    evaluateFailFast({ regime: "ci", failedCount: 6, failedPackages: 1, exitCode: 1, maxFailures: 5 }).halt,
+    true,
+  );
+  assert.throws(() => evaluateFailFast({ regime: "bogus", failedCount: 0, failedPackages: 0, exitCode: 0 }));
+
+  // CLI validation and execution integration
+  assert.equal(runNodeScript(HARNESS_GATE, ["--cmd", "echo ok", "--regime", "invalid"]).status, 2);
+  assert.equal(runNodeScript(HARNESS_GATE, ["--cmd", "echo ok", "--max-failures", "-1"]).status, 2);
+  assert.equal(runNodeScript(HARNESS_GATE, ["--cmd", "echo ok", "--max-failed-pkgs", "0"]).status, 2);
+
+  withTempDir("hg-regime-", (dir) => {
+    const res = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      join(dir, "logs"),
+      "--regime",
+      "local",
+      "--max-failures",
+      "10",
+      "--max-failed-pkgs",
+      "2",
+      "--parser",
+      "none",
+      "--min-tests",
+      "0",
+      "--cmd",
+      `"${process.execPath}" -e "process.exit(1)"`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(res.status, 1);
+    const data = parseJsonStdout(res);
+    assert.equal(data.failFast.halt, true);
+    assert.equal(data.failFast.preserveGreenRecords, true);
+  });
+});
+
+test("computeLptShards balances descending onto lowest-load shards, defaults unknown to p75/1.0, and enforces break-even gate (CAP-42)", async () => {
+  const { computeLptShards } = await import(HARNESS_GATE);
+
+  // 1. Unknown durations default to p75 of known durations ([2, 4, 6, 8] -> p75 = 6)
+  const balanced = computeLptShards({
+    tests: ["t1", "t2", "t3", "t4", "t_unknown"],
+    durations: { t1: 8, t2: 6, t3: 4, t4: 2 },
+    shards: 2,
+    bootSec: 5, // 2 * 2 * 5 = 20 <= total 26 -> breakEvenMet = true
+  });
+  assert.equal(balanced.defaultDuration, 6);
+  assert.equal(balanced.totalDuration, 26);
+  assert.equal(balanced.breakEvenMet, true);
+  assert.equal(balanced.effectiveShards, 2);
+  // Graham LPT on [8, 6, 6, 4, 2] across 2 shards:
+  // s0: 8 -> +4 -> +2 = 14 (or 8+6=14), s1: 6+6=12 -> makespan = 14
+  assert.equal(balanced.makespan, 14);
+  const allAssigned = balanced.shards.flatMap((s) => s.tests).sort();
+  assert.deepEqual(allAssigned, ["t1", "t2", "t3", "t4", "t_unknown"]);
+
+  // 2. Break-even gate fails (total 26 < 2 * 3 * 30 = 180) -> recommends effectiveShards = 1
+  const belowBreakEven = computeLptShards({
+    tests: ["t1", "t2", "t3", "t4", "t_unknown"],
+    durations: { t1: 8, t2: 6, t3: 4, t4: 2 },
+    shards: 3,
+    bootSec: 30,
+  });
+  assert.equal(belowBreakEven.breakEvenMet, false);
+  assert.equal(belowBreakEven.effectiveShards, 1);
+  assert.equal(belowBreakEven.shards.length, 1);
+  assert.equal(belowBreakEven.shards[0].testCount, 5);
+
+  // 3. No known durations -> default 1.0
+  const noHistory = computeLptShards({
+    tests: ["a", "b", "c"],
+    durations: {},
+    shards: 2,
+    bootSec: 0,
+  });
+  assert.equal(noHistory.defaultDuration, 1.0);
+  assert.equal(noHistory.totalDuration, 3.0);
+  assert.equal(noHistory.effectiveShards, 2);
+});
+
+test("updateDurationEwma clamps outliers, prunes stale keys on fullRun and >=3 partial misses, and skips poisoned runs (TF-11)", async () => {
+  const { updateDurationEwma } = await import(HARNESS_GATE);
+
+  // 1. Clamped EWMA + fullRun stale key pruning
+  const res1 = updateDurationEwma({
+    existing: { "suite::fast": 10, "suite::stalled_test": 10, "suite::deleted_old": 505 },
+    observed: { "suite::fast": 1, "suite::stalled_test": 500, "suite::brand_new": 4 },
+    activeTests: ["suite::fast", "suite::stalled_test", "suite::brand_new"],
+    exitCode: 0,
+    stalled: false,
+    criticalPressure: false,
+    fullRun: true,
+  });
+  assert.equal(res1.updated, true);
+  // fast: clamp(1, 2.5, 30) = 2.5 -> 0.3 * 2.5 + 0.7 * 10 = 7.75
+  assert.equal(res1.durations["suite::fast"], 7.75);
+  // stalled_test: clamp(500, 2.5, 30) = 30 -> 0.3 * 30 + 0.7 * 10 = 16
+  assert.equal(res1.durations["suite::stalled_test"], 16);
+  // brand_new: 4
+  assert.equal(res1.durations["suite::brand_new"], 4);
+  // deleted_old pruned immediately on fullRun!
+  assert.equal("suite::deleted_old" in res1.durations, false);
+  assert.deepEqual(res1.prunedKeys, ["suite::deleted_old"]);
+
+  // 2. Partial runs track missedFullRuns and prune at >= 3
+  let state = {
+    durations: { "suite::keep": 5, "suite::stale": 12 },
+    missedFullRuns: {},
+  };
+  for (let i = 1; i <= 2; i += 1) {
+    state = updateDurationEwma({
+      existing: state,
+      observed: { "suite::keep": 5 },
+      activeTests: ["suite::keep"],
+      exitCode: 0,
+      stalled: false,
+      criticalPressure: false,
+      fullRun: false,
+    });
+    assert.equal("suite::stale" in state.durations, true, `Must keep until 3rd miss (miss #${i})`);
+    assert.equal(state.missedFullRuns["suite::stale"], i);
+  }
+  const miss3 = updateDurationEwma({
+    existing: state,
+    observed: { "suite::keep": 5 },
+    activeTests: ["suite::keep"],
+    exitCode: 0,
+    stalled: false,
+    criticalPressure: false,
+    fullRun: false,
+  });
+  assert.equal("suite::stale" in miss3.durations, false);
+  assert.deepEqual(miss3.prunedKeys, ["suite::stale"]);
+
+  // 3. Poisoned runs (exitCode !== 0, stalled, or criticalPressure) MUST skip updates entirely
+  const base = { "suite::a": 10 };
+  for (const flags of [
+    { exitCode: 1, stalled: false, criticalPressure: false },
+    { exitCode: 0, stalled: true, criticalPressure: false },
+    { exitCode: 0, stalled: false, criticalPressure: true },
+  ]) {
+    const skipped = updateDurationEwma({
+      existing: base,
+      observed: { "suite::a": 25 },
+      activeTests: ["suite::a"],
+      fullRun: true,
+      ...flags,
+    });
+    assert.equal(skipped.updated, false);
+    assert.equal(skipped.durations["suite::a"], 10);
+  }
+});
+
+test("verifyShardCompleteness verifies exact planned==union(junits), catches gaps/dups/extras/corrupt XML without ReDoS, and works via CLI", async () => {
+  const { verifyShardCompleteness } = await import(HARNESS_GATE);
+
+  withTempDir("hg-shards-", (dir) => {
+    const j1 = join(dir, "shard1.xml");
+    const j2 = join(dir, "shard2.xml");
+    const jDup = join(dir, "shard-dup.xml");
+    const jBad = join(dir, "corrupt-redos.xml");
+
+    writeFileSync(
+      j1,
+      `<?xml version="1.0"?><testsuite><testcase classname="pkg" name="t1" time="1.5" /><testcase classname="pkg" name="t2" time="2.5" /></testsuite>\n`,
+      "utf8",
+    );
+    writeFileSync(
+      j2,
+      `<?xml version="1.0"?><testsuite><testcase classname="pkg" name="t3" time="3.0" /></testsuite>\n`,
+      "utf8",
+    );
+    writeFileSync(
+      jDup,
+      `<?xml version="1.0"?><testsuite><testcase classname="pkg" name="t2" time="2.0" /><testcase classname="pkg" name="t_extra" time="1.0" /></testsuite>\n`,
+      "utf8",
+    );
+    // Adversarial 100KB malformed tag without closing '>' -> must finish linearly in < 100ms
+    writeFileSync(jBad, `<testsuite><testcase ${"a='x' ".repeat(16000)}`, "utf8");
+
+    // 1. Exact union match
+    const okRes = verifyShardCompleteness({
+      plannedTests: ["pkg::t1", "pkg::t2", "pkg::t3"],
+      junitFiles: [j1, j2],
+    });
+    assert.equal(okRes.ok, true);
+    assert.deepEqual(okRes.notRun, []);
+    assert.deepEqual(okRes.runTwice, []);
+    assert.deepEqual(okRes.notSelected, []);
+    assert.deepEqual(okRes.unreadableFiles, []);
+
+    // 2. Detects notRun, runTwice, notSelected
+    const mismatchRes = verifyShardCompleteness({
+      plannedTests: ["pkg::t1", "pkg::t2", "pkg::t3"],
+      junitFiles: [j1, jDup],
+    });
+    assert.equal(mismatchRes.ok, false);
+    assert.deepEqual(mismatchRes.notRun, ["pkg::t3"]);
+    assert.deepEqual(mismatchRes.runTwice, ["pkg::t2"]);
+    assert.deepEqual(mismatchRes.notSelected, ["pkg::t_extra"]);
+
+    // 3. Linear handling of huge malformed XML (zero ReDoS)
+    const t0 = Date.now();
+    const badRes = verifyShardCompleteness({
+      plannedTests: ["pkg::t1"],
+      junitFiles: [jBad, join(dir, "missing.xml")],
+    });
+    const elapsedMs = Date.now() - t0;
+    assert.equal(badRes.ok, false);
+    assert.equal(badRes.unreadableFiles.length, 2);
+    assert.ok(elapsedMs < 500, `JUnit parser took ${elapsedMs}ms on adversarial malformed XML`);
+
+    // 4. End-to-end CLI: --shard-plan, --update-durations, and --shard-junits verification
+    const testsFile = join(dir, "tests.txt");
+    const durationsFile = join(dir, "durations.json");
+    writeFileSync(testsFile, `pkg::t1\npkg::t2\npkg::t3\n`, "utf8");
+    writeFileSync(durationsFile, JSON.stringify({ "pkg::t1": 10, "pkg::t2": 4, "pkg::stale": 99 }), "utf8");
+
+    const planCli = runNodeScript(HARNESS_GATE, [
+      "--shard-plan",
+      "--shards",
+      "2",
+      "--boot-sec",
+      "1",
+      "--tests-file",
+      testsFile,
+      "--durations-file",
+      durationsFile,
+      "--format",
+      "json",
+    ]);
+    assert.equal(planCli.status, 0, planCli.stderr);
+    const planJson = parseJsonStdout(planCli);
+    assert.equal(planJson.effectiveShards, 2);
+    assert.equal(planJson.breakEvenMet, true);
+
+    // Verify exact shards CLI -> exit 0
+    const verifyOk = runNodeScript(HARNESS_GATE, [
+      "--tests-file",
+      testsFile,
+      "--shard-junits",
+      `${j1},${j2}`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(verifyOk.status, 0, verifyOk.stdout + verifyOk.stderr);
+    assert.equal(parseJsonStdout(verifyOk).ok, true);
+
+    // Verify mismatched shards CLI -> exit 1
+    const verifyFail = runNodeScript(HARNESS_GATE, [
+      "--tests-file",
+      testsFile,
+      "--shard-junits",
+      `${j1},${jDup}`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(verifyFail.status, 1);
+    assert.deepEqual(parseJsonStdout(verifyFail).notRun, ["pkg::t3"]);
+
+    // Update durations CLI with --full-run -> updates EWMA and prunes pkg::stale!
+    const updCli = runNodeScript(HARNESS_GATE, [
+      "--update-durations",
+      "--durations-file",
+      durationsFile,
+      "--tests-file",
+      testsFile,
+      "--shard-junits",
+      `${j1},${j2}`,
+      "--full-run",
+      "--format",
+      "json",
+    ]);
+    assert.equal(updCli.status, 0, updCli.stdout + updCli.stderr);
+    const updatedDisk = JSON.parse(readFileSync(durationsFile, "utf8"));
+    assert.equal("pkg::stale" in updatedDisk.durations, false);
+    assert.equal(updatedDisk.durations["pkg::t3"], 3);
+  });
 });

@@ -1,28 +1,57 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import {
+  accessSync,
+  constants as fsConstants,
   existsSync,
+  lstatSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   rmSync,
   statSync,
   statfsSync,
   writeFileSync,
 } from "node:fs";
-import { hostname, tmpdir } from "node:os";
-import { isAbsolute, join, resolve } from "node:path";
+import {
+  availableParallelism,
+  freemem,
+  hostname,
+  loadavg,
+  tmpdir,
+  totalmem,
+} from "node:os";
+import { basename, delimiter, isAbsolute, join, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage:
   Execution mode:
     node skills/harness-gating/scripts/harness-gate.mjs --cmd <command> [options]
 
-  Plan mode:
-    node skills/harness-gating/scripts/harness-gate.mjs --plan [options]
+  Probe & Adaptive Workers mode:
+    node skills/harness-gating/scripts/harness-gate.mjs --probe [--sample-sec 0|1] [options]
+    node skills/harness-gating/scripts/harness-gate.mjs --workers-for <profile> [options]
 
-Cross-OS test execution wrapper, atomic heavy-slot lock, hook integrity guard,
-coverage drop floor, baseline test lock, and HEAD^{tree} resumable plan helper.
+  Preflight mode:
+    node skills/harness-gating/scripts/harness-gate.mjs --preflight [options]
+
+  Plan & 2-Stage Resume mode:
+    node skills/harness-gating/scripts/harness-gate.mjs --plan [options]
+    node skills/harness-gating/scripts/harness-gate.mjs --resume-plan [--state-file <path>] [options]
+
+  LPT Sharding & Duration EWMA mode:
+    node skills/harness-gating/scripts/harness-gate.mjs --shard-plan --tests-file <path> --shards <K> [options]
+    node skills/harness-gating/scripts/harness-gate.mjs --tests-file <path> --shard-junits <csv> [options]
+    node skills/harness-gating/scripts/harness-gate.mjs --update-durations --durations-file <path> --shard-junits <csv> [options]
+
+Cross-OS test execution wrapper, adaptive CPU/RAM/cgroup sizing, fast preflight,
+2-stage post-fix resume, 3-regime fail-fast, LPT sharding with TF-11 pruning,
+atomic heavy-slot lock, hook integrity guard, coverage drop floor, baseline test
+lock, and unconditional process-group teardown.
 
 Execution Options:
   --cmd <command>                 Command to execute (required in execution mode)
@@ -40,30 +69,70 @@ Execution Options:
   --heavy-slot                    Serialize execution behind an atomic cross-OS lockdir + disk floor
   --slot-name <name>              Heavy-slot lock name (default: default)
   --slot-timeout-sec <n>          Max seconds to wait for heavy-slot lock (default: 60)
-  --min-disk-gb <n>               Minimum free disk space in GiB for --heavy-slot (default: 5)
+  --min-disk-gb <n>               Minimum free disk space in GiB (default: 5)
   --timeout-sec <n>               Wall-clock command timeout in seconds (default: 600)
+  --drain-ms <n>                  Graceful signal drain before SIGKILL in ms (default: 1000, rec: 800-2000)
   --stamp-dir <dir>               Directory to write HEAD^{tree} pass stamp on clean exit 0
+  --state-file <path>             Atomic .gate-state.json path for 2-stage resume persistence
+  --step-id <id>                  Logical step identifier for .gate-state.json caching
+  --step-inputs <csv>             Comma-separated working-tree input paths (empty/unmapped fails open)
+  --retried                       Mark step as retried (blocks Stage 2 cache reuse)
+  --stochastic                    Mark step as stochastic (blocks cross-commit Stage 2 reuse)
+  --junit-file <path>             JUnit XML report path to record failed test IDs in state
+  --runner <name>                 vitest|playwright|jest|nextest|pytest|go|xcodebuild
+  --regime <kind>                 Fail-fast regime: preflight | local | ci
+  --max-failures <n>              CI regime circuit-breaker failure threshold (default: 15)
+  --max-failed-pkgs <n>           CI regime circuit-breaker package threshold (default: 3)
   --format <fmt>                  json | text (default: json)
 
-Plan Options:
-  --plan                          Compute fail-open diff scope and HEAD^{tree} resume status
+Probe, Workers & Preflight Options:
+  --probe                         Probe host/container CPU, RAM, cgroup v2, PSI, FD limit, and disk
+  --workers-for <profile>         Compute dynamic W for: unit|ts-build|browser-unit|e2e-browser|pg-integration|rust-nextest|ios-sim
+  --sample-sec <0|1>              Telemetry sample window in seconds (default: 0 for <100ms probe)
+  --other-slots <n>               Number of active co-tenant heavy slots (default: 0)
+  --max-connections <n>           Database max_connections budget for pg-integration profile
+  --pool-max <n>                  Per-worker DB pool max for pg-integration profile
+  --preflight                     Run <3s infra admission check (disk, pressure, FD warn, env, bins, tree, hooks)
+  --require-bins <csv>            Comma-separated executables required on PATH in --preflight
+  --check-clean                   Require clean git working tree in --preflight
+
+Plan & Resume Options:
+  --plan                          Compute fail-open diff scope and HEAD^{tree} / Stage 2 resume status
+  --resume-plan                   Emit Stage 1 failed-first runner commands from .gate-state.json
   --base <ref>                    Base git ref for changed-file diff
   --config <path>                 Optional .gate-plan.json config path
-  --resume                        Check --stamp-dir for an existing clean HEAD^{tree} stamp
-  --stamp-dir <dir>               Directory holding HEAD^{tree} stamp files
-  --format <fmt>                  json | text (default: json)
+  --resume                        Check --stamp-dir and/or --state-file for reuse status
+  --vitest-version <semver>       Installed Vitest version (enables --last-failed on >= 5.1 with --vitest-cache)
+  --vitest-cache                  Indicate Vitest failure cache is present
+  --last-failed-file <path>       Playwright last-run JSON file (verified non-empty before --last-failed)
+
+LPT Sharding & Duration EWMA Options:
+  --shard-plan                    Build balanced Graham LPT shards with break-even gate
+  --shards <K>                    Requested shard count (positive integer, default: 1)
+  --durations-file <path>         JSON file storing per-test duration history and miss counts
+  --tests-file <path>             Newline-delimited or JSON array file of planned/active test IDs
+  --boot-sec <n>                  Per-shard boot overhead in seconds for 2*K*boot break-even check (default: 0)
+  --update-durations              Update durations file via clamped EWMA with TF-11 stale key pruning
+  --shard-junits <csv>            Comma-separated JUnit XML files for completeness check and/or duration update
+  --full-run                      Mark duration update as a full suite run (prunes missing keys immediately)
+  --stalled                       Mark run as stalled (skips EWMA update to prevent outlier poisoning)
+  --critical-pressure             Mark run as under critical pressure (skips EWMA update)
+  --run-exit-code <n>             Suite exit code for --update-durations guard (default: 0)
   -h, --help                      Show this help and exit 0
 
 Exit codes:
   0    Pass
-  1    Wrapped command failed or runtime error
+  1    Wrapped command failed, shard mismatch, or runtime error
   2    Usage or parse error
   7    Executed test count below --min-tests
   8    Coverage drop exceeded --max-drop-pp
   9    Locked baseline test modified
   11   Tampered or invalid core.hooksPath
-  75   Heavy-slot busy or free disk below --min-disk-gb
+  75   Infra/admission failure (heavy-slot busy, low disk, critical pressure, preflight fault)
   124  Command wall-clock timeout exceeded
+  129  Terminated by SIGHUP after process-group teardown
+  130  Terminated by SIGINT / SIGBREAK after process-group teardown
+  143  Terminated by SIGTERM after process-group teardown
 `;
 
 const ENV_KEYS_TO_STRIP = [
@@ -197,6 +266,1888 @@ function isPidAlive(pid) {
   } catch (err) {
     return err && err.code === "EPERM";
   }
+}
+
+// ============================================================================
+// Adaptive Host / Container Telemetry Probe & Dynamic Worker Sizing (CAP-15v2)
+// ============================================================================
+
+const WORKLOAD_PROFILES = {
+  unit: {
+    cpuW: 0.5,
+    ramWGb: 0.35,
+    extraReserveGb: 0,
+    knob: "--maxWorkers=W / -n W / -p W",
+    computeCap: ({ cEff }) => (cEff <= 2 ? Math.max(1, cEff) : Math.min(12, Math.floor(0.65 * cEff))),
+  },
+  "ts-build": {
+    cpuW: 1.0,
+    ramWGb: 2.0,
+    extraReserveGb: 0,
+    knob: "turbo --concurrency=W",
+    computeCap: ({ mAvailGb }) => Math.max(1, Math.min(4, Math.floor(mAvailGb / 2.0))),
+  },
+  "browser-unit": {
+    cpuW: 1.2,
+    ramWGb: 1.25,
+    extraReserveGb: 0,
+    knob: "--maxWorkers=W",
+    computeCap: ({ cEff }) => Math.max(1, Math.min(6, Math.floor(cEff / 2))),
+  },
+  "e2e-browser": {
+    cpuW: 1.5,
+    ramWGb: 2.0,
+    extraReserveGb: 0,
+    knob: "playwright --workers=W",
+    computeCap: ({ cEff }) => Math.max(1, Math.min(8, Math.floor(cEff / 2))),
+  },
+  "pg-integration": {
+    cpuW: 1.5,
+    ramWGb: 2.5,
+    extraReserveGb: 0,
+    knob: "-j W + template_*",
+    computeCap: ({ maxConnections, poolMax }) => {
+      if (Number.isFinite(maxConnections) && maxConnections > 0) {
+        const effectivePool = Number.isFinite(poolMax) && poolMax > 0 ? poolMax : 10;
+        return Math.max(1, Math.min(4, Math.floor((0.7 * maxConnections) / effectivePool)));
+      }
+      return 4;
+    },
+  },
+  "rust-nextest": {
+    cpuW: 1.0,
+    ramWGb: 1.0,
+    extraReserveGb: 0,
+    knob: "CARGO_BUILD_JOBS=W / nextest -j W",
+    computeCap: ({ cAvail }) => Math.max(1, cAvail),
+  },
+  "ios-sim": {
+    cpuW: 2.5,
+    ramWGb: 7.0,
+    extraReserveGb: 4.0,
+    knob: "GATE_SIMULATORS=W (test-without-building)",
+    computeCap: () => 3,
+  },
+};
+
+export function parseMacVmStat(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) return null;
+  const pageSizeMatch = /page size of\s+(\d+)\s+bytes/i.exec(rawText);
+  const freeMatch = /^Pages free:\s+(\d+)/m.exec(rawText);
+  if (!pageSizeMatch && !freeMatch) return null;
+
+  const pageSize = pageSizeMatch ? Number(pageSizeMatch[1]) : 4096;
+  if (!Number.isFinite(pageSize) || pageSize <= 0) return null;
+
+  const readField = (re) => {
+    const m = re.exec(rawText);
+    return m ? Number(m[1]) : 0;
+  };
+  const pagesFree = readField(/^Pages free:\s+(\d+)/m);
+  const pagesSpeculative = readField(/^Pages speculative:\s+(\d+)/m);
+  const pagesPurgeable = readField(/^Pages purgeable:\s+(\d+)/m);
+  const fileBackedPages = readField(/^File-backed pages:\s+(\d+)/m);
+  const swapouts = readField(/^Swapouts:\s+(\d+)/m);
+
+  const headroomPages = pagesFree + pagesSpeculative + pagesPurgeable + fileBackedPages;
+  const mHeadroomGb = Number(((headroomPages * pageSize) / 1024 ** 3).toFixed(4));
+
+  return {
+    pageSize,
+    pagesFree,
+    pagesSpeculative,
+    pagesPurgeable,
+    fileBackedPages,
+    headroomPages,
+    mHeadroomGb,
+    swapouts,
+  };
+}
+
+function countLinuxCpuset(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed) return null;
+  let total = 0;
+  for (const part of trimmed.split(",")) {
+    const seg = part.trim();
+    if (!seg) continue;
+    const dashIdx = seg.indexOf("-");
+    if (dashIdx >= 0) {
+      const start = Number(seg.slice(0, dashIdx));
+      const end = Number(seg.slice(dashIdx + 1));
+      if (!Number.isInteger(start) || !Number.isInteger(end) || end < start || start < 0) {
+        return null;
+      }
+      total += end - start + 1;
+    } else {
+      const single = Number(seg);
+      if (!Number.isInteger(single) || single < 0) return null;
+      total += 1;
+    }
+  }
+  return total > 0 ? total : null;
+}
+
+function parseLinuxCpuMax(raw) {
+  if (typeof raw !== "string") return null;
+  const parts = raw.trim().split(/\s+/);
+  if (parts.length < 2 || parts[0] === "max") return null;
+  const quota = Number(parts[0]);
+  const period = Number(parts[1]);
+  if (!Number.isFinite(quota) || !Number.isFinite(period) || quota <= 0 || period <= 0) {
+    return null;
+  }
+  return Math.max(1, Math.floor(quota / period));
+}
+
+function parsePositiveLimitBytes(raw) {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (!trimmed || trimmed === "max") return null;
+  const val = Number(trimmed);
+  return Number.isFinite(val) && val > 0 ? val : null;
+}
+
+function parsePsiMetrics(raw) {
+  if (typeof raw !== "string" || !raw.trim()) {
+    return { some: "unavailable", full: "unavailable" };
+  }
+  const someM = /^some\b[^\n]*\bavg10=(\d+(?:\.\d+)?)/m.exec(raw);
+  const fullM = /^full\b[^\n]*\bavg10=(\d+(?:\.\d+)?)/m.exec(raw);
+  return {
+    some: someM ? Number(someM[1]) : "unavailable",
+    full: fullM ? Number(fullM[1]) : "unavailable",
+  };
+}
+
+export function parseLinuxCgroup(input) {
+  const {
+    hostNproc = 1,
+    hostMemTotalBytes = null,
+    hostMemAvailableBytes = null,
+    procMeminfo = null,
+    procSelfCgroup = null,
+    isV2 = null,
+    cgroupControllers = null,
+    cpusetEffective = null,
+    cpuMax = null,
+    ancestorCpuMax = [],
+    memoryMax = null,
+    memoryHigh = null,
+    ancestorMemoryLimits = [],
+    memoryCurrent = null,
+    memoryStat = null,
+    memoryPressure = null,
+    cpuPressure = null,
+  } = input ?? {};
+
+  let memTotalBytes = hostMemTotalBytes;
+  let memAvailBytes = hostMemAvailableBytes;
+  if (typeof procMeminfo === "string" && procMeminfo.trim()) {
+    const totalM = /^MemTotal:\s+(\d+)\s*kB/m.exec(procMeminfo);
+    const availM = /^MemAvailable:\s+(\d+)\s*kB/m.exec(procMeminfo);
+    if (totalM) memTotalBytes = Number(totalM[1]) * 1024;
+    if (availM) memAvailBytes = Number(availM[1]) * 1024;
+  }
+
+  let cgroupPath = null;
+  if (typeof procSelfCgroup === "string") {
+    const v2Line = /^0::(.*)$/m.exec(procSelfCgroup);
+    if (v2Line) {
+      cgroupPath = v2Line[1].trim() || "/";
+    }
+  }
+
+  const detectedV2 =
+    typeof isV2 === "boolean"
+      ? isV2
+      : typeof cgroupControllers === "string" && cgroupControllers.trim().length > 0;
+
+  const cpuCandidates = [Math.max(1, Number(hostNproc) || 1)];
+  if (detectedV2) {
+    const cpusetCount = countLinuxCpuset(cpusetEffective);
+    if (cpusetCount !== null) cpuCandidates.push(cpusetCount);
+    const allCpuMax = [cpuMax, ...(Array.isArray(ancestorCpuMax) ? ancestorCpuMax : [])];
+    for (const entry of allCpuMax) {
+      const quotaCpus = parseLinuxCpuMax(entry);
+      if (quotaCpus !== null) cpuCandidates.push(quotaCpus);
+    }
+  }
+  const cEff = Math.max(1, Math.min(...cpuCandidates));
+
+  const cgMemLimits = [];
+  if (detectedV2) {
+    const allMemEntries = [
+      { memoryMax, memoryHigh },
+      ...(Array.isArray(ancestorMemoryLimits) ? ancestorMemoryLimits : []),
+    ];
+    for (const entry of allMemEntries) {
+      if (!entry || typeof entry !== "object") continue;
+      const maxB = parsePositiveLimitBytes(entry.memoryMax);
+      const highB = parsePositiveLimitBytes(entry.memoryHigh);
+      if (maxB !== null) cgMemLimits.push(maxB);
+      if (highB !== null) cgMemLimits.push(highB);
+    }
+  }
+
+  const mCgLimitBytes = cgMemLimits.length > 0 ? Math.min(...cgMemLimits) : null;
+  const effMemCandidates = [];
+  if (Number.isFinite(memTotalBytes) && memTotalBytes > 0) effMemCandidates.push(memTotalBytes);
+  if (mCgLimitBytes !== null) effMemCandidates.push(mCgLimitBytes);
+  const mEffBytes = effMemCandidates.length > 0 ? Math.min(...effMemCandidates) : 0;
+  const mEffGb = Number((mEffBytes / 1024 ** 3).toFixed(4));
+
+  let headroomBytes = Number.isFinite(memAvailBytes) && memAvailBytes >= 0 ? memAvailBytes : 0;
+  if (detectedV2 && mCgLimitBytes !== null && typeof memoryCurrent === "string") {
+    const curVal = Number(memoryCurrent.trim());
+    if (Number.isFinite(curVal) && curVal >= 0) {
+      let inactiveFile = 0;
+      if (typeof memoryStat === "string") {
+        const inactM = /^inactive_file\s+(\d+)/m.exec(memoryStat);
+        if (inactM) inactiveFile = Number(inactM[1]);
+      }
+      const netUsed = Math.max(0, curVal - inactiveFile);
+      const cgHeadroom = Math.max(0, mCgLimitBytes - netUsed);
+      headroomBytes =
+        Number.isFinite(memAvailBytes) && memAvailBytes >= 0
+          ? Math.min(memAvailBytes, cgHeadroom)
+          : cgHeadroom;
+    }
+  }
+  const mHeadroomGb = Number((headroomBytes / 1024 ** 3).toFixed(4));
+
+  const memPsi = parsePsiMetrics(memoryPressure);
+  const cpuPsi = parsePsiMetrics(cpuPressure);
+
+  return {
+    cgroupVersion: detectedV2 ? "v2" : "fallback",
+    cgroupPath,
+    cEff,
+    mEffGb,
+    mHeadroomGb,
+    mCgLimitGb: mCgLimitBytes !== null ? Number((mCgLimitBytes / 1024 ** 3).toFixed(4)) : null,
+    psiMemSome: memPsi.some,
+    psiMemFull: memPsi.full,
+    psiCpuSome: cpuPsi.some,
+  };
+}
+
+function readTextIfExists(filePath) {
+  try {
+    if (!existsSync(filePath)) return null;
+    return readFileSync(filePath, "utf8");
+  } catch {
+    return null;
+  }
+}
+
+function probeFdLimits() {
+  if (process.platform === "win32") {
+    return { soft: null, hard: null, lowWarning: false };
+  }
+  const res = spawnSync("sh", ["-c", "ulimit -Sn; ulimit -Hn"], {
+    encoding: "utf8",
+    env: sanitizedEnv(),
+  });
+  if (res.status !== 0) {
+    return { soft: null, hard: null, lowWarning: false };
+  }
+  const lines = res.stdout.trim().split(/\r?\n/);
+  const parseLimit = (raw) => {
+    if (!raw) return null;
+    const t = raw.trim().toLowerCase();
+    if (t === "unlimited") return "unlimited";
+    const n = Number(t);
+    return Number.isFinite(n) ? n : null;
+  };
+  const soft = parseLimit(lines[0]);
+  const hard = parseLimit(lines[1]);
+  const lowWarning = typeof soft === "number" && soft < 8192;
+  return { soft, hard, lowWarning };
+}
+
+function parseLinuxProcStatCpu(raw) {
+  if (typeof raw !== "string") return null;
+  const line = /^cpu\s+(.+)$/m.exec(raw);
+  if (!line) return null;
+  const nums = line[1].trim().split(/\s+/).map(Number);
+  if (nums.length < 4 || nums.some((n) => !Number.isFinite(n))) return null;
+  const idle = nums[3] + (nums[4] ?? 0);
+  const total = nums.reduce((acc, v) => acc + v, 0);
+  return { idle, total };
+}
+
+function parseLinuxPswpout(raw) {
+  if (typeof raw !== "string") return null;
+  const m = /^pswpout\s+(\d+)/m.exec(raw);
+  return m ? Number(m[1]) : null;
+}
+
+async function probeHostResources({ repoDir, sampleSec = 0 }) {
+  const freeDiskGb = checkFreeDiskGb(repoDir);
+  const fdLimit = probeFdLimits();
+  const load1 = Number((loadavg()[0] ?? 0).toFixed(3));
+  const fallbackCeff = Math.max(1, typeof availableParallelism === "function" ? availableParallelism() : 1);
+  const fallbackMeffGb = Number((totalmem() / 1024 ** 3).toFixed(4));
+  const fallbackHeadroomGb = Number((freemem() / 1024 ** 3).toFixed(4));
+  const fallbackCidle = Number(Math.max(0, fallbackCeff - load1).toFixed(3));
+
+  if (process.platform === "darwin") {
+    const sysRes = spawnSync(
+      "sysctl",
+      ["-n", "hw.ncpu", "hw.memsize", "kern.memorystatus_vm_pressure_level"],
+      { encoding: "utf8", env: sanitizedEnv() },
+    );
+    const vmEnv = { ...sanitizedEnv(), LC_ALL: "C" };
+    const vm0Res = spawnSync("vm_stat", [], { encoding: "utf8", env: vmEnv });
+    const vm0 = vm0Res.status === 0 ? parseMacVmStat(vm0Res.stdout) : null;
+
+    if (sysRes.status === 0 && vm0) {
+      const sysLines = sysRes.stdout.trim().split(/\r?\n/);
+      const cEff = Math.max(1, Number(sysLines[0]) || fallbackCeff);
+      const memBytes = Number(sysLines[1]) || totalmem();
+      const mEffGb = Number((memBytes / 1024 ** 3).toFixed(4));
+      const pressureLevel = Number(sysLines[2]) || 1;
+      let mHeadroomGb = vm0.mHeadroomGb;
+      let swapoutsDelta = 0;
+      let cIdle = Number(Math.max(0, cEff - load1).toFixed(3));
+
+      if (sampleSec === 1) {
+        const ioRes = spawnSync("iostat", ["-n0", "-c", "2", "-w", "1"], {
+          encoding: "utf8",
+          env: vmEnv,
+        });
+        const vm1Res = spawnSync("vm_stat", [], { encoding: "utf8", env: vmEnv });
+        const vm1 = vm1Res.status === 0 ? parseMacVmStat(vm1Res.stdout) : null;
+        if (vm1) {
+          mHeadroomGb = vm1.mHeadroomGb;
+          swapoutsDelta = Math.max(0, vm1.swapouts - vm0.swapouts);
+        }
+        if (ioRes.status === 0) {
+          const numericLines = ioRes.stdout
+            .split(/\r?\n/)
+            .map((l) => l.trim())
+            .filter((l) => /^\d+/.test(l));
+          const lastLine = numericLines.at(-1);
+          if (lastLine) {
+            const cols = lastLine.split(/\s+/);
+            const idlePct = Number(cols[2]);
+            if (Number.isFinite(idlePct)) {
+              cIdle = Number(((idlePct / 100) * cEff).toFixed(3));
+            }
+          }
+        }
+      }
+
+      return {
+        platform: "darwin",
+        degraded: false,
+        sampledSec: sampleSec,
+        cEff,
+        mEffGb,
+        mHeadroomGb,
+        cIdle,
+        load1,
+        pressureLevel,
+        swapoutsDelta,
+        freeDiskGb,
+        fdLimit,
+      };
+    }
+
+    return {
+      platform: "darwin",
+      degraded: true,
+      sampledSec: sampleSec,
+      cEff: fallbackCeff,
+      mEffGb: fallbackMeffGb,
+      mHeadroomGb: fallbackHeadroomGb,
+      cIdle: fallbackCidle,
+      load1,
+      pressureLevel: 1,
+      swapoutsDelta: 0,
+      freeDiskGb,
+      fdLimit,
+    };
+  }
+
+  if (process.platform === "linux") {
+    const procMeminfo = readTextIfExists("/proc/meminfo");
+    const procSelfCgroup = readTextIfExists("/proc/self/cgroup");
+    const rootControllers = readTextIfExists("/sys/fs/cgroup/cgroup.controllers");
+    const isV2 = rootControllers !== null && rootControllers.trim().length > 0;
+
+    let leafDir = "/sys/fs/cgroup";
+    const ancestorCpuMax = [];
+    const ancestorMemoryLimits = [];
+    if (isV2 && procSelfCgroup) {
+      const m = /^0::(.*)$/m.exec(procSelfCgroup);
+      const rel = m ? m[1].trim().replace(/^\/+/, "") : "";
+      const parts = rel ? rel.split("/").filter(Boolean) : [];
+      let cur = "/sys/fs/cgroup";
+      for (let i = 0; i < parts.length; i += 1) {
+        const next = join(cur, parts[i]);
+        if (!existsSync(next)) break;
+        if (i < parts.length - 1) {
+          const aCpu = readTextIfExists(join(next, "cpu.max"));
+          if (aCpu) ancestorCpuMax.push(aCpu);
+          ancestorMemoryLimits.push({
+            memoryMax: readTextIfExists(join(next, "memory.max")),
+            memoryHigh: readTextIfExists(join(next, "memory.high")),
+          });
+        }
+        cur = next;
+      }
+      leafDir = cur;
+    }
+
+    const cg = parseLinuxCgroup({
+      hostNproc: fallbackCeff,
+      hostMemTotalBytes: totalmem(),
+      hostMemAvailableBytes: freemem(),
+      procMeminfo,
+      procSelfCgroup,
+      isV2,
+      cgroupControllers: rootControllers,
+      cpusetEffective: isV2 ? readTextIfExists(join(leafDir, "cpuset.cpus.effective")) : null,
+      cpuMax: isV2 ? readTextIfExists(join(leafDir, "cpu.max")) : null,
+      ancestorCpuMax,
+      memoryMax: isV2 ? readTextIfExists(join(leafDir, "memory.max")) : null,
+      memoryHigh: isV2 ? readTextIfExists(join(leafDir, "memory.high")) : null,
+      ancestorMemoryLimits,
+      memoryCurrent: isV2 ? readTextIfExists(join(leafDir, "memory.current")) : null,
+      memoryStat: isV2 ? readTextIfExists(join(leafDir, "memory.stat")) : null,
+      memoryPressure:
+        (isV2 ? readTextIfExists(join(leafDir, "memory.pressure")) : null) ??
+        readTextIfExists("/proc/pressure/memory"),
+      cpuPressure:
+        (isV2 ? readTextIfExists(join(leafDir, "cpu.pressure")) : null) ??
+        readTextIfExists("/proc/pressure/cpu"),
+    });
+
+    let cIdle = Number(Math.max(0, cg.cEff - load1).toFixed(3));
+    let swapoutsDelta = 0;
+    if (sampleSec === 1) {
+      const cpu0 = parseLinuxProcStatCpu(readTextIfExists("/proc/stat"));
+      const swap0 = parseLinuxPswpout(readTextIfExists("/proc/vmstat"));
+      await sleep(1000);
+      const cpu1 = parseLinuxProcStatCpu(readTextIfExists("/proc/stat"));
+      const swap1 = parseLinuxPswpout(readTextIfExists("/proc/vmstat"));
+      if (cpu0 && cpu1 && cpu1.total > cpu0.total) {
+        const idleFrac = Math.max(0, Math.min(1, (cpu1.idle - cpu0.idle) / (cpu1.total - cpu0.total)));
+        cIdle = Number((idleFrac * cg.cEff).toFixed(3));
+      }
+      if (swap0 !== null && swap1 !== null) {
+        swapoutsDelta = Math.max(0, swap1 - swap0);
+      }
+    }
+
+    return {
+      platform: "linux",
+      degraded: procMeminfo === null,
+      sampledSec: sampleSec,
+      cgroupVersion: cg.cgroupVersion,
+      cgroupPath: cg.cgroupPath,
+      cEff: cg.cEff,
+      mEffGb: cg.mEffGb,
+      mHeadroomGb: cg.mHeadroomGb,
+      mCgLimitGb: cg.mCgLimitGb,
+      cIdle,
+      load1,
+      psiMemSome: cg.psiMemSome,
+      psiMemFull: cg.psiMemFull,
+      psiCpuSome: cg.psiCpuSome,
+      swapoutsDelta,
+      freeDiskGb,
+      fdLimit,
+    };
+  }
+
+  return {
+    platform: process.platform,
+    degraded: false,
+    sampledSec: sampleSec,
+    cEff: fallbackCeff,
+    mEffGb: fallbackMeffGb,
+    mHeadroomGb: fallbackHeadroomGb,
+    cIdle: fallbackCidle,
+    load1,
+    swapoutsDelta: 0,
+    freeDiskGb,
+    fdLimit,
+  };
+}
+
+function isCriticalPressure(probe) {
+  if (!probe || typeof probe !== "object") return false;
+  if (probe.platform === "darwin" && Number(probe.pressureLevel) >= 4) {
+    return true;
+  }
+  if (
+    probe.platform === "linux" &&
+    typeof probe.psiMemFull === "number" &&
+    Number.isFinite(probe.psiMemFull) &&
+    probe.psiMemFull >= 10
+  ) {
+    return true;
+  }
+  return false;
+}
+
+export function computeWorkers(probe, options = {}) {
+  const {
+    profile = "unit",
+    otherSlots = 0,
+    minDiskGb = 5,
+    maxConnections = null,
+    poolMax = null,
+  } = options;
+
+  const spec = WORKLOAD_PROFILES[profile];
+  if (!spec) {
+    throw new Error(
+      `Unknown workload profile "${profile}" (expected one of: ${Object.keys(WORKLOAD_PROFILES).join(", ")})`,
+    );
+  }
+
+  const cEff = Math.max(1, Number(probe?.cEff) || 1);
+  const mEffGb = Math.max(0, Number(probe?.mEffGb) || 0);
+  const mHeadroomGb = Math.max(0, Number(probe?.mHeadroomGb) || 0);
+  const freeDiskGb = Number.isFinite(probe?.freeDiskGb) ? probe.freeDiskGb : Infinity;
+  const swapoutsDelta = Number(probe?.swapoutsDelta) || 0;
+  const cIdle =
+    typeof probe?.cIdle === "number" && Number.isFinite(probe.cIdle) ? probe.cIdle : cEff;
+
+  const cReserve = cEff >= 4 ? Math.max(1, Math.round(0.12 * cEff)) : 0;
+  const cCotenant = Math.max(0, otherSlots) * Math.max(1, Math.round(0.12 * cEff));
+  const mReserveGb = Number((Math.max(1.5, 0.12 * mEffGb) + spec.extraReserveGb).toFixed(4));
+
+  const cBudget = Math.max(1, cEff - cReserve - cCotenant);
+  const cAvail = Math.max(1, Math.min(cBudget, Math.max(1, Math.round(cIdle))));
+  const mAvailGb = Number(Math.max(0, mHeadroomGb - mReserveGb).toFixed(4));
+  const wCap = Math.max(1, spec.computeCap({ cEff, cAvail, mAvailGb, maxConnections, poolMax }));
+
+  // Hard refusal checks (exit 75)
+  let refusalReason = null;
+  if (freeDiskGb < minDiskGb) {
+    refusalReason = "disk_below_floor";
+  } else if (mHeadroomGb < spec.ramWGb + 0.5) {
+    refusalReason = "memory_headroom_critical";
+  } else if (isCriticalPressure(probe)) {
+    refusalReason = "critical_memory_pressure";
+  }
+
+  if (refusalReason !== null) {
+    return {
+      ok: false,
+      admitted: false,
+      exitCode: 75,
+      refusalReason,
+      profile,
+      knob: spec.knob,
+      workers: 0,
+      forcedSerial: false,
+      forcedSerialReasons: [],
+      cEff,
+      cReserve,
+      cCotenant,
+      cAvail,
+      mEffGb,
+      mHeadroomGb,
+      mReserveGb,
+      mAvailGb,
+      wCap,
+    };
+  }
+
+  const wCpu = Math.floor(cAvail / spec.cpuW);
+  const wMem = Math.floor(mAvailGb / spec.ramWGb);
+  let workers = Math.max(1, Math.min(wCap, wCpu, wMem));
+
+  const forcedSerialReasons = [];
+  if (probe?.platform === "darwin" && Number(probe?.pressureLevel) >= 2) {
+    forcedSerialReasons.push("darwin_memory_pressure_warn");
+  }
+  if (swapoutsDelta > 0) {
+    forcedSerialReasons.push("active_swapouts");
+  }
+  if (cIdle < 0.35 * cEff) {
+    forcedSerialReasons.push("low_idle_cpu_ratio");
+  }
+  if (probe?.platform === "linux") {
+    if (typeof probe.psiMemSome === "number" && probe.psiMemSome >= 15) {
+      forcedSerialReasons.push("linux_psi_mem_some");
+    }
+    if (typeof probe.psiMemFull === "number" && probe.psiMemFull >= 2) {
+      forcedSerialReasons.push("linux_psi_mem_full");
+    }
+    if (typeof probe.psiCpuSome === "number" && probe.psiCpuSome >= 30) {
+      forcedSerialReasons.push("linux_psi_cpu_some");
+    }
+  }
+  if (mAvailGb < 2 * spec.ramWGb && workers > 1) {
+    forcedSerialReasons.push("memory_headroom_single_worker");
+  }
+  if (probe?.degraded) {
+    if (profile === "unit") {
+      workers = Math.min(workers, 2);
+    } else {
+      forcedSerialReasons.push("degraded_probe");
+    }
+  }
+
+  const forcedSerial = forcedSerialReasons.length > 0;
+  if (forcedSerial) {
+    workers = 1;
+  }
+
+  return {
+    ok: true,
+    admitted: true,
+    exitCode: 0,
+    refusalReason: null,
+    profile,
+    knob: spec.knob,
+    workers,
+    forcedSerial,
+    forcedSerialReasons,
+    cEff,
+    cReserve,
+    cCotenant,
+    cAvail,
+    mEffGb,
+    mHeadroomGb,
+    mReserveGb,
+    mAvailGb,
+    wCap,
+  };
+}
+
+const NARROWING_ENV_VARS = [
+  "PYTEST_ADDOPTS",
+  "VITEST_TEST_NAME_PATTERN",
+  "PLAYWRIGHT_GREP",
+  "NEXTEST_FILTER",
+  "JEST_TEST_NAME_PATTERN",
+];
+
+function isExecutableFile(candidatePath) {
+  try {
+    if (!statSync(candidatePath).isFile()) return false;
+    if (process.platform === "win32") return true;
+    accessSync(candidatePath, fsConstants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function isBinaryOnPath(binName, env = process.env) {
+  if (!binName) return false;
+  const hasSep = binName.includes("/") || binName.includes("\\");
+  if (hasSep) {
+    return isExecutableFile(binName);
+  }
+  const pathRaw = env.PATH ?? env.Path ?? "";
+  const dirs = pathRaw.split(delimiter).filter(Boolean);
+  const exts =
+    process.platform === "win32"
+      ? (env.PATHEXT ?? ".EXE;.CMD;.BAT;.COM")
+          .split(";")
+          .map((e) => e.trim())
+          .filter(Boolean)
+      : [""];
+
+  for (const dir of dirs) {
+    for (const ext of exts) {
+      const candidate = join(dir, ext && !binName.toLowerCase().endsWith(ext.toLowerCase()) ? `${binName}${ext}` : binName);
+      if (isExecutableFile(candidate)) return true;
+    }
+  }
+  return false;
+}
+
+export function evaluatePreflight(params) {
+  const {
+    probe,
+    minDiskGb = 5,
+    env = {},
+    missingBins = [],
+    dirtyPaths = [],
+    checkClean = false,
+    hooksCheck = null,
+  } = params ?? {};
+
+  const failures = [];
+  const warnings = [];
+  const checks = {};
+
+  const freeDiskGb = Number.isFinite(probe?.freeDiskGb) ? probe.freeDiskGb : Infinity;
+  const diskOk = freeDiskGb >= minDiskGb;
+  checks.disk = { ok: diskOk, freeDiskGb, minDiskGb };
+  if (!diskOk) {
+    failures.push(`disk_below_floor: ${freeDiskGb} GiB < ${minDiskGb} GiB`);
+  }
+
+  const criticalPressure = isCriticalPressure(probe);
+  checks.pressure = {
+    ok: !criticalPressure,
+    platform: probe?.platform ?? null,
+    pressureLevel: probe?.pressureLevel ?? null,
+    psiMemFull: probe?.psiMemFull ?? null,
+  };
+  if (criticalPressure) {
+    failures.push("critical_memory_pressure");
+  }
+
+  const fdSoft = probe?.fdLimit?.soft ?? null;
+  const fdLow = typeof fdSoft === "number" && fdSoft < 8192;
+  checks.fdLimit = { ok: true, soft: fdSoft, hard: probe?.fdLimit?.hard ?? null, lowWarning: fdLow };
+  if (fdLow) {
+    warnings.push(`fd_soft_limit_low: soft FD limit ${fdSoft} < 8192`);
+  }
+
+  const narrowingEnvVars = [];
+  for (const key of NARROWING_ENV_VARS) {
+    const val = env && typeof env[key] === "string" ? env[key].trim() : "";
+    if (val.length > 0) {
+      narrowingEnvVars.push(key);
+    }
+  }
+  narrowingEnvVars.sort();
+  checks.narrowingEnv = { ok: narrowingEnvVars.length === 0, offending: narrowingEnvVars };
+  if (narrowingEnvVars.length > 0) {
+    failures.push(`narrowing_env_vars_set: ${narrowingEnvVars.join(", ")}`);
+  }
+
+  const sortedMissingBins = [...new Set(missingBins.filter(Boolean))].sort();
+  checks.requireBins = { ok: sortedMissingBins.length === 0, missing: sortedMissingBins };
+  if (sortedMissingBins.length > 0) {
+    failures.push(`missing_required_bins: ${sortedMissingBins.join(", ")}`);
+  }
+
+  const cleanList = Array.isArray(dirtyPaths) ? [...dirtyPaths].sort() : [];
+  if (checkClean) {
+    const cleanOk = cleanList.length === 0;
+    checks.cleanTree = { ok: cleanOk, dirtyPaths: cleanList };
+    if (!cleanOk) {
+      failures.push(`dirty_working_tree: ${cleanList.length} modified/untracked path(s)`);
+    }
+  }
+
+  let hooksFailed = false;
+  if (hooksCheck !== null && hooksCheck !== undefined) {
+    checks.hooks = hooksCheck;
+    if (!hooksCheck.ok) {
+      hooksFailed = true;
+      failures.push(`hooks_tampered: ${hooksCheck.reason ?? "invalid core.hooksPath"}`);
+    }
+  }
+
+  const exitCode = hooksFailed ? 11 : failures.length > 0 ? 75 : 0;
+  return {
+    ok: exitCode === 0,
+    exitCode,
+    checks,
+    failures,
+    warnings,
+    narrowingEnvVars,
+    missingBins: sortedMissingBins,
+    dirtyPaths: cleanList,
+    hooksCheck: hooksCheck ?? null,
+  };
+}
+
+// ============================================================================
+// Linear Zero-ReDoS JUnit XML Parser & 2-Stage Post-Fix Resume (CAP-41)
+// ============================================================================
+
+function decodeXmlEntities(value) {
+  return value
+    .replace(/&quot;/g, '"')
+    .replace(/&apos;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
+    .replace(/&#([0-9]+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
+    .replace(/&amp;/g, "&");
+}
+
+function parseXmlAttributesLinear(attrText) {
+  const attrs = {};
+  const len = attrText.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && attrText.charCodeAt(i) <= 32) i += 1;
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len) {
+      const c = attrText.charCodeAt(i);
+      if (c <= 32 || c === 61 || c === 47 || c === 62) break;
+      i += 1;
+    }
+    const name = attrText.slice(nameStart, i);
+    while (i < len && attrText.charCodeAt(i) <= 32) i += 1;
+    if (!name || i >= len || attrText.charCodeAt(i) !== 61) {
+      while (i < len && attrText.charCodeAt(i) > 32) i += 1;
+      continue;
+    }
+    i += 1; // skip '='
+    while (i < len && attrText.charCodeAt(i) <= 32) i += 1;
+    if (i >= len) break;
+    const quote = attrText[i];
+    if (quote === '"' || quote === "'") {
+      i += 1;
+      const valStart = i;
+      const endQuote = attrText.indexOf(quote, i);
+      if (endQuote === -1) {
+        attrs[name] = decodeXmlEntities(attrText.slice(valStart));
+        break;
+      }
+      attrs[name] = decodeXmlEntities(attrText.slice(valStart, endQuote));
+      i = endQuote + 1;
+    } else {
+      const valStart = i;
+      while (i < len && attrText.charCodeAt(i) > 32) i += 1;
+      attrs[name] = decodeXmlEntities(attrText.slice(valStart, i));
+    }
+  }
+  return attrs;
+}
+
+function parseJunitXml(rawText) {
+  if (typeof rawText !== "string" || !rawText.trim()) {
+    throw new Error("JUnit XML is empty");
+  }
+  const lower = rawText.toLowerCase();
+  const hasRootMarker =
+    lower.includes("<testsuites") || lower.includes("<testsuite") || lower.includes("<testcase");
+  if (!hasRootMarker) {
+    throw new Error("Invalid JUnit XML: missing <testsuites>, <testsuite>, or <testcase> element");
+  }
+
+  const cases = [];
+  const len = rawText.length;
+  let pos = 0;
+
+  while (pos < len) {
+    const start = lower.indexOf("<testcase", pos);
+    if (start === -1) break;
+    const afterTagName = start + 9; // "<testcase".length
+    if (afterTagName >= len) {
+      throw new Error("Malformed JUnit XML: truncated <testcase> tag");
+    }
+    const nextCh = rawText[afterTagName];
+    if (nextCh !== " " && nextCh !== "\t" && nextCh !== "\n" && nextCh !== "\r" && nextCh !== ">" && nextCh !== "/") {
+      pos = afterTagName;
+      continue;
+    }
+
+    // Linear scan to closing '>' while respecting quoted attribute values
+    let tagEnd = -1;
+    let inQuote = null;
+    for (let i = afterTagName; i < len; i += 1) {
+      const ch = rawText[i];
+      if (inQuote !== null) {
+        if (ch === inQuote) inQuote = null;
+      } else if (ch === '"' || ch === "'") {
+        inQuote = ch;
+      } else if (ch === ">") {
+        tagEnd = i;
+        break;
+      }
+    }
+    if (tagEnd === -1) {
+      throw new Error("Malformed JUnit XML: unterminated <testcase> tag");
+    }
+
+    const selfClosing = rawText[tagEnd - 1] === "/";
+    const attrsRaw = rawText.slice(afterTagName, selfClosing ? tagEnd - 1 : tagEnd);
+    const attrs = parseXmlAttributesLinear(attrsRaw);
+
+    let bodyRaw = "";
+    if (selfClosing) {
+      pos = tagEnd + 1;
+    } else {
+      const closeIdx = lower.indexOf("</testcase>", tagEnd + 1);
+      if (closeIdx === -1) {
+        throw new Error("Malformed JUnit XML: unclosed <testcase> element");
+      }
+      bodyRaw = rawText.slice(tagEnd + 1, closeIdx);
+      pos = closeIdx + 11; // "</testcase>".length
+    }
+
+    const name = (attrs.name ?? "").trim();
+    if (!name) continue;
+    const classname = (attrs.classname ?? "").trim();
+    const id = classname ? `${classname}::${name}` : name;
+    const rawTime = attrs.time !== undefined ? Number(attrs.time) : NaN;
+    const timeSec = Number.isFinite(rawTime) && rawTime >= 0 ? rawTime : null;
+
+    const bodyLower = bodyRaw.toLowerCase();
+    let status = "pass";
+    if (bodyLower.includes("<failure")) status = "fail";
+    else if (bodyLower.includes("<error")) status = "error";
+    else if (bodyLower.includes("<skipped")) status = "skipped";
+
+    const errorHash =
+      status === "fail" || status === "error"
+        ? createHash("sha256").update(bodyRaw.trim()).digest("hex").slice(0, 8)
+        : null;
+
+    cases.push({
+      id,
+      name,
+      classname,
+      file: (attrs.file ?? "").trim() || null,
+      timeSec,
+      status,
+      errorHash,
+    });
+  }
+
+  return cases;
+}
+
+function escapeRegexLiteral(str) {
+  return String(str).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function isVitest51OrNewer(versionStr) {
+  if (typeof versionStr !== "string") return false;
+  const m = /(\d+)\.(\d+)/.exec(versionStr.trim());
+  if (!m) return false;
+  const major = Number(m[1]);
+  const minor = Number(m[2]);
+  return major > 5 || (major === 5 && minor >= 1);
+}
+
+function isPlaywrightLastFailedFileNonEmpty(filePath) {
+  if (typeof filePath !== "string" || !filePath.trim()) return false;
+  if (!existsSync(filePath)) return false;
+  try {
+    const raw = readFileSync(filePath, "utf8").trim();
+    if (!raw) return false;
+    const parsed = JSON.parse(raw);
+    if (Array.isArray(parsed)) return parsed.length > 0;
+    if (parsed && typeof parsed === "object") {
+      if (Array.isArray(parsed.failedTests)) return parsed.failedTests.length > 0;
+      if (Array.isArray(parsed.failed)) return parsed.failed.length > 0;
+      return Object.keys(parsed).length > 0;
+    }
+    return false;
+  } catch {
+    return false;
+  }
+}
+
+function extractFileAndName(entry) {
+  const testId = typeof entry.testId === "string" ? entry.testId.trim() : "";
+  const sepIdx = testId.indexOf("::");
+  const file =
+    (typeof entry.file === "string" && entry.file.trim()) ||
+    (typeof entry.classname === "string" && entry.classname.trim()) ||
+    (sepIdx > 0 ? testId.slice(0, sepIdx).trim() : "");
+  const name =
+    (typeof entry.name === "string" && entry.name.trim()) ||
+    (sepIdx >= 0 ? testId.slice(sepIdx + 2).trim() : testId);
+  return { file, name, testId };
+}
+
+function escapeNextestLiteral(val) {
+  return String(val).replaceAll("\\", "\\\\").replaceAll(")", "\\)");
+}
+
+export function buildStage1Plan(params) {
+  const {
+    failedTests = [],
+    runner: runnerOverride = null,
+    vitestVersion = null,
+    vitestCachePresent = false,
+    playwrightLastFailedFile = null,
+    playwrightLastFailedNonEmpty = false,
+    pytestCachePresent = false,
+    maxArgBytes = 32_768,
+  } = params ?? {};
+
+  const items = Array.isArray(failedTests) ? failedTests.filter((t) => t && typeof t === "object") : [];
+  if (items.length === 0) {
+    return {
+      hasFailedTests: false,
+      totalFailedTests: 0,
+      minExpectedTests: 0,
+      plans: [],
+    };
+  }
+
+  const byRunner = new Map();
+  for (const item of items) {
+    const r = String(runnerOverride || item.runner || "vitest").toLowerCase();
+    if (!byRunner.has(r)) byRunner.set(r, []);
+    byRunner.get(r).push(item);
+  }
+
+  const plans = [];
+  let totalMinExpected = 0;
+
+  for (const [runner, group] of byRunner.entries()) {
+    const warnings = [];
+    let mode = "exact-id";
+    let commands = [];
+    const minExpectedTests = group.length;
+
+    if (runner === "vitest") {
+      if (isVitest51OrNewer(vitestVersion) && vitestCachePresent) {
+        mode = "native-last-failed";
+        commands = [["vitest", "run", "--last-failed", "--bail=1"]];
+      } else {
+        const files = [];
+        const fileSet = new Set();
+        const names = [];
+        const nameSet = new Set();
+        for (const t of group) {
+          const { file, name } = extractFileAndName(t);
+          if (file && !fileSet.has(file)) {
+            fileSet.add(file);
+            files.push(file);
+          }
+          if (name && !nameSet.has(name)) {
+            nameSet.add(name);
+            names.push(escapeRegexLiteral(name));
+          }
+        }
+        const argv = ["vitest", "run", ...files];
+        if (names.length > 0) {
+          argv.push("-t", names.join("|"));
+        }
+        argv.push("--bail=1");
+        commands = [argv];
+      }
+    } else if (runner === "playwright") {
+      const verifiedNonEmpty =
+        typeof playwrightLastFailedFile === "string" &&
+        playwrightLastFailedFile.trim().length > 0 &&
+        (playwrightLastFailedNonEmpty || isPlaywrightLastFailedFileNonEmpty(playwrightLastFailedFile));
+      if (verifiedNonEmpty) {
+        mode = "native-last-failed";
+        commands = [
+          [
+            "playwright",
+            "test",
+            "--last-failed",
+            "--last-failed-file",
+            playwrightLastFailedFile,
+            "--max-failures=1",
+          ],
+        ];
+      } else {
+        const files = [];
+        const fileSet = new Set();
+        const names = [];
+        const nameSet = new Set();
+        for (const t of group) {
+          const { file, name } = extractFileAndName(t);
+          if (file && !fileSet.has(file)) {
+            fileSet.add(file);
+            files.push(file);
+          }
+          if (name && !nameSet.has(name)) {
+            nameSet.add(name);
+            names.push(escapeRegexLiteral(name));
+          }
+        }
+        const argv = ["playwright", "test", ...files];
+        if (names.length > 0) {
+          argv.push("--grep", names.join("|"));
+        }
+        argv.push("-x");
+        commands = [argv];
+      }
+    } else if (runner === "jest") {
+      // Never use --onlyFailures (empty cache runs the full suite)
+      const files = [];
+      const fileSet = new Set();
+      const names = [];
+      const nameSet = new Set();
+      for (const t of group) {
+        const { file, name } = extractFileAndName(t);
+        if (file && !fileSet.has(file)) {
+          fileSet.add(file);
+          files.push(file);
+        }
+        if (name && !nameSet.has(name)) {
+          nameSet.add(name);
+          names.push(escapeRegexLiteral(name));
+        }
+      }
+      const argv = ["jest", ...files];
+      if (names.length > 0) {
+        argv.push("-t", names.join("|"));
+      }
+      argv.push("--bail=1");
+      commands = [argv];
+    } else if (runner === "nextest") {
+      // Default Stage 1 to JUnit -E filtersets (never -R latest in Stage 1)
+      mode = "junit-filterset";
+      const clauses = [];
+      for (const t of group) {
+        const { file, name } = extractFileAndName(t);
+        const binaryId = (typeof t.binaryId === "string" && t.binaryId.trim()) || file;
+        if (!name) continue;
+        const clause = binaryId
+          ? `(binary_id(=${escapeNextestLiteral(binaryId)}) & test(=${escapeNextestLiteral(name)}))`
+          : `test(=${escapeNextestLiteral(name)})`;
+        clauses.push(clause);
+      }
+      const limit = Math.max(64, Number(maxArgBytes) || 32_768);
+      let currentBatch = [];
+      let currentLen = 0;
+      const flushBatch = () => {
+        if (currentBatch.length === 0) return;
+        commands.push(["cargo", "nextest", "run", "-E", currentBatch.join(" | "), "--fail-fast"]);
+        currentBatch = [];
+        currentLen = 0;
+      };
+      for (const clause of clauses) {
+        const addedLen = currentBatch.length === 0 ? clause.length : clause.length + 3;
+        if (currentBatch.length > 0 && currentLen + addedLen > limit) {
+          flushBatch();
+        }
+        currentBatch.push(clause);
+        currentLen += currentBatch.length === 1 ? clause.length : clause.length + 3;
+      }
+      flushBatch();
+    } else if (runner === "pytest") {
+      const nodeIds = [];
+      const seen = new Set();
+      for (const t of group) {
+        const tid = typeof t.testId === "string" ? t.testId.trim() : "";
+        const candidate =
+          tid || (t.file && t.name ? `${String(t.file).trim()}::${String(t.name).trim()}` : "");
+        if (candidate && !seen.has(candidate)) {
+          seen.add(candidate);
+          nodeIds.push(candidate);
+        }
+      }
+      if (nodeIds.length > 0) {
+        commands = [["pytest", ...nodeIds, "-x"]];
+      } else if (pytestCachePresent) {
+        mode = "native-last-failed";
+        commands = [["pytest", "--lf", "--lfnf=none", "-x"]];
+      } else {
+        mode = "native-last-failed";
+        commands = [["pytest", "--lf", "--lfnf=none", "-x"]];
+      }
+    } else if (runner === "go") {
+      // Group slash-free top-level tests with | per package; emit per-subtest ^A$/^B$ commands
+      const byPkg = new Map();
+      for (const t of group) {
+        const { file, name } = extractFileAndName(t);
+        const pkg = (typeof t.packageName === "string" && t.packageName.trim()) || file || "./...";
+        if (!name) continue;
+        if (!byPkg.has(pkg)) byPkg.set(pkg, { topLevel: [], subtests: [] });
+        const bucket = byPkg.get(pkg);
+        if (name.includes("/")) {
+          if (!bucket.subtests.includes(name)) bucket.subtests.push(name);
+        } else if (!bucket.topLevel.includes(name)) {
+          bucket.topLevel.push(name);
+        }
+      }
+      for (const [pkg, bucket] of byPkg.entries()) {
+        if (bucket.topLevel.length === 1) {
+          commands.push([
+            "go",
+            "test",
+            "-count=1",
+            "-failfast",
+            pkg,
+            "-run",
+            `^${escapeRegexLiteral(bucket.topLevel[0])}$`,
+          ]);
+        } else if (bucket.topLevel.length > 1) {
+          commands.push([
+            "go",
+            "test",
+            "-count=1",
+            "-failfast",
+            pkg,
+            "-run",
+            `^(${bucket.topLevel.map(escapeRegexLiteral).join("|")})$`,
+          ]);
+        }
+        for (const sub of bucket.subtests) {
+          const subPattern = sub
+            .split("/")
+            .map((seg) => `^${escapeRegexLiteral(seg)}$`)
+            .join("/");
+          commands.push(["go", "test", "-count=1", "-failfast", pkg, "-run", subPattern]);
+        }
+      }
+    } else if (runner === "xcodebuild") {
+      const specs = [];
+      const seen = new Set();
+      let usedSuiteFallback = false;
+      for (const t of group) {
+        const rawId = (typeof t.testId === "string" && t.testId.trim()) || "";
+        if (!rawId) continue;
+        const segments = rawId.split("/").filter(Boolean);
+        let spec = rawId;
+        if (segments.length >= 3) {
+          const methodPart = segments.slice(2).join("/");
+          if (methodPart.includes("(") || methodPart.includes(")")) {
+            spec = `${segments[0]}/${segments[1]}`;
+            usedSuiteFallback = true;
+          }
+        }
+        if (!seen.has(spec)) {
+          seen.add(spec);
+          specs.push(spec);
+        }
+      }
+      if (usedSuiteFallback) {
+        mode = "suite-fallback";
+        warnings.push("parameterized_swift_test_suite_fallback");
+      }
+      commands = [
+        ["xcodebuild", "test-without-building", ...specs.map((s) => `-only-testing:${s}`)],
+      ];
+    } else {
+      warnings.push(`unsupported_stage1_runner: ${runner}`);
+    }
+
+    totalMinExpected += minExpectedTests;
+    plans.push({
+      runner,
+      mode,
+      commands,
+      failedTestCount: group.length,
+      minExpectedTests,
+      warnings,
+    });
+  }
+
+  return {
+    hasFailedTests: plans.some((p) => p.commands.length > 0),
+    totalFailedTests: items.length,
+    minExpectedTests: totalMinExpected,
+    plans,
+  };
+}
+
+const GLOBAL_INVALIDATION_BASENAMES = new Set([
+  "package.json",
+  "package-lock.json",
+  "pnpm-lock.yaml",
+  "yarn.lock",
+  "bun.lock",
+  "bun.lockb",
+  "turbo.json",
+  "pyproject.toml",
+  "poetry.lock",
+  "uv.lock",
+  "pipfile.lock",
+  "cargo.toml",
+  "cargo.lock",
+  "go.mod",
+  "go.sum",
+  "package.resolved",
+  "project.yml",
+  "quarantine.toml",
+  "docker-compose.yml",
+  "docker-compose.yaml",
+  "compose.yml",
+  "compose.yaml",
+  "dockerfile",
+  "pytest.ini",
+  "conftest.py",
+  "nextest.toml",
+]);
+
+const DIGEST_SKIP_DIRS = new Set([".git", "node_modules", ".scratch"]);
+
+function isGlobalInvalidationPath(relPosix) {
+  const norm = normalizeRepoPath(relPosix);
+  if (norm === ".config/nextest.toml") return true;
+  const base = basename(norm).toLowerCase();
+  if (GLOBAL_INVALIDATION_BASENAMES.has(base)) return true;
+  if (/^tsconfig(?:\.[^/]+)?\.json$/i.test(base)) return true;
+  if (/^dockerfile(?:\.[^/]+)?$/i.test(base)) return true;
+  if (/^docker-compose(?:\.[^/]+)?\.ya?ml$/i.test(base)) return true;
+  if (/^\.env(?:\.[^/]+)?$/i.test(base)) return true;
+  if (/^(?:vitest|jest|playwright|next)\.config\.[^/]+$/i.test(base)) return true;
+  return false;
+}
+
+function walkWorkingTreeFiles(repoDir, currentDir, collector, options = {}) {
+  const { excludedAbsPaths = new Set(), filterRel = null } = options;
+  let entries;
+  try {
+    entries = readdirSync(currentDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const abs = join(currentDir, entry.name);
+    if (excludedAbsPaths.has(abs)) continue;
+    const rel = normalizeRepoPath(relative(repoDir, abs));
+    if (!rel || rel.startsWith("../")) continue;
+    if (entry.isDirectory()) {
+      if (DIGEST_SKIP_DIRS.has(entry.name)) continue;
+      walkWorkingTreeFiles(repoDir, abs, collector, options);
+    } else if (entry.isFile()) {
+      if (entry.name === ".gate-state.json" || entry.name.endsWith(".tmp")) continue;
+      if (!filterRel || filterRel(rel)) {
+        collector.add(rel);
+      }
+    }
+  }
+}
+
+export function computeWorkingTreeDigest(params) {
+  const {
+    repoDir: rawRepoDir,
+    stepId = "",
+    argv = [],
+    hostFingerprint = "",
+    inputPaths = [],
+    declaredEnv = {},
+    excludePaths = [],
+  } = params ?? {};
+
+  let repoDir = resolve(rawRepoDir ?? process.cwd());
+  try {
+    repoDir = realpathSync(repoDir);
+  } catch {
+    // Keep resolved path
+  }
+  const excludedAbsPaths = new Set(
+    (Array.isArray(excludePaths) ? excludePaths : [])
+      .filter(Boolean)
+      .map((p) => {
+        const abs = isAbsolute(p) ? resolve(p) : resolve(repoDir, p);
+        try {
+          return realpathSync(abs);
+        } catch {
+          return abs;
+        }
+      }),
+  );
+
+  // Always fold global invalidation files across repo working tree (incl. gitignored .env*)
+  const globalSet = new Set();
+  walkWorkingTreeFiles(repoDir, repoDir, globalSet, {
+    excludedAbsPaths,
+    filterRel: isGlobalInvalidationPath,
+  });
+
+  const normalizedInputs = Array.isArray(inputPaths)
+    ? inputPaths.map((p) => String(p).trim()).filter(Boolean)
+    : [];
+
+  let failOpen = normalizedInputs.length === 0;
+  const scopedSet = new Set();
+
+  if (!failOpen) {
+    for (const rawInput of normalizedInputs) {
+      let absInput = isAbsolute(rawInput) ? resolve(rawInput) : resolve(repoDir, rawInput);
+      try {
+        absInput = realpathSync(absInput);
+      } catch {
+        // Missing path triggers fail-open below
+      }
+      if (!isPathInsideDir(absInput, repoDir) || !existsSync(absInput)) {
+        failOpen = true;
+        break;
+      }
+      let st;
+      try {
+        st = lstatSync(absInput);
+      } catch {
+        failOpen = true;
+        break;
+      }
+      if (st.isFile()) {
+        scopedSet.add(normalizeRepoPath(relative(repoDir, absInput)));
+      } else if (st.isDirectory()) {
+        walkWorkingTreeFiles(repoDir, absInput, scopedSet, { excludedAbsPaths });
+      } else {
+        failOpen = true;
+        break;
+      }
+    }
+  }
+
+  const finalSet = new Set(globalSet);
+  if (failOpen) {
+    walkWorkingTreeFiles(repoDir, repoDir, finalSet, { excludedAbsPaths });
+  } else {
+    for (const rel of scopedSet) {
+      finalSet.add(rel);
+    }
+  }
+
+  const filesHashed = [...finalSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const globalFilesIncluded = [...globalSet].sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+
+  const hash = createHash("sha256");
+  hash.update("gate-step-v1\0");
+  hash.update(`${stepId}\0`);
+  hash.update(`${JSON.stringify(Array.isArray(argv) ? argv : [String(argv)])}\0`);
+  hash.update(`${hostFingerprint}\0`);
+
+  const envKeys =
+    declaredEnv && typeof declaredEnv === "object"
+      ? Object.keys(declaredEnv).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0))
+      : [];
+  for (const k of envKeys) {
+    hash.update(`${k}=${String(declaredEnv[k] ?? "")}\0`);
+  }
+  hash.update("\0");
+
+  for (const rel of filesHashed) {
+    const abs = resolve(repoDir, rel);
+    hash.update(`${rel}\0`);
+    hash.update(readFileSync(abs));
+    hash.update("\0");
+  }
+
+  return {
+    digest: hash.digest("hex"),
+    failOpen,
+    fileCount: filesHashed.length,
+    globalFilesIncluded,
+    filesHashed,
+  };
+}
+
+export function canReuseStep(record, options) {
+  if (!record || typeof record !== "object") return false;
+  const { inputDigest, hostFingerprint, nowMs = Date.now(), ttlSeconds = null } = options ?? {};
+  if (record.status !== "pass") return false;
+  if (record.exitCode !== 0) return false;
+  if (typeof record.inputDigest !== "string" || !record.inputDigest || record.inputDigest !== inputDigest) {
+    return false;
+  }
+  if (record.retried !== false) return false;
+  if (record.stochastic !== false) return false;
+  if (typeof record.hostFingerprint !== "string" || record.hostFingerprint !== hostFingerprint) {
+    return false;
+  }
+  const cachedAtMs = Date.parse(record.cachedAt);
+  if (!Number.isFinite(cachedAtMs)) return false;
+  const effectiveTtl =
+    typeof ttlSeconds === "number" && Number.isFinite(ttlSeconds)
+      ? ttlSeconds
+      : typeof record.ttlSeconds === "number" && Number.isFinite(record.ttlSeconds)
+        ? record.ttlSeconds
+        : 86400;
+  const ageSec = (nowMs - cachedAtMs) / 1000;
+  if (ageSec < -60 || ageSec > effectiveTtl) return false;
+  return true;
+}
+
+function computeDefaultHostFingerprint() {
+  const nodeMajor = process.versions.node.split(".")[0] ?? "22";
+  return `${process.platform}-${process.arch}|node${nodeMajor}`;
+}
+
+function resolveStateFilePath(repoDir, explicitStateFile) {
+  if (typeof explicitStateFile === "string" && explicitStateFile.trim()) {
+    return isAbsolute(explicitStateFile) ? explicitStateFile : resolve(repoDir, explicitStateFile);
+  }
+  let canonicalRepo = repoDir;
+  try {
+    canonicalRepo = realpathSync(repoDir);
+  } catch {
+    // Keep resolved path
+  }
+  const repoHash = createHash("sha256").update(canonicalRepo).digest("hex").slice(0, 16);
+  const commonRes = runGit(repoDir, ["rev-parse", "--git-common-dir"]);
+  if (commonRes.status === 0 && commonRes.stdout.trim()) {
+    const rawCommon = commonRes.stdout.trim();
+    const commonDir = isAbsolute(rawCommon) ? rawCommon : resolve(repoDir, rawCommon);
+    return join(commonDir, "gate-state", `${repoHash}.json`);
+  }
+  return join(tmpdir(), "harness-gate-state", `${repoHash}.json`);
+}
+
+function loadGateState(stateFile, hostFingerprint) {
+  const empty = {
+    schemaVersion: 1,
+    hostFingerprint,
+    lastTreeOid: null,
+    updatedAt: new Date().toISOString(),
+    ttlSeconds: 86400,
+    failedTests: [],
+    steps: {},
+  };
+  if (!existsSync(stateFile)) return empty;
+  try {
+    const parsed = JSON.parse(readFileSync(stateFile, "utf8"));
+    if (!parsed || typeof parsed !== "object" || parsed.schemaVersion !== 1) {
+      return empty;
+    }
+    return {
+      schemaVersion: 1,
+      hostFingerprint: typeof parsed.hostFingerprint === "string" ? parsed.hostFingerprint : hostFingerprint,
+      lastTreeOid: typeof parsed.lastTreeOid === "string" ? parsed.lastTreeOid : null,
+      updatedAt: typeof parsed.updatedAt === "string" ? parsed.updatedAt : empty.updatedAt,
+      ttlSeconds: Number.isFinite(parsed.ttlSeconds) ? parsed.ttlSeconds : 86400,
+      failedTests: Array.isArray(parsed.failedTests) ? parsed.failedTests : [],
+      steps: parsed.steps && typeof parsed.steps === "object" && !Array.isArray(parsed.steps) ? parsed.steps : {},
+    };
+  } catch {
+    return empty;
+  }
+}
+
+const VALID_REGIMES = new Set(["preflight", "local", "ci"]);
+
+export function evaluateFailFast(params) {
+  const {
+    regime,
+    failedCount = 0,
+    failedPackages = 0,
+    exitCode = 0,
+    maxFailures = 15,
+    maxFailedPkgs = 3,
+  } = params ?? {};
+
+  if (!VALID_REGIMES.has(regime)) {
+    throw new Error(`Invalid regime "${regime}" (expected preflight, local, or ci)`);
+  }
+
+  const isInfraExit = exitCode === 75 || exitCode === 137;
+
+  if (regime === "preflight") {
+    if (isInfraExit) {
+      return { halt: true, reason: "preflight_infra_fault", preserveGreenRecords: true };
+    }
+    if (exitCode !== 0 || failedCount > 0) {
+      return { halt: true, reason: "preflight_failed", preserveGreenRecords: true };
+    }
+    return { halt: false, reason: null, preserveGreenRecords: true };
+  }
+
+  if (regime === "local") {
+    if (isInfraExit) {
+      return { halt: true, reason: "infra_fault", preserveGreenRecords: true };
+    }
+    if (failedCount >= 1 || exitCode !== 0) {
+      return { halt: true, reason: "first_failure", preserveGreenRecords: true };
+    }
+    return { halt: false, reason: null, preserveGreenRecords: true };
+  }
+
+  // regime === "ci"
+  if (isInfraExit) {
+    return { halt: true, reason: "ci_infra_fault", preserveGreenRecords: true };
+  }
+  if (failedCount > maxFailures) {
+    return { halt: true, reason: "max_failures_exceeded", preserveGreenRecords: true };
+  }
+  if (failedPackages >= maxFailedPkgs) {
+    return { halt: true, reason: "max_failed_packages_reached", preserveGreenRecords: true };
+  }
+  return { halt: false, reason: null, preserveGreenRecords: true };
+}
+
+function resolveCommandArgv(cmd, useShell) {
+  if (typeof cmd !== "string" || !cmd.trim()) return [];
+  return useShell ? ["bash", "-euo", "pipefail", "-c", cmd] : splitCommandArgs(cmd);
+}
+
+// ============================================================================
+// LPT Sharding, TF-11 Stale Pruning, Clamped EWMA & Shard Completeness (CAP-42)
+// ============================================================================
+
+function normalizeDurationsStore(raw) {
+  const durations = {};
+  const missedFullRuns = {};
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
+    return { durations, missedFullRuns };
+  }
+  const sourceDurations =
+    raw.durations && typeof raw.durations === "object" && !Array.isArray(raw.durations)
+      ? raw.durations
+      : raw;
+  const sourceMissed =
+    raw.missedFullRuns && typeof raw.missedFullRuns === "object" && !Array.isArray(raw.missedFullRuns)
+      ? raw.missedFullRuns
+      : {};
+
+  for (const [key, val] of Object.entries(sourceDurations)) {
+    if (key === "missedFullRuns" || key === "schemaVersion" || key === "updatedAt") continue;
+    if (typeof val === "number" && Number.isFinite(val) && val >= 0) {
+      durations[key] = val;
+    } else if (val && typeof val === "object" && typeof val.durationSec === "number" && Number.isFinite(val.durationSec) && val.durationSec >= 0) {
+      durations[key] = val.durationSec;
+      if (Number.isInteger(val.missedFullRuns) && val.missedFullRuns > 0) {
+        missedFullRuns[key] = val.missedFullRuns;
+      }
+    }
+  }
+  for (const [key, count] of Object.entries(sourceMissed)) {
+    if (Number.isInteger(count) && count > 0 && Object.prototype.hasOwnProperty.call(durations, key)) {
+      missedFullRuns[key] = count;
+    }
+  }
+  return { durations, missedFullRuns };
+}
+
+function computeP75(values) {
+  if (!Array.isArray(values) || values.length === 0) return 1.0;
+  const sorted = [...values].sort((a, b) => a - b);
+  const idx = Math.min(sorted.length - 1, Math.max(0, Math.ceil(0.75 * sorted.length) - 1));
+  return sorted[idx];
+}
+
+export function computeLptShards(params) {
+  const { tests = [], durations: rawDurations = {}, shards = 1, bootSec = 0 } = params ?? {};
+  const requestedShards = Math.max(1, Math.floor(Number(shards) || 1));
+  const safeBootSec = Number.isFinite(bootSec) && bootSec >= 0 ? bootSec : 0;
+
+  const uniqueTests = [];
+  const seen = new Set();
+  for (const rawId of Array.isArray(tests) ? tests : []) {
+    const id = String(rawId ?? "").trim();
+    if (id && !seen.has(id)) {
+      seen.add(id);
+      uniqueTests.push(id);
+    }
+  }
+
+  const { durations } = normalizeDurationsStore(rawDurations);
+  const knownValues = Object.values(durations).filter((v) => typeof v === "number" && Number.isFinite(v) && v > 0);
+  const defaultDuration = knownValues.length > 0 ? computeP75(knownValues) : 1.0;
+
+  const weighted = uniqueTests.map((id) => ({
+    id,
+    duration:
+      Object.prototype.hasOwnProperty.call(durations, id) && Number.isFinite(durations[id]) && durations[id] > 0
+        ? durations[id]
+        : defaultDuration,
+  }));
+
+  const totalDuration = weighted.reduce((acc, item) => acc + item.duration, 0);
+  const minBreakEvenDuration = 2 * requestedShards * safeBootSec;
+  const breakEvenMet = requestedShards <= 1 || safeBootSec <= 0 || totalDuration >= minBreakEvenDuration;
+  const effectiveShards = breakEvenMet
+    ? Math.max(1, Math.min(requestedShards, Math.max(1, weighted.length)))
+    : 1;
+
+  // Graham LPT: sort descending by estimated duration (deterministic tie-break by ID)
+  weighted.sort((a, b) => {
+    if (b.duration !== a.duration) return b.duration - a.duration;
+    return a.id < b.id ? -1 : a.id > b.id ? 1 : 0;
+  });
+
+  const buckets = Array.from({ length: effectiveShards }, (_, index) => ({
+    index,
+    totalDuration: 0,
+    tests: [],
+  }));
+
+  for (const item of weighted) {
+    let best = buckets[0];
+    for (let i = 1; i < buckets.length; i += 1) {
+      if (buckets[i].totalDuration < best.totalDuration) {
+        best = buckets[i];
+      }
+    }
+    best.tests.push(item.id);
+    best.totalDuration += item.duration;
+  }
+
+  const makespan = buckets.reduce((max, b) => Math.max(max, b.totalDuration), 0);
+
+  return {
+    requestedShards,
+    effectiveShards,
+    bootSec: safeBootSec,
+    totalDuration: Number(totalDuration.toFixed(4)),
+    minBreakEvenDuration: Number(minBreakEvenDuration.toFixed(4)),
+    breakEvenMet,
+    defaultDuration: Number(defaultDuration.toFixed(4)),
+    makespan: Number(makespan.toFixed(4)),
+    shards: buckets.map((b) => ({
+      index: b.index,
+      totalDuration: Number(b.totalDuration.toFixed(4)),
+      testCount: b.tests.length,
+      tests: b.tests,
+    })),
+  };
+}
+
+export function updateDurationEwma(params) {
+  const {
+    existing = {},
+    observed = {},
+    activeTests = null,
+    exitCode = 0,
+    stalled = false,
+    criticalPressure = false,
+    fullRun = false,
+  } = params ?? {};
+
+  const store = normalizeDurationsStore(existing);
+  const durations = { ...store.durations };
+  const missedFullRuns = { ...store.missedFullRuns };
+
+  if (exitCode !== 0 || stalled || criticalPressure) {
+    const skippedReason =
+      exitCode !== 0
+        ? `non_zero_exit_${exitCode}`
+        : stalled
+          ? "run_stalled"
+          : "critical_pressure";
+    return {
+      updated: false,
+      skippedReason,
+      durations,
+      missedFullRuns,
+      prunedKeys: [],
+    };
+  }
+
+  const observedKeys = new Set();
+  if (observed && typeof observed === "object" && !Array.isArray(observed)) {
+    for (const [id, rawVal] of Object.entries(observed)) {
+      const obs = Number(rawVal);
+      if (!Number.isFinite(obs) || obs < 0) continue;
+      observedKeys.add(id);
+      const old = durations[id];
+      if (typeof old === "number" && Number.isFinite(old) && old > 0) {
+        const clamped = Math.min(Math.max(obs, 0.25 * old), 3.0 * old);
+        durations[id] = Number((0.3 * clamped + 0.7 * old).toFixed(4));
+      } else {
+        durations[id] = Number(obs.toFixed(4));
+      }
+      delete missedFullRuns[id];
+    }
+  }
+
+  const prunedKeys = [];
+  if (fullRun) {
+    const activeSet = new Set(
+      Array.isArray(activeTests)
+        ? activeTests.map((t) => String(t).trim()).filter(Boolean)
+        : observedKeys,
+    );
+    for (const key of Object.keys(durations)) {
+      if (!activeSet.has(key)) {
+        delete durations[key];
+        delete missedFullRuns[key];
+        prunedKeys.push(key);
+      } else {
+        delete missedFullRuns[key];
+      }
+    }
+  } else {
+    const activeSet = Array.isArray(activeTests)
+      ? new Set(activeTests.map((t) => String(t).trim()).filter(Boolean))
+      : null;
+    for (const key of Object.keys(durations)) {
+      const presentNow = observedKeys.has(key) || (activeSet !== null && activeSet.has(key));
+      if (presentNow) {
+        delete missedFullRuns[key];
+      } else {
+        const nextMiss = (missedFullRuns[key] ?? 0) + 1;
+        if (nextMiss >= 3) {
+          delete durations[key];
+          delete missedFullRuns[key];
+          prunedKeys.push(key);
+        } else {
+          missedFullRuns[key] = nextMiss;
+        }
+      }
+    }
+  }
+
+  prunedKeys.sort();
+  return {
+    updated: true,
+    skippedReason: null,
+    durations,
+    missedFullRuns,
+    prunedKeys,
+  };
+}
+
+export function verifyShardCompleteness(params) {
+  const { plannedTests = [], junitFiles = [] } = params ?? {};
+  const plannedSet = new Set(
+    (Array.isArray(plannedTests) ? plannedTests : [])
+      .map((t) => String(t ?? "").trim())
+      .filter(Boolean),
+  );
+
+  const seenCounts = new Map();
+  const observedDurations = {};
+  const unreadableFiles = [];
+
+  for (const filePath of Array.isArray(junitFiles) ? junitFiles : []) {
+    if (typeof filePath !== "string" || !filePath.trim()) continue;
+    if (!existsSync(filePath)) {
+      unreadableFiles.push(filePath);
+      continue;
+    }
+    try {
+      const raw = readFileSync(filePath, "utf8");
+      const cases = parseJunitXml(raw);
+      for (const tc of cases) {
+        seenCounts.set(tc.id, (seenCounts.get(tc.id) ?? 0) + 1);
+        if (tc.timeSec !== null) {
+          observedDurations[tc.id] = tc.timeSec;
+        }
+      }
+    } catch {
+      unreadableFiles.push(filePath);
+    }
+  }
+
+  const notRun = [...plannedSet].filter((id) => !seenCounts.has(id)).sort();
+  const runTwice = [...seenCounts.entries()]
+    .filter(([, count]) => count > 1)
+    .map(([id]) => id)
+    .sort();
+  const notSelected = [...seenCounts.keys()].filter((id) => !plannedSet.has(id)).sort();
+  const ok =
+    unreadableFiles.length === 0 &&
+    notRun.length === 0 &&
+    runTwice.length === 0 &&
+    notSelected.length === 0;
+
+  return {
+    ok,
+    plannedCount: plannedSet.size,
+    observedCount: seenCounts.size,
+    notRun,
+    runTwice,
+    notSelected,
+    unreadableFiles,
+    observedDurations,
+  };
+}
+
+function readTestsListFile(filePath) {
+  if (!existsSync(filePath)) {
+    throw new Error(`Tests file not found: ${filePath}`);
+  }
+  const raw = readFileSync(filePath, "utf8").trim();
+  if (!raw) return [];
+  if (raw.startsWith("[")) {
+    const parsed = JSON.parse(raw);
+    if (!Array.isArray(parsed)) {
+      throw new Error(`Tests JSON file must be an array of strings: ${filePath}`);
+    }
+    return parsed.map((v) => String(v).trim()).filter(Boolean);
+  }
+  return raw
+    .split(/\r?\n/)
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0 && !line.startsWith("#"));
 }
 
 // ============================================================================
@@ -952,6 +2903,51 @@ function runPlanMode(opts) {
     configUsed,
   };
 
+  if (opts.resume && (typeof opts["state-file"] === "string" || typeof opts["step-id"] === "string")) {
+    const hostFingerprint = computeDefaultHostFingerprint();
+    const stateFile = resolveStateFilePath(repoDir, opts["state-file"]);
+    const state = loadGateState(stateFile, hostFingerprint);
+    payload.stateFile = stateFile;
+    payload.stage1Plan = buildStage1Plan({
+      failedTests: state.failedTests,
+      runner: opts.runner ?? null,
+      vitestVersion: opts["vitest-version"] ?? null,
+      vitestCachePresent: Boolean(opts["vitest-cache"]),
+      playwrightLastFailedFile: opts["last-failed-file"] ?? null,
+    });
+    if (typeof opts["step-id"] === "string" && opts["step-id"].trim()) {
+      const stepId = opts["step-id"].trim();
+      const inputPaths =
+        typeof opts["step-inputs"] === "string"
+          ? opts["step-inputs"]
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const argv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
+      const digestInfo = computeWorkingTreeDigest({
+        repoDir,
+        stepId,
+        argv,
+        hostFingerprint,
+        inputPaths,
+        excludePaths: [stateFile, stampDir],
+      });
+      const existingRecord = state.steps[stepId] ?? null;
+      const reusable = canReuseStep(existingRecord, {
+        inputDigest: digestInfo.digest,
+        hostFingerprint,
+      });
+      payload.stepReuse = {
+        stepId,
+        reusable,
+        inputDigest: digestInfo.digest,
+        failOpen: digestInfo.failOpen,
+        cachedRecord: existingRecord,
+      };
+    }
+  }
+
   if (format === "json") {
     process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
   } else {
@@ -970,8 +2966,37 @@ function runPlanMode(opts) {
 // Command runner (with wall-clock timeout & full log capture)
 // ============================================================================
 
+const DEFAULT_DRAIN_MS = 1000;
+
+function isMainModule(metaUrl, argv1) {
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1));
+  } catch {
+    try {
+      return resolve(fileURLToPath(metaUrl)) === resolve(argv1);
+    } catch {
+      return false;
+    }
+  }
+}
+
+function signalExitCode(sig) {
+  if (sig === "SIGHUP") return 129;
+  if (sig === "SIGINT" || sig === "SIGBREAK") return 130;
+  return 143;
+}
+
 function runWrappedCommand(params) {
-  const { cmd, useShell, repoDir, timeoutSec, env, onRegisterTerminator = null } = params;
+  const {
+    cmd,
+    useShell,
+    repoDir,
+    timeoutSec,
+    drainMs = DEFAULT_DRAIN_MS,
+    env,
+    onRegisterTerminator = null,
+  } = params;
   return new Promise((resolvePromise, rejectPromise) => {
     let spawnBin;
     let spawnArgs;
@@ -1008,10 +3033,20 @@ function runWrappedCommand(params) {
     let killTimer = null;
     let settleTimer = null;
     const timeoutMs = Math.max(1, Math.round(timeoutSec * 1000));
+    const effectiveDrainMs = Number.isInteger(drainMs) && drainMs > 0 ? drainMs : DEFAULT_DRAIN_MS;
 
     const killGroupOrChild = (signalName) => {
       try {
-        if (useProcessGroup && child.pid) {
+        if (process.platform === "win32" && child.pid) {
+          const taskkillArgs =
+            signalName === "SIGKILL"
+              ? ["/PID", String(child.pid), "/T", "/F"]
+              : ["/PID", String(child.pid), "/T"];
+          const res = spawnSync("taskkill", taskkillArgs, { stdio: "ignore" });
+          if (res.error || res.status !== 0) {
+            child.kill(signalName);
+          }
+        } else if (useProcessGroup && child.pid) {
           process.kill(-child.pid, signalName);
         } else {
           child.kill(signalName);
@@ -1051,12 +3086,12 @@ function runWrappedCommand(params) {
           if (!childClosed) {
             killGroupOrChild("SIGKILL");
           }
-        }, 400);
+        }, effectiveDrainMs);
 
         settleTimer = setTimeout(() => {
           settleTimer = null;
           finishTerminate();
-        }, 1200);
+        }, effectiveDrainMs + 800);
       });
       return terminatePromise;
     };
@@ -1076,6 +3111,7 @@ function runWrappedCommand(params) {
     if (!onRegisterTerminator) {
       process.once("SIGINT", onSignal);
       process.once("SIGTERM", onSignal);
+      process.once("SIGHUP", onSignal);
     }
 
     const cleanupListeners = () => {
@@ -1094,6 +3130,7 @@ function runWrappedCommand(params) {
       } else {
         process.removeListener("SIGINT", onSignal);
         process.removeListener("SIGTERM", onSignal);
+        process.removeListener("SIGHUP", onSignal);
       }
     };
 
@@ -1160,7 +3197,42 @@ async function main() {
         "slot-timeout-sec": { type: "string", default: "60" },
         "min-disk-gb": { type: "string", default: "5" },
         "timeout-sec": { type: "string", default: "600" },
+        "drain-ms": { type: "string", default: String(DEFAULT_DRAIN_MS) },
         plan: { type: "boolean", default: false },
+        "resume-plan": { type: "boolean", default: false },
+        probe: { type: "boolean", default: false },
+        preflight: { type: "boolean", default: false },
+        "require-bins": { type: "string" },
+        "check-clean": { type: "boolean", default: false },
+        "workers-for": { type: "string" },
+        "sample-sec": { type: "string", default: "0" },
+        "other-slots": { type: "string", default: "0" },
+        "max-connections": { type: "string" },
+        "pool-max": { type: "string" },
+        "state-file": { type: "string" },
+        "step-id": { type: "string" },
+        "step-inputs": { type: "string" },
+        retried: { type: "boolean", default: false },
+        stochastic: { type: "boolean", default: false },
+        "junit-file": { type: "string" },
+        runner: { type: "string" },
+        "vitest-version": { type: "string" },
+        "vitest-cache": { type: "boolean", default: false },
+        "last-failed-file": { type: "string" },
+        regime: { type: "string" },
+        "max-failures": { type: "string", default: "15" },
+        "max-failed-pkgs": { type: "string", default: "3" },
+        "shard-plan": { type: "boolean", default: false },
+        shards: { type: "string", default: "1" },
+        "durations-file": { type: "string" },
+        "tests-file": { type: "string" },
+        "boot-sec": { type: "string", default: "0" },
+        "update-durations": { type: "boolean", default: false },
+        "shard-junits": { type: "string" },
+        "full-run": { type: "boolean", default: false },
+        stalled: { type: "boolean", default: false },
+        "critical-pressure": { type: "boolean", default: false },
+        "run-exit-code": { type: "string", default: "0" },
         base: { type: "string" },
         config: { type: "string" },
         resume: { type: "boolean", default: false },
@@ -1186,6 +3258,403 @@ async function main() {
     process.exit(2);
   }
 
+  const sampleSec = Number(opts["sample-sec"]);
+  if (sampleSec !== 0 && sampleSec !== 1) {
+    process.stderr.write(`Usage error: --sample-sec must be 0 or 1 (got "${opts["sample-sec"]}")\n`);
+    process.exit(2);
+  }
+
+  const otherSlots = Number(opts["other-slots"]);
+  if (!Number.isInteger(otherSlots) || otherSlots < 0) {
+    process.stderr.write(`Usage error: --other-slots must be a non-negative integer\n`);
+    process.exit(2);
+  }
+
+  let maxConnections = null;
+  if (typeof opts["max-connections"] === "string") {
+    maxConnections = Number(opts["max-connections"]);
+    if (!Number.isInteger(maxConnections) || maxConnections <= 0) {
+      process.stderr.write(`Usage error: --max-connections must be a positive integer\n`);
+      process.exit(2);
+    }
+  }
+
+  let poolMax = null;
+  if (typeof opts["pool-max"] === "string") {
+    poolMax = Number(opts["pool-max"]);
+    if (!Number.isInteger(poolMax) || poolMax <= 0) {
+      process.stderr.write(`Usage error: --pool-max must be a positive integer\n`);
+      process.exit(2);
+    }
+  }
+
+  const minDiskGb = Number(opts["min-disk-gb"]);
+  if (!Number.isFinite(minDiskGb) || minDiskGb < 0) {
+    process.stderr.write("Usage error: --min-disk-gb must be >= 0\n");
+    process.exit(2);
+  }
+
+  let regime = null;
+  if (typeof opts.regime === "string") {
+    if (!VALID_REGIMES.has(opts.regime)) {
+      process.stderr.write(
+        `Usage error: invalid --regime "${opts.regime}" (expected preflight, local, or ci)\n`,
+      );
+      process.exit(2);
+    }
+    regime = opts.regime;
+  }
+
+  const maxFailures = Number(opts["max-failures"]);
+  if (!Number.isInteger(maxFailures) || maxFailures < 0) {
+    process.stderr.write("Usage error: --max-failures must be a non-negative integer\n");
+    process.exit(2);
+  }
+
+  const maxFailedPkgs = Number(opts["max-failed-pkgs"]);
+  if (!Number.isInteger(maxFailedPkgs) || maxFailedPkgs <= 0) {
+    process.stderr.write("Usage error: --max-failed-pkgs must be a positive integer\n");
+    process.exit(2);
+  }
+
+  if (opts.preflight) {
+    const repoDir = resolve(opts.repo ?? process.cwd());
+    const probe = await probeHostResources({ repoDir, sampleSec });
+    const reqBins =
+      typeof opts["require-bins"] === "string"
+        ? opts["require-bins"]
+            .split(",")
+            .map((b) => b.trim())
+            .filter(Boolean)
+        : [];
+    const missingBins = reqBins.filter((bin) => !isBinaryOnPath(bin, process.env));
+    const dirtyPaths = opts["check-clean"] ? listDirtyPaths(repoDir) : [];
+    const hooksCheck = opts["check-hooks"] ? checkGitHooksIntegrity(repoDir) : null;
+    const preflight = evaluatePreflight({
+      probe,
+      minDiskGb,
+      env: process.env,
+      missingBins,
+      dirtyPaths,
+      checkClean: Boolean(opts["check-clean"]),
+      hooksCheck,
+    });
+    const payload = { ...preflight, probe };
+    if (format === "json") {
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      const summary = [
+        `harness-gate --preflight: ${preflight.ok ? "PASS" : "FAIL"} (exit ${preflight.exitCode})`,
+        `  disk=${probe.freeDiskGb}GiB (min=${minDiskGb}GiB) warnings=${preflight.warnings.length} failures=${preflight.failures.length}`,
+      ];
+      for (const w of preflight.warnings) summary.push(`  WARN: ${w}`);
+      for (const f of preflight.failures) summary.push(`  FAIL: ${f}`);
+      process.stdout.write(`${summary.join("\n")}\n`);
+    }
+    process.exit(preflight.exitCode);
+  }
+
+  if (typeof opts["workers-for"] === "string") {
+    if (!Object.prototype.hasOwnProperty.call(WORKLOAD_PROFILES, opts["workers-for"])) {
+      process.stderr.write(
+        `Usage error: invalid --workers-for profile "${opts["workers-for"]}" (expected: ${Object.keys(WORKLOAD_PROFILES).join(", ")})\n`,
+      );
+      process.exit(2);
+    }
+    const repoDir = resolve(opts.repo ?? process.cwd());
+    const probe = await probeHostResources({ repoDir, sampleSec });
+    const sizing = computeWorkers(probe, {
+      profile: opts["workers-for"],
+      otherSlots,
+      minDiskGb,
+      maxConnections,
+      poolMax,
+    });
+    const payload = { ...sizing, probe };
+    if (format === "json") {
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `harness-gate --workers-for ${sizing.profile}: ${sizing.admitted ? `W=${sizing.workers}` : `REFUSED (${sizing.refusalReason})`} (exit ${sizing.exitCode})\n`,
+      );
+    }
+    process.exit(sizing.exitCode);
+  }
+
+  if (opts.probe) {
+    const repoDir = resolve(opts.repo ?? process.cwd());
+    const probe = await probeHostResources({ repoDir, sampleSec });
+    const payload = { ok: true, exitCode: 0, ...probe };
+    if (format === "json") {
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `harness-gate --probe: platform=${probe.platform} cEff=${probe.cEff} mEffGb=${probe.mEffGb} mHeadroomGb=${probe.mHeadroomGb} cIdle=${probe.cIdle} freeDiskGb=${probe.freeDiskGb}\n`,
+      );
+    }
+    process.exit(0);
+  }
+
+  if (opts["shard-plan"]) {
+    const repoDir = resolve(opts.repo ?? process.cwd());
+    const shardsCount = Number(opts.shards);
+    if (!Number.isInteger(shardsCount) || shardsCount <= 0) {
+      process.stderr.write("Usage error: --shards must be a positive integer\n");
+      process.exit(2);
+    }
+    const bootSec = Number(opts["boot-sec"]);
+    if (!Number.isFinite(bootSec) || bootSec < 0) {
+      process.stderr.write("Usage error: --boot-sec must be >= 0\n");
+      process.exit(2);
+    }
+    if (typeof opts["tests-file"] !== "string" || !opts["tests-file"].trim()) {
+      process.stderr.write("Usage error: --shard-plan requires --tests-file <path>\n");
+      process.exit(2);
+    }
+    const testsFile = isAbsolute(opts["tests-file"])
+      ? opts["tests-file"]
+      : resolve(repoDir, opts["tests-file"]);
+    let tests;
+    let durations = {};
+    try {
+      tests = readTestsListFile(testsFile);
+      if (typeof opts["durations-file"] === "string" && opts["durations-file"].trim()) {
+        const durFile = isAbsolute(opts["durations-file"])
+          ? opts["durations-file"]
+          : resolve(repoDir, opts["durations-file"]);
+        if (existsSync(durFile)) {
+          durations = JSON.parse(readFileSync(durFile, "utf8"));
+        }
+      }
+    } catch (err) {
+      process.stderr.write(`Error: ${err.message}\n`);
+      process.exit(2);
+    }
+    const plan = computeLptShards({ tests, durations, shards: shardsCount, bootSec });
+    const payload = { ok: true, exitCode: 0, ...plan };
+    if (format === "json") {
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `harness-gate --shard-plan: requested=${plan.requestedShards} effective=${plan.effectiveShards} breakEvenMet=${plan.breakEvenMet} makespan=${plan.makespan}s\n`,
+      );
+    }
+    process.exit(0);
+  }
+
+  if (opts["update-durations"]) {
+    const repoDir = resolve(opts.repo ?? process.cwd());
+    if (typeof opts["durations-file"] !== "string" || !opts["durations-file"].trim()) {
+      process.stderr.write("Usage error: --update-durations requires --durations-file <path>\n");
+      process.exit(2);
+    }
+    const durFile = isAbsolute(opts["durations-file"])
+      ? opts["durations-file"]
+      : resolve(repoDir, opts["durations-file"]);
+    const runExitCode = Number(opts["run-exit-code"]);
+    if (!Number.isInteger(runExitCode)) {
+      process.stderr.write("Usage error: --run-exit-code must be an integer\n");
+      process.exit(2);
+    }
+    const junitFiles = [];
+    if (typeof opts["shard-junits"] === "string") {
+      for (const rawP of opts["shard-junits"].split(",")) {
+        const p = rawP.trim();
+        if (p) junitFiles.push(isAbsolute(p) ? p : resolve(repoDir, p));
+      }
+    }
+    if (typeof opts["junit-file"] === "string" && opts["junit-file"].trim()) {
+      const p = opts["junit-file"].trim();
+      junitFiles.push(isAbsolute(p) ? p : resolve(repoDir, p));
+    }
+    if (junitFiles.length === 0) {
+      process.stderr.write(
+        "Usage error: --update-durations requires --shard-junits <csv> or --junit-file <path>\n",
+      );
+      process.exit(2);
+    }
+
+    let existing = {};
+    if (existsSync(durFile)) {
+      try {
+        existing = JSON.parse(readFileSync(durFile, "utf8"));
+      } catch (err) {
+        process.stderr.write(`Error: invalid durations JSON in ${durFile}: ${err.message}\n`);
+        process.exit(2);
+      }
+    }
+
+    let activeTests = null;
+    if (typeof opts["tests-file"] === "string" && opts["tests-file"].trim()) {
+      const testsFile = isAbsolute(opts["tests-file"])
+        ? opts["tests-file"]
+        : resolve(repoDir, opts["tests-file"]);
+      try {
+        activeTests = readTestsListFile(testsFile);
+      } catch (err) {
+        process.stderr.write(`Error: ${err.message}\n`);
+        process.exit(2);
+      }
+    }
+
+    const observed = {};
+    const unreadableFiles = [];
+    for (const jf of junitFiles) {
+      if (!existsSync(jf)) {
+        unreadableFiles.push(jf);
+        continue;
+      }
+      try {
+        const cases = parseJunitXml(readFileSync(jf, "utf8"));
+        for (const tc of cases) {
+          if (tc.timeSec !== null) {
+            observed[tc.id] = tc.timeSec;
+          }
+        }
+      } catch {
+        unreadableFiles.push(jf);
+      }
+    }
+    if (unreadableFiles.length > 0) {
+      const payload = { ok: false, exitCode: 1, unreadableFiles };
+      if (format === "json") {
+        process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+      } else {
+        process.stdout.write(`harness-gate --update-durations: FAIL unreadable JUnit files: ${unreadableFiles.join(", ")}\n`);
+      }
+      process.exit(1);
+    }
+
+    const updated = updateDurationEwma({
+      existing,
+      observed,
+      activeTests,
+      exitCode: runExitCode,
+      stalled: Boolean(opts.stalled),
+      criticalPressure: Boolean(opts["critical-pressure"]),
+      fullRun: Boolean(opts["full-run"]),
+    });
+    if (updated.updated) {
+      writeFileAtomic(
+        durFile,
+        `${JSON.stringify(
+          {
+            schemaVersion: 1,
+            updatedAt: new Date().toISOString(),
+            durations: updated.durations,
+            missedFullRuns: updated.missedFullRuns,
+          },
+          null,
+          2,
+        )}\n`,
+      );
+    }
+    const payload = { ok: true, exitCode: 0, durationsFile: durFile, ...updated };
+    if (format === "json") {
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `harness-gate --update-durations: updated=${updated.updated} pruned=${updated.prunedKeys.length} file=${durFile}\n`,
+      );
+    }
+    process.exit(0);
+  }
+
+  if (typeof opts["shard-junits"] === "string" && !opts.cmd) {
+    const repoDir = resolve(opts.repo ?? process.cwd());
+    if (typeof opts["tests-file"] !== "string" || !opts["tests-file"].trim()) {
+      process.stderr.write("Usage error: --shard-junits verification requires --tests-file <path>\n");
+      process.exit(2);
+    }
+    const testsFile = isAbsolute(opts["tests-file"])
+      ? opts["tests-file"]
+      : resolve(repoDir, opts["tests-file"]);
+    let plannedTests;
+    try {
+      plannedTests = readTestsListFile(testsFile);
+    } catch (err) {
+      process.stderr.write(`Error: ${err.message}\n`);
+      process.exit(2);
+    }
+    const junitFiles = opts["shard-junits"]
+      .split(",")
+      .map((p) => p.trim())
+      .filter(Boolean)
+      .map((p) => (isAbsolute(p) ? p : resolve(repoDir, p)));
+    const check = verifyShardCompleteness({ plannedTests, junitFiles });
+    const exitCode = check.ok ? 0 : 1;
+    const payload = { ...check, exitCode };
+    if (format === "json") {
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `harness-gate --shard-junits: ${check.ok ? "PASS" : "FAIL"} planned=${check.plannedCount} observed=${check.observedCount} notRun=${check.notRun.length} runTwice=${check.runTwice.length} notSelected=${check.notSelected.length} unreadable=${check.unreadableFiles.length}\n`,
+      );
+    }
+    process.exit(exitCode);
+  }
+
+  if (opts["resume-plan"]) {
+    const repoDir = resolve(opts.repo ?? process.cwd());
+    const hostFingerprint = computeDefaultHostFingerprint();
+    const stateFile = resolveStateFilePath(repoDir, opts["state-file"]);
+    const state = loadGateState(stateFile, hostFingerprint);
+    const stage1Plan = buildStage1Plan({
+      failedTests: state.failedTests,
+      runner: opts.runner ?? null,
+      vitestVersion: opts["vitest-version"] ?? null,
+      vitestCachePresent: Boolean(opts["vitest-cache"]),
+      playwrightLastFailedFile: opts["last-failed-file"] ?? null,
+    });
+    let stepReuse = null;
+    if (typeof opts["step-id"] === "string" && opts["step-id"].trim()) {
+      const stepId = opts["step-id"].trim();
+      const inputPaths =
+        typeof opts["step-inputs"] === "string"
+          ? opts["step-inputs"]
+              .split(",")
+              .map((s) => s.trim())
+              .filter(Boolean)
+          : [];
+      const argv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
+      const digestInfo = computeWorkingTreeDigest({
+        repoDir,
+        stepId,
+        argv,
+        hostFingerprint,
+        inputPaths,
+        excludePaths: [stateFile],
+      });
+      const existingRecord = state.steps[stepId] ?? null;
+      stepReuse = {
+        stepId,
+        reusable: canReuseStep(existingRecord, {
+          inputDigest: digestInfo.digest,
+          hostFingerprint,
+        }),
+        inputDigest: digestInfo.digest,
+        failOpen: digestInfo.failOpen,
+        cachedRecord: existingRecord,
+      };
+    }
+    const payload = {
+      ok: true,
+      exitCode: 0,
+      stateFile,
+      hostFingerprint,
+      stage1Plan,
+      stepReuse,
+    };
+    if (format === "json") {
+      process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
+    } else {
+      process.stdout.write(
+        `harness-gate --resume-plan: stateFile=${stateFile} failedTests=${stage1Plan.totalFailedTests} plans=${stage1Plan.plans.length}\n`,
+      );
+    }
+    process.exit(0);
+  }
+
   if (opts.plan) {
     try {
       runPlanMode(opts);
@@ -1197,7 +3666,9 @@ async function main() {
   }
 
   if (typeof opts.cmd !== "string" || !opts.cmd.trim()) {
-    process.stderr.write("Usage error: specify either --cmd <command> or --plan (or --help)\n");
+    process.stderr.write(
+      "Usage error: specify --cmd <command>, --plan, --resume-plan, --probe, --workers-for <profile>, --preflight, --shard-plan, --update-durations, or --shard-junits (or --help)\n",
+    );
     process.exit(2);
   }
 
@@ -1218,15 +3689,15 @@ async function main() {
     process.exit(2);
   }
 
-  const slotTimeoutSec = Number(opts["slot-timeout-sec"]);
-  if (!Number.isFinite(slotTimeoutSec) || slotTimeoutSec < 0) {
-    process.stderr.write("Usage error: --slot-timeout-sec must be >= 0\n");
+  const drainMs = Number(opts["drain-ms"]);
+  if (!Number.isInteger(drainMs) || drainMs <= 0) {
+    process.stderr.write("Usage error: --drain-ms must be a positive integer\n");
     process.exit(2);
   }
 
-  const minDiskGb = Number(opts["min-disk-gb"]);
-  if (!Number.isFinite(minDiskGb) || minDiskGb < 0) {
-    process.stderr.write("Usage error: --min-disk-gb must be >= 0\n");
+  const slotTimeoutSec = Number(opts["slot-timeout-sec"]);
+  if (!Number.isFinite(slotTimeoutSec) || slotTimeoutSec < 0) {
+    process.stderr.write("Usage error: --slot-timeout-sec must be >= 0\n");
     process.exit(2);
   }
 
@@ -1314,10 +3785,14 @@ async function main() {
     }
   }
 
-  // 3. Heavy-slot admission lock & disk check (exit 75)
+  // 3. Unconditional fatal-signal teardown + optional heavy-slot admission lock (exit 75)
   let acquiredLockDir = null;
   let activeTerminateChild = null;
   let fatalSignalInFlight = false;
+  const fatalSignals =
+    process.platform === "win32"
+      ? ["SIGINT", "SIGTERM", "SIGBREAK"]
+      : ["SIGINT", "SIGTERM", "SIGHUP"];
   const cleanupLock = () => {
     releaseHeavySlot(acquiredLockDir);
     acquiredLockDir = null;
@@ -1325,7 +3800,7 @@ async function main() {
   const onFatalSignal = (sig) => {
     if (fatalSignalInFlight) return;
     fatalSignalInFlight = true;
-    const exitCode = sig === "SIGINT" ? 130 : 143;
+    const exitCode = signalExitCode(sig);
     const terminator = activeTerminateChild;
     const finish = () => {
       cleanupLock();
@@ -1344,6 +3819,9 @@ async function main() {
       finish();
     }
   };
+  for (const sig of fatalSignals) {
+    process.on(sig, onFatalSignal);
+  }
 
   if (opts["heavy-slot"]) {
     let slotResult;
@@ -1355,11 +3833,17 @@ async function main() {
         minDiskGb,
       });
     } catch (err) {
+      for (const sig of fatalSignals) {
+        process.removeListener(sig, onFatalSignal);
+      }
       process.stderr.write(`Error: heavy-slot admission failed: ${err.message}\n`);
       process.exit(1);
     }
     baseResult.heavySlot = slotResult;
     if (!slotResult.acquired) {
+      for (const sig of fatalSignals) {
+        process.removeListener(sig, onFatalSignal);
+      }
       baseResult.exitCode = 75;
       baseResult.error =
         slotResult.reason === "disk_below_floor"
@@ -1368,8 +3852,6 @@ async function main() {
       emitAndExit(format, baseResult);
     }
     acquiredLockDir = slotResult.lockDir;
-    process.on("SIGINT", onFatalSignal);
-    process.on("SIGTERM", onFatalSignal);
   }
 
   try {
@@ -1384,18 +3866,18 @@ async function main() {
     baseResult.logFile = logFile;
 
     let runRes;
+    const runStartedAt = Date.now();
     try {
       runRes = await runWrappedCommand({
         cmd: opts.cmd,
         useShell: Boolean(opts.shell),
         repoDir,
         timeoutSec,
+        drainMs,
         env: sanitizedEnv(),
-        onRegisterTerminator: opts["heavy-slot"]
-          ? (fn) => {
-              activeTerminateChild = fn;
-            }
-          : null,
+        onRegisterTerminator: (fn) => {
+          activeTerminateChild = fn;
+        },
       });
     } catch (err) {
       if (fatalSignalInFlight) {
@@ -1502,11 +3984,126 @@ async function main() {
           }
         }
       }
+
+      // 8. Optional atomic .gate-state.json persistence (2-Stage Resume)
+      if (typeof opts["state-file"] === "string" || typeof opts["step-id"] === "string") {
+        const hostFingerprint = computeDefaultHostFingerprint();
+        const stateFile = resolveStateFilePath(repoDir, opts["state-file"]);
+        const state = loadGateState(stateFile, hostFingerprint);
+        const stepId =
+          typeof opts["step-id"] === "string" && opts["step-id"].trim()
+            ? opts["step-id"].trim()
+            : "default";
+        const inputPaths =
+          typeof opts["step-inputs"] === "string"
+            ? opts["step-inputs"]
+                .split(",")
+                .map((s) => s.trim())
+                .filter(Boolean)
+            : [];
+        const argv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
+        const digestInfo = computeWorkingTreeDigest({
+          repoDir,
+          stepId,
+          argv,
+          hostFingerprint,
+          inputPaths,
+          excludePaths: [stateFile, logDir],
+        });
+        const treeRes = runGit(repoDir, ["rev-parse", "HEAD^{tree}"]);
+        const nowIso = new Date().toISOString();
+        state.hostFingerprint = hostFingerprint;
+        state.lastTreeOid = treeRes.status === 0 ? treeRes.stdout.trim() : null;
+        state.updatedAt = nowIso;
+        state.steps[stepId] = {
+          inputDigest: digestInfo.digest,
+          status: baseResult.ok ? "pass" : "fail",
+          exitCode: baseResult.exitCode,
+          durationMs: Math.max(0, Date.now() - runStartedAt),
+          retried: Boolean(opts.retried),
+          stochastic: Boolean(opts.stochastic),
+          cachedAt: nowIso,
+          ttlSeconds: state.ttlSeconds ?? 86400,
+          hostFingerprint,
+        };
+
+        // Replace failedTests entries belonging to this stepId
+        const remainingFailed = state.failedTests.filter((t) => t && t.stepId !== stepId);
+        if (!baseResult.ok && typeof opts["junit-file"] === "string") {
+          const junitPath = isAbsolute(opts["junit-file"])
+            ? opts["junit-file"]
+            : resolve(repoDir, opts["junit-file"]);
+          if (existsSync(junitPath)) {
+            try {
+              const cases = parseJunitXml(readFileSync(junitPath, "utf8"));
+              const runnerName =
+                (typeof opts.runner === "string" && opts.runner.trim()) ||
+                (baseResult.parser && baseResult.parser !== "auto" && baseResult.parser !== "none"
+                  ? baseResult.parser
+                  : "vitest");
+              for (const tc of cases) {
+                if (tc.status === "fail" || tc.status === "error") {
+                  remainingFailed.push({
+                    stepId,
+                    runner: runnerName,
+                    testId: tc.id,
+                    file: tc.file ?? (tc.classname || null),
+                    classname: tc.classname || null,
+                    name: tc.name,
+                    errorHash: tc.errorHash,
+                  });
+                }
+              }
+            } catch {
+              // Unreadable JUnit does not crash state persistence
+            }
+          }
+        }
+        state.failedTests = remainingFailed;
+        writeFileAtomic(stateFile, `${JSON.stringify(state, null, 2)}\n`);
+        baseResult.stateFile = stateFile;
+        baseResult.stepInputDigest = digestInfo.digest;
+      }
+
+      if (regime !== null) {
+        let failedCount = baseResult.ok ? 0 : 1;
+        let failedPackages = baseResult.ok ? 0 : 1;
+        if (typeof opts["junit-file"] === "string") {
+          const junitPath = isAbsolute(opts["junit-file"])
+            ? opts["junit-file"]
+            : resolve(repoDir, opts["junit-file"]);
+          if (existsSync(junitPath)) {
+            try {
+              const cases = parseJunitXml(readFileSync(junitPath, "utf8"));
+              const failedCases = cases.filter((tc) => tc.status === "fail" || tc.status === "error");
+              failedCount = failedCases.length;
+              failedPackages = new Set(failedCases.map((tc) => tc.classname || tc.file || "default")).size;
+            } catch {
+              // Keep command-level failure count
+            }
+          }
+        }
+        const effectiveExit =
+          runRes.commandExitCode === 137 || baseResult.exitCode === 75
+            ? runRes.commandExitCode === 137
+              ? 137
+              : 75
+            : baseResult.exitCode;
+        baseResult.failFast = evaluateFailFast({
+          regime,
+          failedCount,
+          failedPackages,
+          exitCode: effectiveExit,
+          maxFailures,
+          maxFailedPkgs,
+        });
+      }
     }
   } finally {
     if (!fatalSignalInFlight) {
-      process.removeListener("SIGINT", onFatalSignal);
-      process.removeListener("SIGTERM", onFatalSignal);
+      for (const sig of fatalSignals) {
+        process.removeListener(sig, onFatalSignal);
+      }
       cleanupLock();
     }
   }
@@ -1514,4 +4111,6 @@ async function main() {
   emitAndExit(format, baseResult);
 }
 
-main();
+if (isMainModule(import.meta.url, process.argv[1])) {
+  main();
+}

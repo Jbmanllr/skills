@@ -1,6 +1,6 @@
 ---
 name: evidence-review
-description: "Review PR diffs and audit codebases or services using T0-T4 risk routing, 4-pass seam slices, security, retries, and 3-verdict refutation. Use when reviewing a pull request, checking blast radius, or bug audits."
+description: "Review PR diff changes and audit codebases or services using T0-T4 risk routing, 4-pass seam slices, security, retries, and 3-verdict refutation. Use when reviewing a pull request, checking blast radius, or bug audits."
 license: MIT
 compatibility: Deterministic intake, Pass 0, and Pass 3 scripts require Git and Node.js >= 22.20.0; manual review fallback works with Git alone.
 metadata:

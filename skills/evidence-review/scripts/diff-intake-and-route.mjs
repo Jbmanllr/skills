@@ -412,35 +412,44 @@ function stripInvisibleUnicode(text, sourcePath, baseLine, alerts) {
 function stripHiddenComments(text, sourcePath, baseLine, alerts) {
   let result = text;
 
-  // 1. Strip HTML comments (single or multi-line)
+  // 1. Strip HTML comments (single-line, multi-line, and unterminated to EOF/chunk end)
   if (result.includes("<!--")) {
     let out = "";
     let cursor = 0;
     let line = baseLine;
-    const re = /<!--[\s\S]*?-->/g;
-    let match = re.exec(result);
-    while (match !== null) {
-      const chunkBefore = result.slice(cursor, match.index);
+    while (cursor < result.length) {
+      const start = result.indexOf("<!--", cursor);
+      if (start === -1) {
+        out += result.slice(cursor);
+        break;
+      }
+      const chunkBefore = result.slice(cursor, start);
       for (let i = 0; i < chunkBefore.length; i += 1) {
         if (chunkBefore.charCodeAt(i) === 10) line += 1;
       }
       out += chunkBefore;
+
+      const end = result.indexOf("-->", start + 4);
+      const commentEnd = end === -1 ? result.length : end + 3;
+      const commentText = result.slice(start, commentEnd);
       alerts.push({
         kind: "hidden_html_comment",
         path: sourcePath,
         line,
-        detail: `Stripped HTML comment (${match[0].length} chars)`,
+        detail:
+          end === -1
+            ? `Stripped unterminated HTML comment (${commentText.length} chars)`
+            : `Stripped HTML comment (${commentText.length} chars)`,
       });
       // Preserve newline count inside multi-line comment so line numbers remain aligned
-      const commentNewlines = (match[0].match(/\n/g) ?? []).length;
+      const commentNewlines = (commentText.match(/\n/g) ?? []).length;
       if (commentNewlines > 0) {
         out += "\n".repeat(commentNewlines);
         line += commentNewlines;
       }
-      cursor = match.index + match[0].length;
-      match = re.exec(result);
+      if (end === -1) break;
+      cursor = commentEnd;
     }
-    out += result.slice(cursor);
     result = out;
   }
 
@@ -812,29 +821,84 @@ function main() {
   const mergeBaseSha = mbRes.stdout.trim();
   const headTreeOid = treeRes.stdout.trim();
 
-  // Compute cumulative diff stats and patch
-  const nameStatusRaw = runGit(repoDir, ["diff", "--name-status", mergeBaseSha, headSha]).stdout;
-  const numstatRaw = runGit(repoDir, ["diff", "--numstat", mergeBaseSha, headSha]).stdout;
-  const rawPatch = runGit(repoDir, ["diff", "--unified=3", mergeBaseSha, headSha]).stdout;
+  // Compute cumulative diff stats and patch (unquoted UTF-8 paths + NUL-delimited rename handling)
+  const nameStatusRaw = runGit(repoDir, [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--name-status",
+    "-z",
+    mergeBaseSha,
+    headSha,
+  ]).stdout;
+  const numstatRaw = runGit(repoDir, [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--numstat",
+    "-z",
+    mergeBaseSha,
+    headSha,
+  ]).stdout;
+  const rawPatch = runGit(repoDir, [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--unified=3",
+    mergeBaseSha,
+    headSha,
+  ]).stdout;
 
   const statusByPath = new Map();
-  for (const line of nameStatusRaw.split("\n")) {
-    if (!line.trim()) continue;
-    const parts = line.split("\t");
-    const status = parts[0];
-    const relPath = parts.length >= 3 ? toPosix(parts[2]) : toPosix(parts[1]);
-    statusByPath.set(relPath, status);
+  const renamedFromByPath = new Map();
+  const renamedOldPaths = new Set();
+  const nsTokens = nameStatusRaw.split("\0");
+  for (let i = 0; i < nsTokens.length; ) {
+    const status = nsTokens[i];
+    if (!status) break;
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const oldPath = toPosix(nsTokens[i + 1] ?? "");
+      const newPath = toPosix(nsTokens[i + 2] ?? "");
+      if (newPath) {
+        statusByPath.set(newPath, status);
+        if (oldPath) {
+          renamedFromByPath.set(newPath, oldPath);
+          renamedOldPaths.add(oldPath);
+        }
+      }
+      i += 3;
+    } else {
+      const relPath = toPosix(nsTokens[i + 1] ?? "");
+      if (relPath) {
+        statusByPath.set(relPath, status);
+      }
+      i += 2;
+    }
   }
 
   const statsByPath = new Map();
-  for (const line of numstatRaw.split("\n")) {
-    if (!line.trim()) continue;
-    const parts = line.split("\t");
-    if (parts.length < 3) continue;
+  const numTokens = numstatRaw.split("\0");
+  for (let i = 0; i < numTokens.length; ) {
+    const token = numTokens[i];
+    if (!token) break;
+    const parts = token.split("\t");
+    if (parts.length < 3) {
+      i += 1;
+      continue;
+    }
     const added = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
     const deleted = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
-    const relPath = toPosix(parts[parts.length - 1]);
-    statsByPath.set(relPath, { added, deleted });
+    let relPath;
+    if (parts[2] === "") {
+      relPath = toPosix(numTokens[i + 2] ?? "");
+      i += 3;
+    } else {
+      relPath = toPosix(parts.slice(2).join("\t"));
+      i += 1;
+    }
+    if (relPath) {
+      statsByPath.set(relPath, { added, deleted });
+    }
   }
 
   const alerts = [];
@@ -844,7 +908,7 @@ function main() {
   const pinnedPolicyFiles = [];
   for (const relPolicy of policyFiles) {
     const showRes = runGit(repoDir, ["show", `${mergeBaseSha}:${relPolicy}`], { allowFail: true });
-    const modifiedInPr = statusByPath.has(relPolicy);
+    const modifiedInPr = statusByPath.has(relPolicy) || renamedOldPaths.has(relPolicy);
     if (showRes.ok) {
       const dest = join(outDir, "pinned-base-policy", relPolicy);
       writeAtomic(dest, showRes.stdout);
@@ -869,10 +933,11 @@ function main() {
 
   // Audit privilege/policy paths and package lifecycle script additions
   for (const [relPath, status] of statusByPath.entries()) {
-    if (isPrivilegePath(relPath)) {
+    const oldPath = renamedFromByPath.get(relPath);
+    if (isPrivilegePath(relPath) || (oldPath && isPrivilegePath(oldPath))) {
       alerts.push({
         kind: "not_applied_policy_edit",
-        path: relPath,
+        path: isPrivilegePath(relPath) ? relPath : oldPath,
         line: null,
         detail: `PR (${status}) modifies policy, harness, hook, or CI file; base policy pinned to merge-base and T3 escalation forced`,
       });
@@ -944,7 +1009,11 @@ function main() {
     const ext = extname(relPath).toLowerCase();
     if (ext === ".md" || ext === ".mdx" || ext === ".markdown") {
       const headShow = runGit(repoDir, ["show", `${headSha}:${relPath}`], { allowFail: true });
-      const baseShow = runGit(repoDir, ["show", `${mergeBaseSha}:${relPath}`], { allowFail: true });
+      const baseShow = runGit(
+        repoDir,
+        ["show", `${mergeBaseSha}:${renamedFromByPath.get(relPath) ?? relPath}`],
+        { allowFail: true },
+      );
       const headFences = headShow.ok ? computeFenceLineSet(headShow.stdout) : new Set();
       const baseFences = baseShow.ok ? computeFenceLineSet(baseShow.stdout) : new Set();
       if (
@@ -959,7 +1028,8 @@ function main() {
     const riskReasons = [];
     let riskScore = docsFile ? 10 : /(?:^|\/)(?:tests?|__tests__|spec)\//i.test(relPath) || /\.(?:test|spec)\./i.test(relPath) ? 20 : 40;
 
-    if (isPrivilegePath(relPath)) {
+    const oldPathForRisk = renamedFromByPath.get(relPath);
+    if (isPrivilegePath(relPath) || (oldPathForRisk && isPrivilegePath(oldPathForRisk))) {
       riskScore = Math.max(riskScore, 100);
       riskReasons.push("privilege_or_policy_edit");
       globalTierReasons.add("privilege_or_policy_edit");

@@ -385,7 +385,11 @@ function main() {
         exit_code: 3,
         errors: ["Working tree is dirty (--require-clean-tree set)"],
       };
-      process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+      if (opts.format === "json") {
+        process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+      } else {
+        process.stdout.write("STALE_REVIEW: Working tree is dirty (--require-clean-tree set)\n");
+      }
       process.exit(3);
     }
   }
@@ -499,6 +503,12 @@ function main() {
       anchorAndVerdictErrors.push("findings[] entry missing finding_id");
       continue;
     }
+    if (findingById.has(f.finding_id)) {
+      anchorAndVerdictErrors.push(
+        `finding ${f.finding_id}: duplicate finding_id in findings-and-receipts.json`,
+      );
+      continue;
+    }
     findingById.set(f.finding_id, f);
     if (!Array.isArray(f.anchors) || f.anchors.length === 0) {
       anchorsRejected += 1;
@@ -567,6 +577,7 @@ function main() {
   }
 
   const verdictByFinding = new Map();
+  const seenVerdictIds = new Set();
   const confirmedBySev = { P0: 0, P1: 0, P2: 0, P3: 0 };
   let confirmedCount = 0;
   let refutedCount = 0;
@@ -574,8 +585,21 @@ function main() {
   let siblingsConfirmed = 0;
 
   for (const v of verdicts) {
-    if (!v?.finding_id) {
+    if (typeof v?.finding_id !== "string" || v.finding_id.trim() === "") {
       anchorAndVerdictErrors.push("verdicts[] entry missing finding_id");
+      continue;
+    }
+    if (seenVerdictIds.has(v.finding_id)) {
+      anchorAndVerdictErrors.push(
+        `verdict ${v.finding_id}: duplicate finding_id in refutation-report.json verdicts[]`,
+      );
+      continue;
+    }
+    seenVerdictIds.add(v.finding_id);
+    if (!findingById.has(v.finding_id)) {
+      anchorAndVerdictErrors.push(
+        `verdict ${v.finding_id}: unknown finding_id not present in findings-and-receipts.json`,
+      );
       continue;
     }
     verdictByFinding.set(v.finding_id, v);

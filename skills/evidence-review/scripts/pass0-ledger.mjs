@@ -366,7 +366,10 @@ function parseGitHistory(repoDir, sinceEpoch, ignoredShas, inScopeSet) {
   const logRes = runGit(
     repoDir,
     [
+      "-c",
+      "core.quotepath=false",
       "log",
+      "--no-renames",
       `--since=@${sinceEpoch}`,
       "--pretty=format:COMMIT\t%H\t%ae",
       "--numstat",
@@ -415,7 +418,7 @@ function parseGitHistory(repoDir, sinceEpoch, ignoredShas, inScopeSet) {
     if (parts.length < 3) continue;
     const added = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
     const deleted = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
-    const filePath = parts[parts.length - 1];
+    const filePath = parts.slice(2).join("\t");
     if (!inScopeSet.has(filePath)) continue;
 
     commitFiles.push(filePath);

@@ -313,12 +313,262 @@ test("weak-assert-scan: supports Python, Go, and Rust test files accurately", ()
     assert.ok(goFindings.some((f) => f.rule === "zero-assertion-test"));
     assert.ok(goFindings.some((f) => f.rule === "tautological-assertion"));
 
-    assert.ok(rsFindings.some((f) => f.rule === "zero-assertion-test"));
-    assert.ok(rsFindings.some((f) => f.rule === "tautological-assertion"));
+    assert.equal(
+      rsFindings.length,
+      2,
+      `expected exactly 2 Rust findings (smoke_no_assert + tautology_rust), got ${JSON.stringify(rsFindings)}`,
+    );
+    assert.deepEqual(
+      rsFindings.map((f) => f.rule),
+      ["zero-assertion-test", "tautological-assertion"],
+    );
+    assert.ok(
+      rsFindings[0].message.includes("smoke_no_assert"),
+      `expected zero-assertion-test on smoke_no_assert, got ${rsFindings[0].message}`,
+    );
     assert.ok(
       !rsFindings.some((f) => f.message.includes("valid_panic_oracle")),
       "#[should_panic] must not be flagged as zero-assertion-test",
     );
+    assert.ok(
+      !rsFindings.some((f) => f.rule === "zero-assertion-test" && f.message.includes("tautology_rust")),
+      "tautology_rust contains assert_eq! and must not be flagged as zero-assertion-test",
+    );
+  });
+});
+
+test("weak-assert-scan: passes clean Rust tests using assert macros and error methods with 0 findings", () => {
+  withTempDir("weak-assert-rust-clean-", (dir) => {
+    const rsClean = writeFixture(
+      dir,
+      "tests/clean_math_test.rs",
+      [
+        "#[test]",
+        "fn adds_two_numbers() {",
+        "    let result = 2 + 2;",
+        "    assert_eq!(result, 4);",
+        "}",
+        "",
+        "#[test]",
+        "fn covers_macro_and_err_variants() {",
+        "    assert!(true);",
+        "    assert_ne!(1, 2);",
+        "    debug_assert_eq![2 + 2, 4];",
+        "    prop_assert_eq! { 1 + 2, 3 };",
+        "}",
+        "",
+        "#[test]",
+        "fn asserts_error_result_methods() {",
+        "    let res: Result<(), &str> = Err(\"boom\");",
+        "    let _ = res.unwrap_err();",
+        "}",
+        "",
+        "#[test]",
+        "fn asserts_expect_err_method() {",
+        "    let res: Result<(), &str> = Err(\"boom\");",
+        "    let _ = res.expect_err(\"expected failure\");",
+        "}",
+        "",
+      ].join("\n"),
+    );
+
+    const res = runScript(WEAK_ASSERT_SCRIPT, ["--files", rsClean, "--format", "json"]);
+    assert.equal(res.status, 0, `expected exit 0, got ${res.status}: ${res.stdout} ${res.stderr}`);
+    const payload = JSON.parse(res.stdout);
+    assert.equal(payload.ok, true);
+    assert.equal(payload.findings.length, 0, `unexpected Rust findings: ${JSON.stringify(payload.findings)}`);
+  });
+});
+
+test("weak-assert-scan: drops JS alias on single or compound reassignment while catching unchanged bindings", () => {
+  withTempDir("weak-assert-js-reassign-", (dir) => {
+    const cleanPath = writeFixture(
+      dir,
+      "tests/reassigned.test.mjs",
+      [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "",
+        "test('single reassignment invalidates initial alias', () => {",
+        "  let x = compute(1);",
+        "  x = compute(2);",
+        "  assert.strictEqual(x, compute(1));",
+        "});",
+        "",
+        "test('compound assignments and updates invalidate initial alias', () => {",
+        "  let a = compute(1);",
+        "  a += 1;",
+        "  assert.strictEqual(a, compute(1));",
+        "",
+        "  let b = compute(2);",
+        "  b -= 1;",
+        "  assert.strictEqual(b, compute(2));",
+        "",
+        "  let c = compute(3);",
+        "  c *= 2;",
+        "  assert.strictEqual(c, compute(3));",
+        "",
+        "  let d = compute(4);",
+        "  d /= 2;",
+        "  assert.strictEqual(d, compute(4));",
+        "",
+        "  let e = compute(5);",
+        "  e ??= 9;",
+        "  assert.strictEqual(e, compute(5));",
+        "",
+        "  let f = compute(6);",
+        "  f ||= 9;",
+        "  assert.strictEqual(f, compute(6));",
+        "",
+        "  let g = compute(7);",
+        "  g &&= 9;",
+        "  assert.strictEqual(g, compute(7));",
+        "",
+        "  let h = compute(8);",
+        "  h++;",
+        "  assert.strictEqual(h, compute(8));",
+        "",
+        "  let i = compute(9);",
+        "  i--;",
+        "  assert.strictEqual(i, compute(9));",
+        "",
+        "  let j = compute(10);",
+        "  ++j;",
+        "  assert.strictEqual(j, compute(10));",
+        "",
+        "  let k = compute(11);",
+        "  --k;",
+        "  assert.strictEqual(k, compute(11));",
+        "});",
+        "",
+      ].join("\n"),
+    );
+
+    const tautPath = writeFixture(
+      dir,
+      "tests/unchanged-taut.test.mjs",
+      [
+        "import test from 'node:test';",
+        "import assert from 'node:assert/strict';",
+        "",
+        "test('unchanged binding still flags tautology even after comparisons', () => {",
+        "  let unchanged = compute(1);",
+        "  if (unchanged <= 0 || unchanged >= 99 || unchanged == 2) {",
+        "    assert.ok(false);",
+        "  }",
+        "  assert.strictEqual(unchanged, compute(1));",
+        "});",
+        "",
+      ].join("\n"),
+    );
+
+    const cleanRes = runScript(WEAK_ASSERT_SCRIPT, ["--files", cleanPath, "--format", "json"]);
+    assert.equal(cleanRes.status, 0, `expected exit 0, got ${cleanRes.status}: ${cleanRes.stdout}`);
+    const cleanPayload = JSON.parse(cleanRes.stdout);
+    assert.equal(cleanPayload.ok, true);
+    assert.deepEqual(cleanPayload.findings, []);
+
+    const tautRes = runScript(WEAK_ASSERT_SCRIPT, ["--files", tautPath, "--format", "json"]);
+    assert.equal(tautRes.status, 1, `expected exit 1, got ${tautRes.status}: ${tautRes.stdout}`);
+    const tautPayload = JSON.parse(tautRes.stdout);
+    assert.equal(tautPayload.findings.length, 1);
+    assert.equal(tautPayload.findings[0].rule, "tautological-assertion");
+  });
+});
+
+test("weak-assert-scan: ignores Python assert x == x inside triple-quoted strings while catching real tautologies", () => {
+  withTempDir("weak-assert-py-triple-", (dir) => {
+    const cleanPy = writeFixture(
+      dir,
+      "tests/test_triple_quoted.py",
+      [
+        "def test_fixture_contains_assert_text():",
+        '    snippet_double = """',
+        "    assert x == x",
+        '    """',
+        "    snippet_single = '''",
+        "    assert y == y",
+        "    '''",
+        '    assert "hello" == "world"',
+        '    assert get_label("a") == get_label("b")',
+        "    assert len(snippet_double) > len(snippet_single) - 10",
+        "",
+      ].join("\n"),
+    );
+
+    const badPy = writeFixture(
+      dir,
+      "tests/test_real_tautology.py",
+      [
+        "def test_real_tautologies():",
+        "    assert x == x",
+        '    assert total == total, "must match"',
+        "",
+      ].join("\n"),
+    );
+
+    const cleanRes = runScript(WEAK_ASSERT_SCRIPT, ["--files", cleanPy, "--format", "json"]);
+    assert.equal(cleanRes.status, 0, `expected exit 0, got ${cleanRes.status}: ${cleanRes.stdout}`);
+    const cleanPayload = JSON.parse(cleanRes.stdout);
+    assert.equal(cleanPayload.ok, true);
+    assert.deepEqual(cleanPayload.findings, []);
+
+    const badRes = runScript(WEAK_ASSERT_SCRIPT, ["--files", badPy, "--format", "json"]);
+    assert.equal(badRes.status, 1, `expected exit 1, got ${badRes.status}: ${badRes.stdout}`);
+    const badPayload = JSON.parse(badRes.stdout);
+    assert.equal(badPayload.findings.length, 2);
+    assert.deepEqual(
+      badPayload.findings.map((f) => f.rule),
+      ["tautological-assertion", "tautological-assertion"],
+    );
+    assert.deepEqual(
+      badPayload.findings.map((f) => f.line),
+      [2, 3],
+    );
+  });
+});
+
+test("weak-assert-scan: truncates long JS test titles cleanly without unmatched leading quotes", () => {
+  withTempDir("weak-assert-long-title-", (dir) => {
+    const filePath = writeFixture(
+      dir,
+      "tests/long-title.test.mjs",
+      [
+        "import test from 'node:test';",
+        "",
+        "test('this is a very long single-quoted test title that exceeds sixty characters in total length', () => {",
+        "  doWork();",
+        "});",
+        "",
+        'test("this is a very long double-quoted test title that exceeds sixty characters in total length", () => {',
+        "  doWork();",
+        "});",
+        "",
+        "test(`this is a very long backtick-quoted test title that exceeds sixty characters in total length`, () => {",
+        "  doWork();",
+        "});",
+        "",
+      ].join("\n"),
+    );
+
+    const res = runScript(WEAK_ASSERT_SCRIPT, ["--files", filePath, "--format", "json"]);
+    assert.equal(res.status, 1);
+    const payload = JSON.parse(res.stdout);
+    assert.equal(payload.findings.length, 3);
+
+    const expectedQuotes = ["'", '"', "`"];
+    for (let idx = 0; idx < payload.findings.length; idx += 1) {
+      const f = payload.findings[idx];
+      assert.equal(f.rule, "zero-assertion-test");
+      const m = /^Test block \((.+)\) contains no explicit assertion/.exec(f.message);
+      assert.ok(m, `unexpected message format: ${f.message}`);
+      const label = m[1];
+      const q = expectedQuotes[idx];
+      assert.ok(label.length <= 60, `label exceeded 60 chars (${label.length}): ${label}`);
+      assert.equal(label[0], q, `expected opening ${q} in ${label}`);
+      assert.equal(label[label.length - 1], q, `unmatched leading ${q} in ${label}`);
+      assert.ok(label.endsWith(`...${q}`), `expected ellipsis before closing ${q} in ${label}`);
+    }
   });
 });
 
@@ -579,5 +829,115 @@ test("seam-scan: reports unsupported source extensions in unsupportedFiles and s
     ]);
     assert.equal(textRes.status, 0);
     assert.match(textRes.stdout, /unsupported/i);
+  });
+});
+
+test("seam-scan: catches JS seams inside template literal interpolations while ignoring static template text and Go raw backticks", () => {
+  withTempDir("seam-scan-js-template-", (dir) => {
+    writeFixture(
+      dir,
+      "src/endpoint.mjs",
+      [
+        "export const endpoint = `${process.env.NODE_ENV === 'test' ? 'http://mock' : 'https://prod'}/v1`;",
+        "export const nested = `${fn({ flag: process.env.VITEST ? `mock-${id}` : 'real' })} literal process.env.JEST_WORKER_ID`;",
+        "export const docStatic = `never write process.env.NODE_ENV === 'test' or \\${process.env.VITEST}`;",
+        "",
+      ].join("\n"),
+    );
+    writeFixture(
+      dir,
+      "src/help.go",
+      [
+        "package help",
+        "",
+        "const Doc = `avoid ${testing.Testing()} in prod`",
+        "",
+      ].join("\n"),
+    );
+
+    const res = runScript(SEAM_SCAN_SCRIPT, [
+      "--root",
+      dir,
+      "--src-dirs",
+      "src",
+      "--format",
+      "json",
+    ]);
+    assert.equal(res.status, 1, `expected exit 1, got ${res.status}: ${res.stdout} ${res.stderr}`);
+    const payload = JSON.parse(res.stdout);
+    const jsFindings = payload.findings.filter((f) => f.file === "src/endpoint.mjs");
+    const goFindings = payload.findings.filter((f) => f.file === "src/help.go");
+
+    assert.equal(
+      jsFindings.length,
+      2,
+      `expected 2 interpolated seam findings on lines 1 and 2, got ${JSON.stringify(jsFindings)}`,
+    );
+    assert.deepEqual(
+      jsFindings.map((f) => ({ line: f.line, rule: f.rule })),
+      [
+        { line: 1, rule: "prod-test-env-branch" },
+        { line: 2, rule: "prod-test-env-branch" },
+      ],
+    );
+    assert.deepEqual(goFindings, []);
+  });
+});
+
+test("seam-scan: ignores Rust raw string literals while still catching real cfg!(test) seams after them", () => {
+  withTempDir("seam-scan-rust-raw-", (dir) => {
+    writeFixture(
+      dir,
+      "src/docs.rs",
+      [
+        'pub fn help() -> &\'static str { r#"see "if cfg!(test)" docs"# }',
+        'pub fn plain_raw() -> &\'static str { r"avoid if cfg!(test) in prod" }',
+        'pub fn double_hash() -> &\'static str { r##"contains "# and "if cfg!(test)" text"## }',
+        'pub fn byte_raw() -> &\'static [u8] { br#"#[cfg(test)] pub fn fake() {}"# }',
+        "",
+      ].join("\n"),
+    );
+
+    const cleanRes = runScript(SEAM_SCAN_SCRIPT, [
+      "--root",
+      dir,
+      "--src-dirs",
+      "src",
+      "--format",
+      "json",
+    ]);
+    assert.equal(
+      cleanRes.status,
+      0,
+      `expected exit 0 for Rust raw strings, got ${cleanRes.status}: ${cleanRes.stdout} ${cleanRes.stderr}`,
+    );
+    const cleanPayload = JSON.parse(cleanRes.stdout);
+    assert.equal(cleanPayload.ok, true);
+    assert.deepEqual(cleanPayload.findings, []);
+
+    writeFixture(
+      dir,
+      "src/mixed.rs",
+      [
+        'pub fn help() -> &\'static str { r#"see "if cfg!(test)" docs"# }',
+        "pub fn real_leak() -> bool { if cfg!(test) { true } else { false } }",
+        "",
+      ].join("\n"),
+    );
+
+    const mixedRes = runScript(SEAM_SCAN_SCRIPT, [
+      "--root",
+      dir,
+      "--src-dirs",
+      "src",
+      "--format",
+      "json",
+    ]);
+    assert.equal(mixedRes.status, 1, `expected exit 1, got ${mixedRes.status}: ${mixedRes.stdout}`);
+    const mixedPayload = JSON.parse(mixedRes.stdout);
+    assert.equal(mixedPayload.findings.length, 1);
+    assert.equal(mixedPayload.findings[0].file, "src/mixed.rs");
+    assert.equal(mixedPayload.findings[0].line, 2);
+    assert.equal(mixedPayload.findings[0].rule, "prod-test-env-branch");
   });
 });

@@ -681,6 +681,39 @@ const JS_ASSERT_RE =
 const JS_PBT_MEASURED_RE =
   /\b(?:maxSkipsPerRun|statistics|fc\.statistics|skipCount|endOnFailure|verbose|collect|classify)\b/;
 
+function formatJsTestName(args, cbArg) {
+  const first = args[0];
+  if (!first || first === cbArg || !first.raw) return "anonymous";
+  const collapsed = first.raw.replace(/\s+/g, " ").trim();
+  if (!collapsed) return "anonymous";
+  const maxLen = 60;
+  if (collapsed.length <= maxLen) return collapsed;
+  const firstCh = collapsed[0];
+  const lastCh = collapsed[collapsed.length - 1];
+  if (firstCh === "'" || firstCh === '"' || firstCh === "`") {
+    if (lastCh === firstCh && collapsed.length >= 2) {
+      const inner = collapsed
+        .slice(1, -1)
+        .slice(0, maxLen - 5)
+        .replace(/\\+$/, "");
+      return `${firstCh}${inner}...${firstCh}`;
+    }
+    const prefix = collapsed.slice(0, maxLen - 4).replace(/\\+$/, "");
+    let unescapedQuotes = 0;
+    for (let i = 1; i < prefix.length; i += 1) {
+      if (prefix[i] === "\\") {
+        i += 1;
+        continue;
+      }
+      if (prefix[i] === firstCh) unescapedQuotes += 1;
+    }
+    if (unescapedQuotes % 2 === 0) {
+      return `${prefix}${firstCh}...`;
+    }
+  }
+  return `${collapsed.slice(0, maxLen - 3)}...`;
+}
+
 function extractJsTestBlocks(codeMask, noComments, lineOf) {
   const blocks = [];
   const testCallRe = /(?:^|[^.\w$])(?:(?:test|it)(?:\.(?:only|concurrent|sequential))?|Deno\.test)\s*\(/g;
@@ -728,7 +761,7 @@ function extractJsTestBlocks(codeMask, noComments, lineOf) {
       }
     }
 
-    const nameArg = args[0]?.raw?.slice(0, 60) ?? "anonymous";
+    const nameArg = formatJsTestName(args, cbArg);
     blocks.push({
       name: nameArg,
       line: lineOf(openParen),
@@ -776,15 +809,21 @@ function collectJsSingleBindings(maskedBody, rawBody) {
       bindings.delete(id);
     }
   }
-  // Drop any variable that appears in a reassignment (`id = ...`, not `==`/`===`)
+  // Drop any variable that appears in a reassignment (`id = ...`, compound assignment, or `++`/`--`)
   for (const id of [...bindings.keys()]) {
     if ((counts.get(id) ?? 0) > 1) {
       bindings.delete(id);
       continue;
     }
-    const assignRe = new RegExp(`(?<!(?:const|let|var)\\s+)\\b${id}\\s*=(?!=)`, "g");
+    const escapedId = id.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const idStart = /^[A-Za-z0-9_]/.test(id) ? "\\b" : "(?<![\\w$])";
+    const idEnd = /[A-Za-z0-9_]$/.test(id) ? "\\b" : "(?![\\w$])";
+    const assignRe = new RegExp(
+      `(?:(?<!\\b(?:const|let|var)\\s+)(?<!\\.)${idStart}${escapedId}${idEnd}\\s*(?:(?:\\+|-|\\*\\*?|/|%|<<|>>>?|&|\\^|\\||\\?\\?|\\|\\||&&)?=(?![=>])|\\+\\+|--)|(?:\\+\\+|--)\\s*${idStart}${escapedId}${idEnd})`,
+      "g",
+    );
     const matches = maskedBody.match(assignRe);
-    if (matches && matches.length > 1) {
+    if (matches && matches.length >= 1) {
       bindings.delete(id);
     }
   }
@@ -1015,15 +1054,18 @@ function scanPythonFile(file, ctx, findings) {
       }
     }
 
-    // Python tautological assert x == x
+    // Python tautological assert x == x (match syntax on masked code, compare unmasked operands)
     for (let k = 0; k < bodyLinesMask.length; k += 1) {
-      const eqM = /^\s*assert\s+(.+?)\s*==\s*(.+?)(?:,|$)/.exec(bodyLinesRaw[k]);
-      if (eqM && isTautologicalPair(eqM[1], eqM[2], null)) {
+      const eqM = /^\s*assert\s+(.+?)\s*==\s*(.+?)(?:,|$)/d.exec(bodyLinesMask[k]);
+      if (!eqM || !eqM.indices) continue;
+      const lhsRaw = bodyLinesRaw[k].slice(eqM.indices[1][0], eqM.indices[1][1]);
+      const rhsRaw = bodyLinesRaw[k].slice(eqM.indices[2][0], eqM.indices[2][1]);
+      if (isTautologicalPair(lhsRaw, rhsRaw, null)) {
         findings.push({
           file,
           line: i + 2 + k,
           rule: "tautological-assertion",
-          message: `Tautological assertion (${normalizeExpr(eqM[1])} == ${normalizeExpr(eqM[2])}).`,
+          message: `Tautological assertion (${normalizeExpr(lhsRaw)} == ${normalizeExpr(rhsRaw)}).`,
         });
       }
     }
@@ -1157,9 +1199,10 @@ function scanRustFile(file, ctx, findings) {
     const hasShouldPanic = /#\[\s*should_panic\b/.test(attrsBetween);
     const hasAssert =
       hasShouldPanic ||
-      /\b(?:assert!|assert_eq!|assert_ne!|assert_matches!|debug_assert\w*!|prop_assert\w*!|panic!|unwrap_err|expect_err)\b/.test(
+      /\b(?:assert|assert_eq|assert_ne|assert_matches|debug_assert\w*|prop_assert\w*|panic)!(?=\s*[\(\[\{])/.test(
         bodyMask,
-      );
+      ) ||
+      /\b(?:unwrap_err|expect_err)\b/.test(bodyMask);
     if (!hasAssert) {
       findings.push({
         file,

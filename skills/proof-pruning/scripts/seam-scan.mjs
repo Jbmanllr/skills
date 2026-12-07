@@ -485,6 +485,26 @@ function lexForSeamScan(rawSource, lang) {
 
   if (lang === "js" || lang === "go") {
     let i = 0;
+    const templateBraceStack = [];
+    const scanJsTemplateChunk = () => {
+      while (i < len && source[i] !== "`") {
+        if (source[i] === "\\" && i + 1 < len) {
+          blankString(i);
+          blankString(i + 1);
+          i += 2;
+          continue;
+        }
+        if (source[i] === "$" && source[i + 1] === "{") {
+          templateBraceStack.push(0);
+          i += 2;
+          return;
+        }
+        blankString(i);
+        i += 1;
+      }
+      if (i < len && source[i] === "`") i += 1;
+    };
+
     while (i < len) {
       const ch = source[i];
       const next = source[i + 1];
@@ -510,12 +530,11 @@ function lexForSeamScan(rawSource, lang) {
         }
         continue;
       }
-      if (ch === "'" || ch === '"' || ch === "`") {
+      if (ch === "'" || ch === '"') {
         const q = ch;
         i += 1;
-        while (i < len && source[i] !== q) {
-          if (q !== "`" && source[i] === "\n") break;
-          if ((q !== "`" || lang === "js") && source[i] === "\\" && i + 1 < len) {
+        while (i < len && source[i] !== q && source[i] !== "\n") {
+          if (source[i] === "\\" && i + 1 < len) {
             blankString(i);
             blankString(i + 1);
             i += 2;
@@ -525,6 +544,36 @@ function lexForSeamScan(rawSource, lang) {
           i += 1;
         }
         if (i < len && source[i] === q) i += 1;
+        continue;
+      }
+      if (ch === "`") {
+        i += 1;
+        if (lang === "js") {
+          scanJsTemplateChunk();
+        } else {
+          while (i < len && source[i] !== "`") {
+            blankString(i);
+            i += 1;
+          }
+          if (i < len) i += 1;
+        }
+        continue;
+      }
+      if (lang === "js" && ch === "{" && templateBraceStack.length > 0) {
+        templateBraceStack[templateBraceStack.length - 1] += 1;
+        i += 1;
+        continue;
+      }
+      if (lang === "js" && ch === "}" && templateBraceStack.length > 0) {
+        const depth = templateBraceStack[templateBraceStack.length - 1];
+        if (depth === 0) {
+          templateBraceStack.pop();
+          i += 1;
+          scanJsTemplateChunk();
+          continue;
+        }
+        templateBraceStack[templateBraceStack.length - 1] = depth - 1;
+        i += 1;
         continue;
       }
       i += 1;
@@ -608,6 +657,29 @@ function lexForSeamScan(rawSource, lang) {
           }
         }
         continue;
+      }
+      // Rust raw strings: r"...", r#"..."#, r##"..."##, br#"..."#, cr#"..."#
+      const prev = i > 0 ? source[i - 1] : "";
+      if (
+        (ch === "r" || ((ch === "b" || ch === "c") && next === "r")) &&
+        !/[A-Za-z0-9_]/.test(prev)
+      ) {
+        let j = ch === "r" ? i + 1 : i + 2;
+        let hashes = 0;
+        while (j < len && source[j] === "#") {
+          hashes += 1;
+          j += 1;
+        }
+        if (source[j] === '"') {
+          i = j + 1;
+          const endSeq = '"' + "#".repeat(hashes);
+          while (i < len && !source.startsWith(endSeq, i)) {
+            blankString(i);
+            i += 1;
+          }
+          if (i < len) i += endSeq.length;
+          continue;
+        }
       }
       if (ch === '"') {
         i += 1;

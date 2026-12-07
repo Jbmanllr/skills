@@ -73,6 +73,7 @@ Store the ledger inside gitignored `.scratch/<run-id>/untangle-ledger.json` (`gi
 | Exit | Meaning | Required Remediation |
 | :---: | :--- | :--- |
 | **`0`** | `PASS` — All Untangle v2 invariants satisfied | Open/merge PR batch and surface `route_queue[]` |
+| **`1`** | Unexpected runtime or git execution error | Inspect `stderr`, verify git repository/object integrity, and re-run |
 | **`2`** | Invalid CLI args, regex, allowlist, or schema/batch lookup | Fix CLI flags, JSON schema, or `--batch` ID |
 | **`3`** | Git SHA, tree, or ancestry mismatch (or inverted loop order) | Re-run from valid baseline -> migrate -> delete -> review SHA |
 | **`13`** | Failed Verify #1/#2, coverage drop, edited baseline, `released` DDL/API `in_place_prerelease`, or unproven Tier-2 deletion | Restore locked baseline, pass Verify #1/#2, switch to Expand-Contract, or quarantine Tier-2 item |

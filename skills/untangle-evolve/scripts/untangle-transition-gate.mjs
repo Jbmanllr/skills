@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, readFileSync, statSync } from "node:fs";
-import { resolve } from "node:path";
+import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { basename, dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage: untangle-transition-gate.mjs [options]
@@ -20,7 +20,8 @@ Options:
   --quarantine-allowlist <json>    JSON array of quarantined repo-relative paths
                                    (or { "paths": [...] }) excluded from legacy scan
   --now-utc <iso>                  Override current UTC ISO-8601 clock for age check
-  --format <json|text>             Output format on stdout (default: json)
+  --format <json|text>             Output format on stdout for gate reports (default: json);
+                                   CLI/schema/runtime errors (exits 1 and 2) write to stderr
   -h, --help                       Show this help message and exit 0
 
 Exit codes:
@@ -43,6 +44,7 @@ const VALID_STAGES = new Set([
   "contract",
 ]);
 const VALID_TIER_RE = /^(?:tier1_private|tier2_[a-z0-9_]+)$/;
+const HEX_SHA_RE = /^[0-9a-f]{7,40}$/i;
 
 const RELEASED_CONTRACT_MATCHERS = [
   { kind: "ddl", re: /\.sql$/i },
@@ -52,13 +54,98 @@ const RELEASED_CONTRACT_MATCHERS = [
   { kind: "public_api_contract", re: /(?:^|\/)contracts\//i },
   { kind: "public_api_contract", re: /(?:^|\/)schemas?\/public\//i },
   { kind: "exported_sdk_entrypoint", re: /(?:^|\/)sdk\//i },
-  { kind: "exported_sdk_entrypoint", re: /(?:^|\/)packages\/[^/]+\/src\/index\.(?:[mc]?[jt]s|d\.ts)$/i },
-  { kind: "exported_sdk_entrypoint", re: /(?:^|\/)(?:public[-_]?api|exports)\.(?:[mc]?[jt]s|d\.ts)$/i },
+  { kind: "exported_sdk_entrypoint", re: /(?:^|\/)packages\/[^/]+\/src\/index\.(?:[mc]?[jt]sx?|d\.ts)$/i },
+  { kind: "exported_sdk_entrypoint", re: /(?:^|\/)(?:public[-_]?api|exports)\.(?:[mc]?[jt]sx?|d\.ts)$/i },
   { kind: "exported_sdk_entrypoint", re: /(?:^|\/)index\.d\.ts$/i },
 ];
 
+const RFC3339_TIMESTAMP_RE =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.(\d{1,9}))?(Z|([+-])(\d{2}):(\d{2}))$/;
+const MAX_CLOCK_SKEW_MS = 60_000;
+
 function normalizePosixPath(relPath) {
-  return relPath.replace(/\\/g, "/").replace(/^\.\//, "");
+  return posix.normalize(relPath.replaceAll("\\", "/")).replace(/^(?:\.\/)+/, "");
+}
+
+function canonicalizeUserRepoRelPath(raw, label) {
+  if (!isNonEmptyString(raw)) {
+    throw new GateError(2, `${label} must be a non-empty string`);
+  }
+  const slashed = raw.trim().replaceAll("\\", "/");
+  if (slashed.includes("\0")) {
+    throw new GateError(2, `${label} must not contain NUL bytes: ${JSON.stringify(raw)}`);
+  }
+  if (slashed.startsWith("/") || /^[a-zA-Z]:\//.test(slashed)) {
+    throw new GateError(2, `${label} must be a repo-relative path without leading "/": ${JSON.stringify(raw)}`);
+  }
+  const normalized = posix.normalize(slashed).replace(/^(?:\.\/)+/, "");
+  if (
+    !normalized ||
+    normalized === "." ||
+    normalized === ".." ||
+    normalized.startsWith("/") ||
+    normalized.startsWith("../") ||
+    normalized.split("/").includes("..")
+  ) {
+    throw new GateError(2, `${label} contains an invalid or escaping path: ${JSON.stringify(raw)}`);
+  }
+  return normalized;
+}
+
+function parseStrictRfc3339Ms(raw, label) {
+  if (typeof raw !== "string") {
+    throw new GateError(2, `${label} must be an RFC 3339 UTC/offset timestamp string`);
+  }
+  const match = RFC3339_TIMESTAMP_RE.exec(raw);
+  if (!match) {
+    throw new GateError(
+      2,
+      `Invalid ${label} RFC 3339 timestamp (expected YYYY-MM-DDTHH:MM:SS[.fff](Z|±HH:MM)): ${JSON.stringify(raw)}`,
+    );
+  }
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const frac = match[7];
+  const tz = match[8];
+
+  let tzOffsetMs = 0;
+  if (tz !== "Z") {
+    const tzHour = Number(match[10]);
+    const tzMin = Number(match[11]);
+    if (tzHour > 23 || tzMin > 59) {
+      throw new GateError(2, `Invalid ${label} timezone offset in RFC 3339 timestamp: ${JSON.stringify(raw)}`);
+    }
+    const sign = match[9] === "+" ? 1 : -1;
+    tzOffsetMs = sign * (tzHour * 60 + tzMin) * 60_000;
+  }
+
+  if (month < 1 || month > 12 || day < 1 || day > 31 || hour > 23 || minute > 59 || second > 59) {
+    throw new GateError(2, `Invalid ${label} calendar/time value in RFC 3339 timestamp: ${JSON.stringify(raw)}`);
+  }
+
+  const baseUtc = Date.UTC(year, month - 1, day, hour, minute, second);
+  const check = new Date(baseUtc);
+  if (
+    check.getUTCFullYear() !== year ||
+    check.getUTCMonth() !== month - 1 ||
+    check.getUTCDate() !== day ||
+    check.getUTCHours() !== hour ||
+    check.getUTCMinutes() !== minute ||
+    check.getUTCSeconds() !== second
+  ) {
+    throw new GateError(2, `Invalid ${label} calendar date in RFC 3339 timestamp: ${JSON.stringify(raw)}`);
+  }
+
+  const fracMs = frac ? Number(frac.slice(0, 3).padEnd(3, "0")) : 0;
+  const ms = baseUtc + fracMs - tzOffsetMs;
+  if (!Number.isFinite(ms)) {
+    throw new GateError(2, `Invalid ${label} RFC 3339 timestamp: ${JSON.stringify(raw)}`);
+  }
+  return ms;
 }
 
 function classifyReleasedContractPath(relPath) {
@@ -88,6 +175,19 @@ function isNonEmptyString(value) {
 
 function isFiniteNonNegative(value) {
   return typeof value === "number" && Number.isFinite(value) && value >= 0;
+}
+
+function isNonNegativeInteger(value) {
+  return typeof value === "number" && Number.isInteger(value) && value >= 0;
+}
+
+function assertHexSha(value, label) {
+  if (typeof value !== "string" || !HEX_SHA_RE.test(value)) {
+    throw new GateError(
+      2,
+      `${label} must be a strict 7-40 character hex commit SHA (got ${JSON.stringify(value)})`,
+    );
+  }
 }
 
 function cleanEnv() {
@@ -120,6 +220,21 @@ function runGit(repoDir, args, { allowFail = false } = {}) {
         stderr: String(err.stderr ?? err.message ?? ""),
       };
     }
+    throw new GateError(1, `git ${args.join(" ")} failed: ${String(err.stderr ?? err.message ?? err).trim()}`);
+  }
+}
+
+function runGitBuffer(repoDir, args, { input } = {}) {
+  const fullArgs = ["-c", "core.quotepath=false", ...args];
+  try {
+    return execFileSync("git", fullArgs, {
+      cwd: repoDir,
+      env: cleanEnv(),
+      input,
+      maxBuffer: 64 * 1024 * 1024,
+      stdio: [input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+    });
+  } catch (err) {
     throw new GateError(1, `git ${args.join(" ")} failed: ${String(err.stderr ?? err.message ?? err).trim()}`);
   }
 }
@@ -164,10 +279,7 @@ function parseCli(argv) {
   }
 
   const nowIso = values["now-utc"] ?? new Date().toISOString();
-  const nowMs = Date.parse(nowIso);
-  if (!Number.isFinite(nowMs)) {
-    throw new GateError(2, `Invalid --now-utc ISO timestamp: "${nowIso}"`);
-  }
+  const nowMs = parseStrictRfc3339Ms(nowIso, "--now-utc");
 
   const repoDir = resolve(values.repo ?? process.cwd());
   if (!existsSync(repoDir) || !statSync(repoDir).isDirectory()) {
@@ -177,6 +289,8 @@ function parseCli(argv) {
   if (!gitCheck.ok || gitCheck.stdout.trim() !== "true") {
     throw new GateError(2, `Not a git worktree: ${repoDir}`);
   }
+  const topLevelRes = runGit(repoDir, ["rev-parse", "--show-toplevel"]);
+  const repoRoot = realpathSync(topLevelRes.stdout.trim());
 
   const patterns = (values["check-legacy-pattern"] ?? []).map((raw) => compilePattern(raw));
 
@@ -184,7 +298,7 @@ function parseCli(argv) {
     help: false,
     ledgerPath: resolve(values.ledger),
     batchId: values.batch.trim(),
-    repoDir,
+    repoDir: repoRoot,
     patterns,
     quarantineAllowlistPath: values["quarantine-allowlist"]
       ? resolve(values["quarantine-allowlist"])
@@ -193,6 +307,513 @@ function parseCli(argv) {
     nowMs,
     format,
   };
+}
+
+const VALID_REGEX_FLAGS_RE = /^[dgimsuvy]*$/;
+const MAX_REGEX_PATTERN_LENGTH = 2048;
+const MAX_REGEX_LINE_LENGTH = 16_384;
+
+function makeCharSet(fill = 0) {
+  const set = new Uint8Array(129);
+  if (fill) set.fill(1);
+  return set;
+}
+
+function addCodeToSet(set, code, ignoreCase) {
+  if (code < 0) return;
+  if (code >= 128) {
+    set[128] = 1;
+    return;
+  }
+  set[code] = 1;
+  if (ignoreCase) {
+    if (code >= 65 && code <= 90) set[code + 32] = 1;
+    else if (code >= 97 && code <= 122) set[code - 32] = 1;
+  }
+}
+
+function addRangeToSet(set, startCode, endCode, ignoreCase) {
+  const hi = Math.min(endCode, 127);
+  for (let c = Math.max(0, startCode); c <= hi; c += 1) {
+    addCodeToSet(set, c, ignoreCase);
+  }
+  if (endCode >= 128) {
+    set[128] = 1;
+  }
+}
+
+function unionCharSets(target, source) {
+  for (let i = 0; i < 129; i += 1) {
+    if (source[i]) target[i] = 1;
+  }
+}
+
+function charSetsOverlap(a, b) {
+  for (let i = 0; i < 129; i += 1) {
+    if (a[i] && b[i]) return true;
+  }
+  return false;
+}
+
+function invertCharSet(set) {
+  const out = new Uint8Array(129);
+  for (let i = 0; i < 128; i += 1) {
+    out[i] = set[i] ? 0 : 1;
+  }
+  out[128] = 1;
+  return out;
+}
+
+function addWordClass(set) {
+  addRangeToSet(set, 48, 57, false);
+  addRangeToSet(set, 65, 90, false);
+  addRangeToSet(set, 97, 122, false);
+  set[95] = 1;
+}
+
+function addSpaceClass(set) {
+  for (const c of [9, 10, 11, 12, 13, 32]) set[c] = 1;
+  set[128] = 1;
+}
+
+function findUnsafeRegexReason(body, flags) {
+  if (body.length > MAX_REGEX_PATTERN_LENGTH) {
+    return `regex pattern exceeds ${MAX_REGEX_PATTERN_LENGTH}-character safety cap`;
+  }
+  const ignoreCase = flags.includes("i");
+  const dotAll = flags.includes("s");
+  let pos = 0;
+  let unsafeReason = null;
+
+  function fail(reason) {
+    if (!unsafeReason) unsafeReason = reason;
+  }
+
+  function readEscapeInClass() {
+    // Assumes body[pos] === '\\'
+    pos += 1;
+    if (pos >= body.length) return { kind: "char", code: 92 };
+    const ch = body[pos];
+    pos += 1;
+    if (ch === "d" || ch === "D" || ch === "w" || ch === "W" || ch === "s" || ch === "S") {
+      return { kind: "shorthand", ch };
+    }
+    if (ch === "p" || ch === "P") {
+      if (body[pos] === "{") {
+        const close = body.indexOf("}", pos + 1);
+        if (close !== -1) pos = close + 1;
+      }
+      return { kind: "any" };
+    }
+    if (ch === "n") return { kind: "char", code: 10 };
+    if (ch === "r") return { kind: "char", code: 13 };
+    if (ch === "t") return { kind: "char", code: 9 };
+    if (ch === "f") return { kind: "char", code: 12 };
+    if (ch === "v") return { kind: "char", code: 11 };
+    if (ch === "0") return { kind: "char", code: 0 };
+    if (ch === "x" && /^[0-9a-fA-F]{2}/.test(body.slice(pos, pos + 2))) {
+      const code = Number.parseInt(body.slice(pos, pos + 2), 16);
+      pos += 2;
+      return { kind: "char", code };
+    }
+    if (ch === "u") {
+      if (body[pos] === "{") {
+        const close = body.indexOf("}", pos + 1);
+        if (close !== -1) {
+          const code = Number.parseInt(body.slice(pos + 1, close), 16);
+          pos = close + 1;
+          return { kind: "char", code: Number.isFinite(code) ? code : 128 };
+        }
+      } else if (/^[0-9a-fA-F]{4}/.test(body.slice(pos, pos + 4))) {
+        const code = Number.parseInt(body.slice(pos, pos + 4), 16);
+        pos += 4;
+        return { kind: "char", code };
+      }
+    }
+    return { kind: "char", code: ch.charCodeAt(0) };
+  }
+
+  function applyShorthand(set, ch) {
+    if (ch === "d") {
+      addRangeToSet(set, 48, 57, false);
+    } else if (ch === "D") {
+      const d = makeCharSet();
+      addRangeToSet(d, 48, 57, false);
+      unionCharSets(set, invertCharSet(d));
+    } else if (ch === "w") {
+      addWordClass(set);
+    } else if (ch === "W") {
+      const w = makeCharSet();
+      addWordClass(w);
+      unionCharSets(set, invertCharSet(w));
+    } else if (ch === "s") {
+      addSpaceClass(set);
+    } else if (ch === "S") {
+      const s = makeCharSet();
+      addSpaceClass(s);
+      unionCharSets(set, invertCharSet(s));
+    }
+  }
+
+  function parseCharClass() {
+    // Assumes body[pos] === '['
+    pos += 1;
+    let negated = false;
+    if (body[pos] === "^") {
+      negated = true;
+      pos += 1;
+    }
+    const set = makeCharSet();
+    let first = true;
+    while (pos < body.length) {
+      if (body[pos] === "]" && !first) {
+        pos += 1;
+        break;
+      }
+      first = false;
+      let startToken;
+      if (body[pos] === "\\") {
+        startToken = readEscapeInClass();
+      } else {
+        startToken = { kind: "char", code: body.charCodeAt(pos) };
+        pos += 1;
+      }
+      if (
+        startToken.kind === "char" &&
+        body[pos] === "-" &&
+        pos + 1 < body.length &&
+        body[pos + 1] !== "]"
+      ) {
+        pos += 1;
+        const endToken =
+          body[pos] === "\\"
+            ? readEscapeInClass()
+            : { kind: "char", code: body.charCodeAt(pos++) };
+        if (endToken.kind === "char") {
+          addRangeToSet(set, startToken.code, endToken.code, ignoreCase);
+        } else {
+          set.fill(1);
+        }
+      } else if (startToken.kind === "char") {
+        addCodeToSet(set, startToken.code, ignoreCase);
+      } else if (startToken.kind === "shorthand") {
+        applyShorthand(set, startToken.ch);
+      } else {
+        set.fill(1);
+      }
+    }
+    return negated ? invertCharSet(set) : set;
+  }
+
+  function parseQuantifier() {
+    if (pos >= body.length) return null;
+    const ch = body[pos];
+    let q = null;
+    if (ch === "*") {
+      pos += 1;
+      q = { min: 0, max: Infinity };
+    } else if (ch === "+") {
+      pos += 1;
+      q = { min: 1, max: Infinity };
+    } else if (ch === "?") {
+      pos += 1;
+      q = { min: 0, max: 1 };
+    } else if (ch === "{") {
+      const m = /^\{(\d+)(?:,(\d*))?\}/.exec(body.slice(pos));
+      if (m) {
+        pos += m[0].length;
+        const min = Number.parseInt(m[1], 10);
+        const max =
+          m[2] === undefined ? min : m[2] === "" ? Infinity : Number.parseInt(m[2], 10);
+        q = { min, max };
+      }
+    }
+    if (q && body[pos] === "?") {
+      pos += 1; // lazy modifier
+    }
+    return q;
+  }
+
+  function parseAtom() {
+    const ch = body[pos];
+    if (ch === "(") {
+      pos += 1;
+      let isLookaround = false;
+      if (body[pos] === "?") {
+        pos += 1;
+        if (body[pos] === ":" || body[pos] === "=" || body[pos] === "!") {
+          isLookaround = body[pos] === "=" || body[pos] === "!";
+          pos += 1;
+        } else if (body[pos] === "<") {
+          pos += 1;
+          if (body[pos] === "=" || body[pos] === "!") {
+            isLookaround = true;
+            pos += 1;
+          } else {
+            const close = body.indexOf(">", pos);
+            if (close !== -1) pos = close + 1;
+          }
+        } else {
+          // Modifiers group (?ims-ims:...)
+          const colon = body.indexOf(":", pos);
+          if (colon !== -1) pos = colon + 1;
+        }
+      }
+      const inner = parseAlternation(true);
+      if (body[pos] === ")") pos += 1;
+      if (isLookaround) {
+        return {
+          isAnchor: true,
+          isBackref: false,
+          nullable: true,
+          firstSet: makeCharSet(),
+          hasVariableQuantifier: false,
+          hasUnboundedQuantifier: false,
+          hasBackref: inner.hasBackref,
+          isAlternation: false,
+          branches: [],
+        };
+      }
+      return {
+        isAnchor: false,
+        isBackref: false,
+        nullable: inner.nullable,
+        firstSet: inner.firstSet,
+        hasVariableQuantifier: inner.hasVariableQuantifier,
+        hasUnboundedQuantifier: inner.hasUnboundedQuantifier,
+        hasBackref: inner.hasBackref,
+        isAlternation: inner.branches.length > 1,
+        branches: inner.branches,
+      };
+    }
+
+    if (ch === "[") {
+      return {
+        isAnchor: false,
+        isBackref: false,
+        nullable: false,
+        firstSet: parseCharClass(),
+        hasVariableQuantifier: false,
+        hasUnboundedQuantifier: false,
+        hasBackref: false,
+        isAlternation: false,
+        branches: [],
+      };
+    }
+
+    if (ch === "^" || ch === "$") {
+      pos += 1;
+      return {
+        isAnchor: true,
+        isBackref: false,
+        nullable: true,
+        firstSet: makeCharSet(),
+        hasVariableQuantifier: false,
+        hasUnboundedQuantifier: false,
+        hasBackref: false,
+        isAlternation: false,
+        branches: [],
+      };
+    }
+
+    if (ch === ".") {
+      pos += 1;
+      const dot = makeCharSet(1);
+      if (!dotAll) {
+        dot[10] = 0;
+        dot[13] = 0;
+      }
+      return {
+        isAnchor: false,
+        isBackref: false,
+        nullable: false,
+        firstSet: dot,
+        hasVariableQuantifier: false,
+        hasUnboundedQuantifier: false,
+        hasBackref: false,
+        isAlternation: false,
+        branches: [],
+      };
+    }
+
+    if (ch === "\\") {
+      const next = body[pos + 1];
+      if (next === "b" || next === "B") {
+        pos += 2;
+        return {
+          isAnchor: true,
+          isBackref: false,
+          nullable: true,
+          firstSet: makeCharSet(),
+          hasVariableQuantifier: false,
+          hasUnboundedQuantifier: false,
+          hasBackref: false,
+          isAlternation: false,
+          branches: [],
+        };
+      }
+      if ((next >= "1" && next <= "9") || next === "k") {
+        pos += 2;
+        if (next === "k" && body[pos] === "<") {
+          const close = body.indexOf(">", pos + 1);
+          if (close !== -1) pos = close + 1;
+        }
+        return {
+          isAnchor: false,
+          isBackref: true,
+          nullable: false,
+          firstSet: makeCharSet(1),
+          hasVariableQuantifier: false,
+          hasUnboundedQuantifier: false,
+          hasBackref: true,
+          isAlternation: false,
+          branches: [],
+        };
+      }
+      const esc = readEscapeInClass();
+      const set = makeCharSet();
+      if (esc.kind === "char") addCodeToSet(set, esc.code, ignoreCase);
+      else if (esc.kind === "shorthand") applyShorthand(set, esc.ch);
+      else set.fill(1);
+      return {
+        isAnchor: false,
+        isBackref: false,
+        nullable: false,
+        firstSet: set,
+        hasVariableQuantifier: false,
+        hasUnboundedQuantifier: false,
+        hasBackref: false,
+        isAlternation: false,
+        branches: [],
+      };
+    }
+
+    pos += 1;
+    const set = makeCharSet();
+    addCodeToSet(set, ch.charCodeAt(0), ignoreCase);
+    return {
+      isAnchor: false,
+      isBackref: false,
+      nullable: false,
+      firstSet: set,
+      hasVariableQuantifier: false,
+      hasUnboundedQuantifier: false,
+      hasBackref: false,
+      isAlternation: false,
+      branches: [],
+    };
+  }
+
+  function parseBranch(stopAtCloseParen) {
+    let nullable = true;
+    const firstSet = makeCharSet();
+    let hasVariableQuantifier = false;
+    let hasUnboundedQuantifier = false;
+    let hasBackref = false;
+    let prevUnboundedSet = null;
+
+    while (pos < body.length) {
+      const ch = body[pos];
+      if (ch === "|" || (stopAtCloseParen && ch === ")")) break;
+
+      const atom = parseAtom();
+      const q = atom.isAnchor ? null : parseQuantifier();
+
+      let itemNullable = atom.nullable;
+      let itemVariable = atom.hasVariableQuantifier;
+      let itemUnbounded = atom.hasUnboundedQuantifier;
+
+      if (q) {
+        const qVariable = q.max > q.min;
+        const qUnbounded = q.max === Infinity;
+        const qRepeating = qUnbounded || (q.max > 1 && qVariable);
+
+        if (q.min === 0) itemNullable = true;
+        if (qVariable) itemVariable = true;
+        if (qUnbounded) itemUnbounded = true;
+
+        if ((atom.isBackref || atom.hasBackref) && (qRepeating || qUnbounded)) {
+          fail("unsafe quantified backreference may cause catastrophic backtracking (ReDoS)");
+        }
+        if ((qRepeating && atom.hasVariableQuantifier) || (q.max > 1 && atom.hasUnboundedQuantifier)) {
+          fail("unsafe nested quantifier may cause catastrophic backtracking (ReDoS)");
+        }
+        if (qRepeating && atom.nullable) {
+          fail("unsafe quantified nullable group may cause catastrophic backtracking (ReDoS)");
+        }
+        if (qRepeating && atom.isAlternation) {
+          for (let i = 0; i < atom.branches.length; i += 1) {
+            for (let j = i + 1; j < atom.branches.length; j += 1) {
+              const a = atom.branches[i];
+              const b = atom.branches[j];
+              if (a.nullable || b.nullable || charSetsOverlap(a.firstSet, b.firstSet)) {
+                fail("unsafe overlapping alternation inside quantified group may cause catastrophic backtracking (ReDoS)");
+              }
+            }
+          }
+        }
+        if (qUnbounded) {
+          if (prevUnboundedSet && charSetsOverlap(prevUnboundedSet, atom.firstSet)) {
+            fail("unsafe adjacent overlapping unbounded quantifiers may cause backtracking (ReDoS)");
+          }
+          prevUnboundedSet = atom.firstSet;
+        } else if (!itemNullable) {
+          prevUnboundedSet = null;
+        }
+      } else if (!atom.isAnchor && !itemNullable) {
+        prevUnboundedSet = null;
+      }
+
+      if (nullable && !atom.isAnchor) {
+        unionCharSets(firstSet, atom.firstSet);
+      }
+      if (!itemNullable) {
+        nullable = false;
+      }
+      if (itemVariable) hasVariableQuantifier = true;
+      if (itemUnbounded) hasUnboundedQuantifier = true;
+      if (atom.isBackref || atom.hasBackref) hasBackref = true;
+    }
+
+    return {
+      nullable,
+      firstSet,
+      hasVariableQuantifier,
+      hasUnboundedQuantifier,
+      hasBackref,
+    };
+  }
+
+  function parseAlternation(stopAtCloseParen) {
+    const branches = [parseBranch(stopAtCloseParen)];
+    while (pos < body.length && body[pos] === "|") {
+      pos += 1;
+      branches.push(parseBranch(stopAtCloseParen));
+    }
+    const firstSet = makeCharSet();
+    let nullable = false;
+    let hasVariableQuantifier = false;
+    let hasUnboundedQuantifier = false;
+    let hasBackref = false;
+    for (const br of branches) {
+      unionCharSets(firstSet, br.firstSet);
+      if (br.nullable) nullable = true;
+      if (br.hasVariableQuantifier) hasVariableQuantifier = true;
+      if (br.hasUnboundedQuantifier) hasUnboundedQuantifier = true;
+      if (br.hasBackref) hasBackref = true;
+    }
+    return {
+      branches,
+      nullable,
+      firstSet,
+      hasVariableQuantifier,
+      hasUnboundedQuantifier,
+      hasBackref,
+    };
+  }
+
+  parseAlternation(false);
+  return unsafeReason;
 }
 
 function compilePattern(raw) {
@@ -207,13 +828,31 @@ function compilePattern(raw) {
       if (body.length === 0) {
         throw new GateError(2, `Empty regex in --check-legacy-pattern: "${raw}"`);
       }
+      if (
+        !VALID_REGEX_FLAGS_RE.test(flags) ||
+        new Set(flags).size !== flags.length ||
+        (flags.includes("u") && flags.includes("v"))
+      ) {
+        throw new GateError(
+          2,
+          `Invalid regex flags "${flags}" in --check-legacy-pattern "${raw}" (allowed flags: d, g, i, m, s, u, v, y)`,
+        );
+      }
       const safeFlags = flags.replace(/[gy]/g, "");
+      let regex;
       try {
-        const regex = new RegExp(body, safeFlags);
-        return { raw, kind: "regex", regex };
+        regex = new RegExp(body, safeFlags);
       } catch (err) {
         throw new GateError(2, `Invalid regex in --check-legacy-pattern "${raw}": ${err.message}`);
       }
+      const unsafeReason = findUnsafeRegexReason(body, safeFlags);
+      if (unsafeReason) {
+        throw new GateError(
+          2,
+          `Rejected --check-legacy-pattern "${raw}": ${unsafeReason}`,
+        );
+      }
+      return { raw, kind: "regex", regex };
     }
   }
   return { raw, kind: "literal", literal: raw };
@@ -233,7 +872,7 @@ function readJsonFile(filePath, label) {
   }
 }
 
-function validateLedgerAndPickBatch(ledger, batchId) {
+function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso) {
   if (!isPlainObject(ledger)) {
     throw new GateError(2, "untangle-ledger root must be a JSON object");
   }
@@ -268,18 +907,34 @@ function validateLedgerAndPickBatch(ledger, batchId) {
     throw new GateError(2, "stop_budget must be a JSON object");
   }
   const budget = ledger.stop_budget;
-  for (const field of ["max_diff_loc_per_pr", "max_branch_age_hours", "max_open_prs", "current_open_prs"]) {
-    if (!isFiniteNonNegative(budget[field])) {
-      throw new GateError(2, `stop_budget.${field} must be a finite non-negative number`);
+  for (const field of ["max_diff_loc_per_pr", "max_open_prs", "current_open_prs"]) {
+    if (!isNonNegativeInteger(budget[field])) {
+      throw new GateError(2, `stop_budget.${field} must be a non-negative integer`);
     }
   }
+  if (!isFiniteNonNegative(budget.max_branch_age_hours)) {
+    throw new GateError(2, "stop_budget.max_branch_age_hours must be a finite non-negative number");
+  }
+  if (budget.max_batches !== undefined && !isNonNegativeInteger(budget.max_batches)) {
+    throw new GateError(2, "stop_budget.max_batches must be a non-negative integer");
+  }
 
+  if (ledger.characterization_baseline_sha !== undefined && ledger.characterization_baseline_sha !== null) {
+    assertHexSha(ledger.characterization_baseline_sha, "characterization_baseline_sha");
+  }
+
+  const lockedBaselineTestPaths = [];
   if (ledger.locked_baseline_test_paths !== undefined) {
-    if (
-      !Array.isArray(ledger.locked_baseline_test_paths) ||
-      !ledger.locked_baseline_test_paths.every((p) => isNonEmptyString(p))
-    ) {
+    if (!Array.isArray(ledger.locked_baseline_test_paths)) {
       throw new GateError(2, "locked_baseline_test_paths must be an array of non-empty strings");
+    }
+    for (let i = 0; i < ledger.locked_baseline_test_paths.length; i += 1) {
+      lockedBaselineTestPaths.push(
+        canonicalizeUserRepoRelPath(
+          ledger.locked_baseline_test_paths[i],
+          `locked_baseline_test_paths[${i}]`,
+        ),
+      );
     }
   }
 
@@ -298,8 +953,12 @@ function validateLedgerAndPickBatch(ledger, batchId) {
   }
 
   const batch = matches[0];
-  if (!isNonEmptyString(batch.created_at_utc) || !Number.isFinite(Date.parse(batch.created_at_utc))) {
-    throw new GateError(2, `Batch "${batchId}" has invalid created_at_utc ISO timestamp`);
+  const createdMs = parseStrictRfc3339Ms(batch.created_at_utc, `Batch "${batchId}" created_at_utc`);
+  if (createdMs > nowMs + MAX_CLOCK_SKEW_MS) {
+    throw new GateError(
+      2,
+      `Batch "${batchId}" created_at_utc (${batch.created_at_utc}) is in the future beyond 60s clock-skew tolerance relative to ${nowIso}`,
+    );
   }
   if (!VALID_STAGES.has(batch.expand_contract_stage)) {
     throw new GateError(
@@ -328,8 +987,16 @@ function validateLedgerAndPickBatch(ledger, batchId) {
   if (!isPlainObject(batch.loop_receipts)) {
     throw new GateError(2, `Batch "${batchId}" loop_receipts must be an object`);
   }
+  assertHexSha(batch.loop_receipts.step1_migrate_sha, `Batch "${batchId}" loop_receipts.step1_migrate_sha`);
+  assertHexSha(batch.loop_receipts.step3_delete_sha, `Batch "${batchId}" loop_receipts.step3_delete_sha`);
+  if (isPlainObject(batch.loop_receipts.step5_sha_locked_review)) {
+    assertHexSha(
+      batch.loop_receipts.step5_sha_locked_review.reviewed_sha,
+      `Batch "${batchId}" loop_receipts.step5_sha_locked_review.reviewed_sha`,
+    );
+  }
 
-  return { batch, maxAllowedCoverageDropPp };
+  return { batch, maxAllowedCoverageDropPp, lockedBaselineTestPaths, createdMs };
 }
 
 function resolveCommitOid(repoDir, ref) {
@@ -440,6 +1107,13 @@ function checkGitAncestryAndParity(repoDir, ledger, batch) {
         });
       } else {
         baseOid = mb.stdout.trim();
+        if (migrateOid && !isAncestor(repoDir, baseOid, migrateOid)) {
+          violations.push({
+            code: 3,
+            check: "git_ancestry_baseline_to_migrate",
+            message: `base_branch merge-base (${baseOid.slice(0, 12)}) is not an ancestor of step1_migrate_sha (${migrateOid.slice(0, 12)})`,
+          });
+        }
       }
     }
   } else {
@@ -462,6 +1136,14 @@ function checkGitAncestryAndParity(repoDir, ledger, batch) {
 
 function getChangedFiles(repoDir, baseSha, headSha) {
   const res = runGit(repoDir, ["diff", "--name-only", "--no-renames", "-z", `${baseSha}..${headSha}`]);
+  return res.stdout
+    .split("\0")
+    .filter((p) => p.length > 0)
+    .map((p) => normalizePosixPath(p));
+}
+
+function getDeletedFiles(repoDir, baseSha, headSha) {
+  const res = runGit(repoDir, ["diff", "--diff-filter=D", "--name-only", "-z", `${baseSha}..${headSha}`]);
   return res.stdout
     .split("\0")
     .filter((p) => p.length > 0)
@@ -511,7 +1193,14 @@ function validateVerifyReceipt(receipt, stepName, maxAllowedCoverageDropPp, viol
   }
 }
 
-function checkLoopExpandContractAndChesterton(repoDir, ledger, batch, shas, maxAllowedCoverageDropPp) {
+function checkLoopExpandContractAndChesterton(
+  repoDir,
+  ledger,
+  batch,
+  shas,
+  maxAllowedCoverageDropPp,
+  lockedBaselineTestPaths,
+) {
   const violations = [];
   const receipts = batch.loop_receipts;
 
@@ -535,6 +1224,15 @@ function checkLoopExpandContractAndChesterton(repoDir, ledger, batch, shas, maxA
       message:
         "Batch contains chesterton_deletions[] but step1_migrate_sha equals step3_delete_sha; delete must occur in a separate commit after Verify #1",
     });
+  } else if (batch.chesterton_deletions.length === 0 && shas.step1_migrate_sha === shas.step3_delete_sha) {
+    const deletedFiles = getDeletedFiles(repoDir, shas.base_sha, shas.step3_delete_sha);
+    if (deletedFiles.length > 0) {
+      violations.push({
+        code: 13,
+        check: "untracked_chesterton_deletions",
+        message: `step1_migrate_sha equals step3_delete_sha with empty chesterton_deletions[], but git diff deleted ${deletedFiles.length} file(s): ${deletedFiles.slice(0, 5).join(", ")}`,
+      });
+    }
   }
 
   const review = receipts.step5_sha_locked_review;
@@ -564,8 +1262,7 @@ function checkLoopExpandContractAndChesterton(repoDir, ledger, batch, shas, maxA
   const changedFileSet = new Set(changedFiles);
 
   // Independently verify locked_baseline_test_paths were not modified in git diff
-  const lockedPaths = (ledger.locked_baseline_test_paths ?? []).map(normalizePosixPath);
-  for (const locked of lockedPaths) {
+  for (const locked of lockedBaselineTestPaths) {
     if (changedFileSet.has(locked)) {
       violations.push({
         code: 13,
@@ -617,6 +1314,85 @@ function checkLoopExpandContractAndChesterton(repoDir, ledger, batch, shas, maxA
 
 const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
 const MAX_REPORTED_LEGACY_MATCHES = 200;
+const CAT_FILE_BATCH_MAX_BYTES = 32 * 1024 * 1024;
+const CAT_FILE_BATCH_MAX_ITEMS = 500;
+
+function toRepoRelativePosix(realRepoRoot, candidatePath) {
+  const rel = relative(realRepoRoot, candidatePath);
+  if (!rel || rel === "." || isAbsolute(rel)) return null;
+  const norm = posix.normalize(rel.replaceAll("\\", "/")).replace(/^(?:\.\/)+/, "");
+  if (!norm || norm === "." || norm === ".." || norm.startsWith("../")) return null;
+  return norm;
+}
+
+function computeSkipRelPaths(repoDir, filePaths) {
+  const realRepoRoot = realpathSync(repoDir);
+  const skipRelPaths = new Set();
+  for (const filePath of filePaths) {
+    if (!filePath) continue;
+    if (existsSync(filePath)) {
+      try {
+        const realFile = realpathSync(filePath);
+        const rel = toRepoRelativePosix(realRepoRoot, realFile);
+        if (rel) skipRelPaths.add(rel);
+      } catch {
+        // Fall through to parent-dir check below.
+      }
+    }
+    const parentDir = dirname(filePath);
+    if (existsSync(parentDir)) {
+      try {
+        const realParent = realpathSync(parentDir);
+        const linkRel = toRepoRelativePosix(realRepoRoot, resolve(realParent, basename(filePath)));
+        if (linkRel) skipRelPaths.add(linkRel);
+      } catch {
+        // Ignore unresolvable paths outside the repository.
+      }
+    }
+  }
+  return skipRelPaths;
+}
+
+function readGitBlobsInBatches(repoDir, candidates, onBlob) {
+  let idx = 0;
+  while (idx < candidates.length) {
+    const batch = [];
+    let estBytes = 0;
+    while (
+      idx < candidates.length &&
+      batch.length < CAT_FILE_BATCH_MAX_ITEMS &&
+      (batch.length === 0 || estBytes + candidates[idx].size + 128 <= CAT_FILE_BATCH_MAX_BYTES)
+    ) {
+      batch.push(candidates[idx]);
+      estBytes += candidates[idx].size + 128;
+      idx += 1;
+    }
+
+    const input = `${batch.map((item) => item.oid).join("\n")}\n`;
+    const buf = runGitBuffer(repoDir, ["cat-file", "--batch"], { input });
+
+    let offset = 0;
+    for (const item of batch) {
+      const nl = buf.indexOf(0x0a, offset);
+      if (nl === -1) {
+        throw new GateError(1, `Unexpected truncated git cat-file --batch header for ${item.relPath}`);
+      }
+      const header = buf.subarray(offset, nl).toString("utf8");
+      const parts = header.split(" ");
+      if (parts.length < 3 || parts[0] !== item.oid || parts[1] !== "blob") {
+        throw new GateError(1, `Unable to read committed blob ${item.oid} (${item.relPath}): ${header}`);
+      }
+      const byteLen = Number.parseInt(parts[2], 10);
+      const contentStart = nl + 1;
+      const contentEnd = contentStart + byteLen;
+      if (!Number.isFinite(byteLen) || byteLen < 0 || contentEnd > buf.length) {
+        throw new GateError(1, `Unexpected truncated git cat-file --batch body for ${item.relPath}`);
+      }
+      onBlob(item, buf.subarray(contentStart, contentEnd));
+      offset = contentEnd + 1;
+    }
+  }
+}
 
 function loadQuarantineAllowlist(allowlistPath) {
   if (!allowlistPath) {
@@ -640,11 +1416,7 @@ function loadQuarantineAllowlist(allowlistPath) {
   const exact = new Set();
   const prefixes = [];
   for (let i = 0; i < entries.length; i += 1) {
-    const item = entries[i];
-    if (!isNonEmptyString(item)) {
-      throw new GateError(2, `quarantine-allowlist entry [${i}] must be a non-empty string`);
-    }
-    const norm = normalizePosixPath(item.trim());
+    const norm = canonicalizeUserRepoRelPath(entries[i], `quarantine-allowlist entry [${i}]`);
     if (norm.endsWith("/")) {
       prefixes.push(norm);
     } else {
@@ -662,7 +1434,7 @@ function isQuarantinedPath(relPath, allowlist) {
   return false;
 }
 
-function scanLegacyPatterns(repoDir, patterns, allowlist, skipAbsPaths) {
+function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths) {
   if (patterns.length === 0) {
     return {
       violations: [],
@@ -678,60 +1450,67 @@ function scanLegacyPatterns(repoDir, patterns, allowlist, skipAbsPaths) {
     };
   }
 
-  const lsRes = runGit(repoDir, ["ls-files", "-z"]);
-  const tracked = lsRes.stdout
-    .split("\0")
-    .filter((p) => p.length > 0)
-    .map((p) => normalizePosixPath(p));
+  const lsRes = runGit(repoDir, ["ls-tree", "-r", "-z", "-l", "--full-tree", treeSha]);
+  const entries = lsRes.stdout.split("\0").filter((entry) => entry.length > 0);
 
   let filesScanned = 0;
   let filesSkippedQuarantine = 0;
   let filesSkippedBinaryOrOversized = 0;
   let totalMatches = 0;
   const matches = [];
+  const candidates = [];
 
-  for (const relPath of tracked) {
-    const absPath = resolve(repoDir, relPath);
-    if (skipAbsPaths.has(absPath)) continue;
+  for (const entry of entries) {
+    const tabIdx = entry.indexOf("\t");
+    if (tabIdx === -1) continue;
+    const meta = entry.slice(0, tabIdx).trim().split(/\s+/);
+    if (meta.length < 4) continue;
+    const [mode, type, oid, sizeStr] = meta;
+    const relPath = normalizePosixPath(entry.slice(tabIdx + 1));
+
+    if (skipRelPaths.has(relPath)) continue;
     if (isQuarantinedPath(relPath, allowlist)) {
       filesSkippedQuarantine += 1;
       continue;
     }
-    if (!existsSync(absPath)) continue;
-
-    let st;
-    try {
-      st = lstatSync(absPath);
-    } catch {
-      continue;
-    }
-    if (!st.isFile() || st.size > MAX_SCAN_FILE_BYTES) {
+    if (type !== "blob" || (mode !== "100644" && mode !== "100755")) {
       filesSkippedBinaryOrOversized += 1;
       continue;
     }
-
-    const buf = readFileSync(absPath);
-    const probeLen = Math.min(buf.length, 8192);
-    if (buf.subarray(0, probeLen).includes(0x00)) {
+    const size = Number.parseInt(sizeStr, 10);
+    if (!Number.isFinite(size) || size < 0 || size > MAX_SCAN_FILE_BYTES) {
       filesSkippedBinaryOrOversized += 1;
       continue;
+    }
+    candidates.push({ relPath, oid, size });
+  }
+
+  readGitBlobsInBatches(repoDir, candidates, (item, blobBuf) => {
+    const probeLen = Math.min(blobBuf.length, 8192);
+    if (blobBuf.subarray(0, probeLen).includes(0x00)) {
+      filesSkippedBinaryOrOversized += 1;
+      return;
     }
 
     filesScanned += 1;
-    const text = buf.toString("utf8");
+    const text = blobBuf.toString("utf8");
     const lines = text.replace(/\r\n/g, "\n").split("\n");
 
     for (let i = 0; i < lines.length; i += 1) {
       const lineText = lines[i];
+      const regexLine =
+        lineText.length > MAX_REGEX_LINE_LENGTH
+          ? lineText.slice(0, MAX_REGEX_LINE_LENGTH)
+          : lineText;
       for (const pat of patterns) {
         const hit =
-          pat.kind === "regex" ? pat.regex.test(lineText) : lineText.includes(pat.literal);
+          pat.kind === "regex" ? pat.regex.test(regexLine) : lineText.includes(pat.literal);
         if (hit) {
           totalMatches += 1;
           if (matches.length < MAX_REPORTED_LEGACY_MATCHES) {
             matches.push({
               pattern: pat.raw,
-              path: relPath,
+              path: item.relPath,
               line: i + 1,
               excerpt: lineText.trim().slice(0, 160),
             });
@@ -739,14 +1518,14 @@ function scanLegacyPatterns(repoDir, patterns, allowlist, skipAbsPaths) {
         }
       }
     }
-  }
+  });
 
   const violations = [];
   if (totalMatches > 0) {
     violations.push({
       code: 14,
       check: "stage1_migration_completeness",
-      message: `Found ${totalMatches} residual legacy pattern match(es) across tracked non-quarantined files`,
+      message: `Found ${totalMatches} residual legacy pattern match(es) across committed non-quarantined files at ${treeSha.slice(0, 12)}`,
     });
   }
 
@@ -796,12 +1575,11 @@ function computeDiffLoc(repoDir, baseSha, headSha) {
   };
 }
 
-function checkPrBatchCaps(repoDir, ledger, batch, shas, nowMs) {
+function checkPrBatchCaps(repoDir, ledger, batch, shas, nowMs, createdMs) {
   const violations = [];
   const budget = ledger.stop_budget;
   const diffStats = computeDiffLoc(repoDir, shas.base_sha, shas.step3_delete_sha);
 
-  const createdMs = Date.parse(batch.created_at_utc);
   const rawAgeHours = (nowMs - createdMs) / 3_600_000;
   const branchAgeHours = Number(Math.max(0, rawAgeHours).toFixed(4));
 
@@ -887,7 +1665,8 @@ function main() {
 
   const ledger = readJsonFile(opts.ledgerPath, "untangle-ledger");
   const allowlist = loadQuarantineAllowlist(opts.quarantineAllowlistPath);
-  const { batch, maxAllowedCoverageDropPp } = validateLedgerAndPickBatch(ledger, opts.batchId);
+  const { batch, maxAllowedCoverageDropPp, lockedBaselineTestPaths, createdMs } =
+    validateLedgerAndPickBatch(ledger, opts.batchId, opts.nowMs, opts.nowIso);
 
   const ancestry = checkGitAncestryAndParity(opts.repoDir, ledger, batch);
   if (ancestry.violations.length > 0) {
@@ -898,6 +1677,8 @@ function main() {
       release_status: ledger.release_status,
       expand_contract_stage: batch.expand_contract_stage,
       shas: ancestry.shas,
+      legacy_scan: null,
+      pr_batch_caps: null,
       violations: ancestry.violations,
     };
     emitReport(report, opts.format);
@@ -910,13 +1691,20 @@ function main() {
     batch,
     ancestry.shas,
     maxAllowedCoverageDropPp,
+    lockedBaselineTestPaths,
   );
-  const skipAbsPaths = new Set([opts.ledgerPath]);
-  if (opts.quarantineAllowlistPath) {
-    skipAbsPaths.add(opts.quarantineAllowlistPath);
-  }
-  const legacyScan = scanLegacyPatterns(opts.repoDir, opts.patterns, allowlist, skipAbsPaths);
-  const prCaps = checkPrBatchCaps(opts.repoDir, ledger, batch, ancestry.shas, opts.nowMs);
+  const skipRelPaths = computeSkipRelPaths(opts.repoDir, [
+    opts.ledgerPath,
+    opts.quarantineAllowlistPath,
+  ]);
+  const legacyScan = scanLegacyPatterns(
+    opts.repoDir,
+    ancestry.shas.step3_delete_sha,
+    opts.patterns,
+    allowlist,
+    skipRelPaths,
+  );
+  const prCaps = checkPrBatchCaps(opts.repoDir, ledger, batch, ancestry.shas, opts.nowMs, createdMs);
 
   const violations = [
     ...loopCheck.violations,

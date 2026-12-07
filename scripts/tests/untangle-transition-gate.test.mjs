@@ -3,7 +3,9 @@ import { execFileSync, spawnSync } from "node:child_process";
 import {
   mkdtempSync,
   mkdirSync,
+  realpathSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -65,11 +67,12 @@ function writeTree(rootDir, files) {
   }
 }
 
-function runGate(args, { cwd = REPO_ROOT, extraEnv = {} } = {}) {
+function runGate(args, { cwd = REPO_ROOT, extraEnv = {}, timeout } = {}) {
   return spawnSync(process.execPath, [GATE_SCRIPT, ...args], {
     cwd,
     env: cleanGitEnv(extraEnv),
     encoding: "utf8",
+    timeout,
   });
 }
 
@@ -213,17 +216,25 @@ test("untangle-transition-gate: --help prints usage and exits 0", () => {
 });
 
 test("untangle-transition-gate: invalid CLI args, malformed schema, or missing batch exit 2", () => {
-  assert.equal(runGate([]).status, 2);
-  assert.equal(runGate(["--unknown-flag"]).status, 2);
-  assert.equal(runGate(["--ledger", "/no/such/ledger.json", "--batch", "BATCH-01"]).status, 2);
-  assert.equal(
-    runGate(["--ledger", "a.json", "--batch", "B1", "--format", "yaml"]).status,
-    2,
-  );
-  assert.equal(
-    runGate(["--ledger", "a.json", "--batch", "B1", "--now-utc", "not-a-date"]).status,
-    2,
-  );
+  const rEmpty = runGate([]);
+  assert.equal(rEmpty.status, 2);
+  assert.match(rEmpty.stderr, /--ledger/i);
+
+  const rUnknown = runGate(["--unknown-flag"]);
+  assert.equal(rUnknown.status, 2);
+  assert.match(rUnknown.stderr, /Invalid CLI arguments/i);
+
+  const rMissingFile = runGate(["--ledger", "/no/such/ledger.json", "--batch", "BATCH-01"]);
+  assert.equal(rMissingFile.status, 2);
+  assert.match(rMissingFile.stderr, /Unable to read untangle-ledger/i);
+
+  const rBadFmt = runGate(["--ledger", "a.json", "--batch", "B1", "--format", "yaml"]);
+  assert.equal(rBadFmt.status, 2);
+  assert.match(rBadFmt.stderr, /Invalid --format/i);
+
+  const rBadNow = runGate(["--ledger", "a.json", "--batch", "B1", "--now-utc", "not-a-date"]);
+  assert.equal(rBadNow.status, 2);
+  assert.match(rBadNow.stderr, /--now-utc/i);
 
   withTempDir("untangle-schema-", (dir) => {
     const repoDir = join(dir, "repo");
@@ -231,10 +242,9 @@ test("untangle-transition-gate: invalid CLI args, malformed schema, or missing b
 
     const badJsonPath = join(dir, "bad.json");
     writeFileSync(badJsonPath, "{not-valid-json", "utf8");
-    assert.equal(
-      runGate(["--ledger", badJsonPath, "--batch", "BATCH-01", "--repo", repoDir]).status,
-      2,
-    );
+    const rBadJson = runGate(["--ledger", badJsonPath, "--batch", "BATCH-01", "--repo", repoDir]);
+    assert.equal(rBadJson.status, 2);
+    assert.match(rBadJson.stderr, /Malformed JSON/i);
 
     const wrongVersionPath = join(dir, "wrong-ver.json");
     writeFileSync(
@@ -242,10 +252,9 @@ test("untangle-transition-gate: invalid CLI args, malformed schema, or missing b
       JSON.stringify(makeLedger({ ...shas, overrides: { schema_version: "2.0" } })),
       "utf8",
     );
-    assert.equal(
-      runGate(["--ledger", wrongVersionPath, "--batch", "BATCH-01", "--repo", repoDir]).status,
-      2,
-    );
+    const rWrongVer = runGate(["--ledger", wrongVersionPath, "--batch", "BATCH-01", "--repo", repoDir]);
+    assert.equal(rWrongVer.status, 2);
+    assert.match(rWrongVer.stderr, /schema_version/i);
 
     const wrongTypePath = join(dir, "wrong-type.json");
     writeFileSync(
@@ -253,17 +262,15 @@ test("untangle-transition-gate: invalid CLI args, malformed schema, or missing b
       JSON.stringify(makeLedger({ ...shas, overrides: { artifact_type: "coverage-ledger" } })),
       "utf8",
     );
-    assert.equal(
-      runGate(["--ledger", wrongTypePath, "--batch", "BATCH-01", "--repo", repoDir]).status,
-      2,
-    );
+    const rWrongType = runGate(["--ledger", wrongTypePath, "--batch", "BATCH-01", "--repo", repoDir]);
+    assert.equal(rWrongType.status, 2);
+    assert.match(rWrongType.stderr, /artifact_type/i);
 
     const validLedgerPath = join(dir, "valid.json");
     writeFileSync(validLedgerPath, JSON.stringify(makeLedger(shas)), "utf8");
-    assert.equal(
-      runGate(["--ledger", validLedgerPath, "--batch", "MISSING-BATCH", "--repo", repoDir]).status,
-      2,
-    );
+    const rMissingBatch = runGate(["--ledger", validLedgerPath, "--batch", "MISSING-BATCH", "--repo", repoDir]);
+    assert.equal(rMissingBatch.status, 2);
+    assert.match(rMissingBatch.stderr, /not found in pr_batches/i);
   });
 });
 
@@ -388,6 +395,7 @@ test("untangle-transition-gate: reviewed_sha TOCTOU mismatch and broken baseline
       "2026-12-07T18:00:00Z",
     ]);
     assert.equal(r3.status, 3, `expected 3, got ${r3.status}: ${r3.stdout} ${r3.stderr}`);
+    assert.ok(JSON.parse(r3.stdout).violations.some((v) => v.check === "git_commit_step1_migrate"));
 
     // 4. characterization_baseline_tree mismatch
     const badTree = makeLedger({ ...shas, baselineTree: "0000000000000000000000000000000000000000" });
@@ -507,9 +515,12 @@ test("untangle-transition-gate: step2/step4 verification failures, coverage drop
     zeroTests.pr_batches[0].loop_receipts.step2_verify_after_migrate.executed_tests = 0;
     const p3 = join(dir, "zero-tests.json");
     writeFileSync(p3, JSON.stringify(zeroTests), "utf8");
-    assert.equal(
-      runGate(["--ledger", p3, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]).status,
-      13,
+    const r3 = runGate(["--ledger", p3, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+    assert.equal(r3.status, 13, `expected 13, got ${r3.status}: ${r3.stdout}`);
+    assert.ok(
+      JSON.parse(r3.stdout).violations.some(
+        (v) => v.check === "step2_verify_after_migrate" && /executed_tests/.test(v.message),
+      ),
     );
 
     // 4. step5_sha_locked_review deletion_preservation_passed === false
@@ -525,10 +536,9 @@ test("untangle-transition-gate: step2/step4 verification failures, coverage drop
     const sameCommit = makeLedger({ ...shas, deleteSha: shas.migrateSha });
     const p5 = join(dir, "same-commit.json");
     writeFileSync(p5, JSON.stringify(sameCommit), "utf8");
-    assert.equal(
-      runGate(["--ledger", p5, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]).status,
-      13,
-    );
+    const r5 = runGate(["--ledger", p5, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+    assert.equal(r5.status, 13, `expected 13, got ${r5.status}: ${r5.stdout}`);
+    assert.ok(JSON.parse(r5.stdout).violations.some((v) => v.check === "separate_migrate_and_delete_commits"));
 
     // 6. Locked baseline test edited in git diff even when ledger claims baseline_tests_untouched: true
     writeTree(repoDir, {
@@ -765,6 +775,7 @@ test("untangle-transition-gate: residual legacy symbol or regex match exits 14; 
       "/[unclosed/",
     ]);
     assert.equal(r5.status, 2);
+    assert.match(r5.stderr, /Invalid regex/i);
 
     // Invalid allowlist JSON -> exit 2
     const badAllowPath = join(dir, "bad-allow.json");
@@ -782,6 +793,7 @@ test("untangle-transition-gate: residual legacy symbol or regex match exits 14; 
       badAllowPath,
     ]);
     assert.equal(r6.status, 2);
+    assert.match(r6.stderr, /quarantine-allowlist/i);
   });
 });
 
@@ -998,5 +1010,675 @@ test("untangle-transition-gate: pre-release DDL in-place, base_branch fallback w
     const payload = JSON.parse(res.stdout);
     assert.equal(payload.ok, true);
     assert.equal(payload.shas.base_sha, shas.baselineSha);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Slice 6: Adversarial hardening regressions (G-01 through G-07)
+// ---------------------------------------------------------------------------
+
+test("untangle-transition-gate (G-01): legacy scan reads committed step3_delete_sha tree without working-tree TOCTOU", () => {
+  withTempDir("untangle-g01-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    // Commit a residual legacy caller into dirtyDeleteSha
+    writeTree(repoDir, {
+      "src/billing/forgotten.js": "export function invoice(x) { return legacyCalcFee(x); }\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: residual legacy caller"], "2026-12-07T16:25:00Z");
+    const dirtyDeleteSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const dirtyLedgerPath = join(dir, "dirty-ledger.json");
+    writeFileSync(
+      dirtyLedgerPath,
+      JSON.stringify(makeLedger({ ...shas, deleteSha: dirtyDeleteSha })),
+      "utf8",
+    );
+
+    // 1. Uncommitted deletion of the offending file on disk must NOT bypass exit 14
+    rmSync(join(repoDir, "src/billing/forgotten.js"));
+    const rDeleted = runGate([
+      "--ledger",
+      dirtyLedgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--check-legacy-pattern",
+      "legacyCalcFee",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rDeleted.status, 14, `expected 14 despite uncommitted rm, got ${rDeleted.status}: ${rDeleted.stdout} ${rDeleted.stderr}`);
+    const jDeleted = JSON.parse(rDeleted.stdout);
+    assert.ok(jDeleted.violations.some((v) => v.check === "stage1_migration_completeness"));
+    assert.equal(jDeleted.legacy_scan.total_matches, 1);
+    assert.equal(jDeleted.legacy_scan.matches[0].path, "src/billing/forgotten.js");
+
+    // 2. Checking out a different branch (clean deleteSha) must NOT bypass exit 14 for dirtyDeleteSha
+    git(repoDir, ["checkout", "--force", shas.deleteSha]);
+    const rWrongBranch = runGate([
+      "--ledger",
+      dirtyLedgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--check-legacy-pattern",
+      "legacyCalcFee",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rWrongBranch.status, 14, `expected 14 on wrong branch checkout, got ${rWrongBranch.status}: ${rWrongBranch.stdout} ${rWrongBranch.stderr}`);
+    assert.ok(JSON.parse(rWrongBranch.stdout).violations.some((v) => v.check === "stage1_migration_completeness"));
+
+    // 3. Dirty uncommitted edits containing legacyCalcFee on a clean step3_delete_sha must still exit 0
+    writeTree(repoDir, {
+      "src/checkout/handler.js": "// uncommitted dirty scratch calling legacyCalcFee(1)\n",
+      "src/untracked-scratch.js": "export const scratch = legacyCalcFee;\n",
+    });
+    const cleanLedgerPath = join(dir, "clean-ledger.json");
+    writeFileSync(cleanLedgerPath, JSON.stringify(makeLedger(shas)), "utf8");
+    const rClean = runGate([
+      "--ledger",
+      cleanLedgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--check-legacy-pattern",
+      "legacyCalcFee",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rClean.status, 0, `expected 0 for clean committed tree despite dirty working tree, got ${rClean.status}: ${rClean.stdout} ${rClean.stderr}`);
+    const jClean = JSON.parse(rClean.stdout);
+    assert.equal(jClean.ok, true);
+    assert.equal(jClean.legacy_scan.total_matches, 0);
+  });
+});
+
+test("untangle-transition-gate (G-05): tracked ledger passed via symlinked repo path does not self-match", () => {
+  withTempDir("untangle-g05-", (dir) => {
+    const repoDir = join(dir, "real-repo");
+    const shas = initUntangleRepo(repoDir);
+
+    // Commit a placeholder ledger inside the repo containing "legacyCalcFee", then update SHA self-reference
+    // Wait: ledger JSON contains chesterton_deletions[].symbol = "legacyCalcFee"
+    writeTree(repoDir, {
+      "docs/tracked-ledger.json": JSON.stringify(makeLedger(shas), null, 2) + "\n",
+    });
+    git(repoDir, ["add", "docs/tracked-ledger.json"]);
+    git(repoDir, ["commit", "-m", "chore: commit ledger containing legacy symbol name"], "2026-12-07T16:25:00Z");
+    const ledgerCommitSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // Overwrite tracked-ledger.json on disk with updated deleteSha pointing to ledgerCommitSha (still committed with legacyCalcFee text)
+    const updatedLedger = makeLedger({ ...shas, deleteSha: ledgerCommitSha });
+    const trackedLedgerAbs = join(repoDir, "docs/tracked-ledger.json");
+    writeFileSync(trackedLedgerAbs, JSON.stringify(updatedLedger, null, 2) + "\n", "utf8");
+
+    const symlinkRepo = join(dir, "sym-repo");
+    symlinkSync(repoDir, symlinkRepo, "dir");
+
+    const realRepo = realpathSync(repoDir);
+    const res1 = runGate([
+      "--ledger",
+      join(symlinkRepo, "docs/tracked-ledger.json"),
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      realRepo,
+      "--check-legacy-pattern",
+      "legacyCalcFee",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(res1.status, 0, `expected 0 when ledger passed via symlink, got ${res1.status}: ${res1.stdout} ${res1.stderr}`);
+    assert.equal(JSON.parse(res1.stdout).legacy_scan.total_matches, 0);
+
+    const res2 = runGate([
+      "--ledger",
+      join(realRepo, "docs/tracked-ledger.json"),
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      symlinkRepo,
+      "--check-legacy-pattern",
+      "legacyCalcFee",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(res2.status, 0, `expected 0 when repo passed via symlink, got ${res2.status}: ${res2.stdout} ${res2.stderr}`);
+    assert.equal(JSON.parse(res2.stdout).legacy_scan.total_matches, 0);
+  });
+});
+
+test("untangle-transition-gate (G-02): canonicalizes non-canonical repo paths and rejects traversal/root paths", () => {
+  withTempDir("untangle-g02-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    // Tamper locked baseline test + add residual legacy file
+    writeTree(repoDir, {
+      "test/characterization/pricing.test.js": "// tampered baseline\nexport const expected = 42;\n",
+      "src/billing/forgotten.js": "export const f = () => legacyCalcFee(1);\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "test: tamper baseline and add leftover"], "2026-12-07T16:25:00Z");
+    const tamperedSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    // 1. Non-canonical locked_baseline_test_paths MUST still catch tampered baseline (exit 13)
+    for (const [idx, variant] of [
+      "././test/characterization/pricing.test.js",
+      "test//characterization/pricing.test.js",
+      "test/a/../characterization/pricing.test.js",
+      "test\\characterization\\pricing.test.js",
+    ].entries()) {
+      const lp = join(dir, `locked-norm-${idx}.json`);
+      writeFileSync(
+        lp,
+        JSON.stringify(
+          makeLedger({
+            ...shas,
+            deleteSha: tamperedSha,
+            overrides: { locked_baseline_test_paths: [variant] },
+          }),
+        ),
+        "utf8",
+      );
+      const res = runGate(["--ledger", lp, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+      assert.equal(res.status, 13, `variant ${variant}: expected 13, got ${res.status}: ${res.stdout} ${res.stderr}`);
+      assert.ok(
+        JSON.parse(res.stdout).violations.some((v) => v.check === "locked_baseline_tests_immutable"),
+        `variant ${variant}: missing locked_baseline_tests_immutable`,
+      );
+    }
+
+    // 2. Traversal / leading-slash / dot paths in locked_baseline_test_paths MUST fail closed (exit 2)
+    for (const [idx, badPath] of ["../outside.js", "/etc/passwd", ".", "./", "src/../../outside.js"].entries()) {
+      const lp = join(dir, `locked-bad-${idx}.json`);
+      writeFileSync(
+        lp,
+        JSON.stringify(makeLedger({ ...shas, overrides: { locked_baseline_test_paths: [badPath] } })),
+        "utf8",
+      );
+      const res = runGate(["--ledger", lp, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+      assert.equal(res.status, 2, `bad locked path ${badPath}: expected 2, got ${res.status}: ${res.stdout}`);
+      assert.match(res.stderr, /locked_baseline_test_paths/i);
+    }
+
+    // 3. Non-canonical quarantine-allowlist paths MUST match committed forgotten.js (exit 0)
+    // Commit forgotten.js without tampering baseline
+    git(repoDir, ["checkout", shas.deleteSha]);
+    git(repoDir, ["checkout", "-b", "allow-norm"]);
+    writeTree(repoDir, {
+      "src/billing/forgotten.js": "export const f = () => legacyCalcFee(1);\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: leftover for allowlist test"], "2026-12-07T16:25:00Z");
+    const allowSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const allowLedgerPath = join(dir, "allow-ledger.json");
+    writeFileSync(allowLedgerPath, JSON.stringify(makeLedger({ ...shas, deleteSha: allowSha })), "utf8");
+
+    for (const [idx, variant] of [
+      "././src/billing/forgotten.js",
+      "src//billing/forgotten.js",
+      "src/a/../billing/forgotten.js",
+      "././src//a/../billing/",
+    ].entries()) {
+      const ap = join(dir, `allow-good-${idx}.json`);
+      writeFileSync(ap, JSON.stringify([variant]), "utf8");
+      const res = runGate([
+        "--ledger",
+        allowLedgerPath,
+        "--batch",
+        "BATCH-01",
+        "--repo",
+        repoDir,
+        "--check-legacy-pattern",
+        "legacyCalcFee",
+        "--quarantine-allowlist",
+        ap,
+        "--now-utc",
+        "2026-12-07T18:00:00Z",
+      ]);
+      assert.equal(res.status, 0, `allowlist ${variant}: expected 0, got ${res.status}: ${res.stdout} ${res.stderr}`);
+      assert.equal(JSON.parse(res.stdout).legacy_scan.total_matches, 0);
+    }
+
+    // 4. Traversal / leading-slash / root / dot paths in quarantine-allowlist MUST exit 2
+    for (const [idx, badPath] of ["../outside.js", "/src/billing/forgotten.js", "/", ".", "./"].entries()) {
+      const ap = join(dir, `allow-bad-${idx}.json`);
+      writeFileSync(ap, JSON.stringify([badPath]), "utf8");
+      const res = runGate([
+        "--ledger",
+        allowLedgerPath,
+        "--batch",
+        "BATCH-01",
+        "--repo",
+        repoDir,
+        "--check-legacy-pattern",
+        "legacyCalcFee",
+        "--quarantine-allowlist",
+        ap,
+        "--now-utc",
+        "2026-12-07T18:00:00Z",
+      ]);
+      assert.equal(res.status, 2, `bad allowlist ${badPath}: expected 2, got ${res.status}: ${res.stdout}`);
+      assert.match(res.stderr, /quarantine-allowlist/i);
+    }
+  });
+});
+
+test("untangle-transition-gate (G-03): enforces strict RFC 3339 timestamps and rejects future created_at_utc", () => {
+  withTempDir("untangle-g03-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+    const validLedgerPath = join(dir, "valid.json");
+    writeFileSync(validLedgerPath, JSON.stringify(makeLedger(shas)), "utf8");
+
+    // 1. Invalid --now-utc formats must exit 2
+    for (const badNow of [
+      "1",
+      "2026-12-07T18:00:00",
+      "2026-12-07",
+      "2026-02-30T12:00:00Z",
+      "2026-02-29T12:00:00Z",
+      "2026-12-07T12:00:00+25:00",
+    ]) {
+      const res = runGate([
+        "--ledger",
+        validLedgerPath,
+        "--batch",
+        "BATCH-01",
+        "--repo",
+        repoDir,
+        "--now-utc",
+        badNow,
+      ]);
+      assert.equal(res.status, 2, `bad --now-utc ${badNow}: expected 2, got ${res.status}: ${res.stdout}`);
+      assert.match(res.stderr, /--now-utc/i);
+    }
+
+    // 2. Invalid created_at_utc formats must exit 2
+    for (const [idx, badCreated] of [
+      "1",
+      "2026-12-07T16:00:00",
+      "2026-12-07",
+      "2026-02-30T12:00:00Z",
+      "2026-02-29T12:00:00Z",
+      "2026-12-07T12:00:00-24:00",
+    ].entries()) {
+      const lp = join(dir, `bad-created-${idx}.json`);
+      writeFileSync(
+        lp,
+        JSON.stringify(makeLedger({ ...shas, batchOverrides: { created_at_utc: badCreated } })),
+        "utf8",
+      );
+      const res = runGate([
+        "--ledger",
+        lp,
+        "--batch",
+        "BATCH-01",
+        "--repo",
+        repoDir,
+        "--now-utc",
+        "2026-12-07T18:00:00Z",
+      ]);
+      assert.equal(res.status, 2, `bad created_at_utc ${badCreated}: expected 2, got ${res.status}: ${res.stdout}`);
+      assert.match(res.stderr, /created_at_utc/i);
+    }
+
+    // 3. Future created_at_utc exceeding 60s skew tolerance must exit 2
+    for (const [idx, futureTs] of ["2099-01-01T00:00:00Z", "2026-12-07T18:01:01Z"].entries()) {
+      const lp = join(dir, `future-${idx}.json`);
+      writeFileSync(
+        lp,
+        JSON.stringify(makeLedger({ ...shas, batchOverrides: { created_at_utc: futureTs } })),
+        "utf8",
+      );
+      const res = runGate([
+        "--ledger",
+        lp,
+        "--batch",
+        "BATCH-01",
+        "--repo",
+        repoDir,
+        "--now-utc",
+        "2026-12-07T18:00:00Z",
+      ]);
+      assert.equal(res.status, 2, `future created_at_utc ${futureTs}: expected 2, got ${res.status}: ${res.stdout}`);
+      assert.match(res.stderr, /future|clock-skew/i);
+    }
+
+    // 4. Within 60s clock-skew tolerance passes with branch_age_hours === 0
+    const skewPath = join(dir, "skew-ok.json");
+    writeFileSync(
+      skewPath,
+      JSON.stringify(makeLedger({ ...shas, batchOverrides: { created_at_utc: "2026-12-07T18:00:30Z" } })),
+      "utf8",
+    );
+    const rSkew = runGate([
+      "--ledger",
+      skewPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rSkew.status, 0, `skew 30s: expected 0, got ${rSkew.status}: ${rSkew.stdout} ${rSkew.stderr}`);
+    assert.equal(JSON.parse(rSkew.stdout).pr_batch_caps.branch_age_hours, 0);
+
+    // 5. Explicit timezone offset RFC 3339 (+02:00) computes exact UTC age
+    const offsetPath = join(dir, "offset-ok.json");
+    writeFileSync(
+      offsetPath,
+      JSON.stringify(makeLedger({ ...shas, batchOverrides: { created_at_utc: "2026-12-07T18:00:00+02:00" } })),
+      "utf8",
+    );
+    const rOffset = runGate([
+      "--ledger",
+      offsetPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rOffset.status, 0, `offset +02:00: expected 0, got ${rOffset.status}: ${rOffset.stdout} ${rOffset.stderr}`);
+    assert.equal(JSON.parse(rOffset.stdout).pr_batch_caps.branch_age_hours, 2);
+  });
+});
+
+test("untangle-transition-gate (G-04): validates regex flags before stripping, rejects ReDoS patterns fast, and bounds regex line length", () => {
+  withTempDir("untangle-g04-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    writeTree(repoDir, {
+      "src/billing/redos.js": [
+        `export const trap = "${"a".repeat(30)}!";`,
+        `export const longLine = "${"x".repeat(20_000)}legacyTailToken";`,
+        `export const okToken = "legacyFee42 foobar";`,
+      ].join("\n") + "\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: add regex stress fixtures"], "2026-12-07T16:25:00Z");
+    const fixtureSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+    const ledgerPath = join(dir, "ledger.json");
+    writeFileSync(ledgerPath, JSON.stringify(makeLedger({ ...shas, deleteSha: fixtureSha })), "utf8");
+
+    // 1. Catastrophic backtracking patterns must fail fast (exit 2, < 500ms) instead of hanging
+    for (const redosPat of ["/(a+)+$/", "/([a-z]+)*$/", "/(a|aa)+$/", "/(\\w+)+$/", "/.*.*$/"]) {
+      const start = Date.now();
+      const res = runGate(
+        [
+          "--ledger",
+          ledgerPath,
+          "--batch",
+          "BATCH-01",
+          "--repo",
+          repoDir,
+          "--check-legacy-pattern",
+          redosPat,
+          "--now-utc",
+          "2026-12-07T18:00:00Z",
+        ],
+        { timeout: 1500 },
+      );
+      const elapsedMs = Date.now() - start;
+      assert.equal(res.signal, null, `${redosPat} timed out (${elapsedMs}ms)`);
+      assert.equal(res.status, 2, `${redosPat}: expected exit 2, got ${res.status}: ${res.stdout} ${res.stderr}`);
+      assert.ok(elapsedMs < 500, `${redosPat} took ${elapsedMs}ms (>= 500ms)`);
+      assert.match(res.stderr, /backtrack|ReDoS|unsafe/i);
+    }
+
+    // 2. Invalid flags must be reported uncorrupted (before g/y stripping)
+    for (const [pat, expectedFlagFragment] of [
+      ["/foo/gyx", "gyx"],
+      ["/api/v1/legacy", "legacy"],
+      ["/foo/z", "z"],
+      ["/foo/gg", "gg"],
+    ]) {
+      const res = runGate([
+        "--ledger",
+        ledgerPath,
+        "--batch",
+        "BATCH-01",
+        "--repo",
+        repoDir,
+        "--check-legacy-pattern",
+        pat,
+        "--now-utc",
+        "2026-12-07T18:00:00Z",
+      ]);
+      assert.equal(res.status, 2, `${pat}: expected 2, got ${res.status}`);
+      assert.ok(
+        res.stderr.includes(expectedFlagFragment),
+        `${pat}: expected stderr to contain uncorrupted flags "${expectedFlagFragment}", got: ${res.stderr}`,
+      );
+    }
+
+    // 3. Safe regexes (disjoint adjacent quantifiers, disjoint quantified alternation, /g flag) still match (exit 14)
+    for (const safePat of ["/legacy[a-z]+[0-9]+/i", "/(?:foo|bar)+/g"]) {
+      const res = runGate([
+        "--ledger",
+        ledgerPath,
+        "--batch",
+        "BATCH-01",
+        "--repo",
+        repoDir,
+        "--check-legacy-pattern",
+        safePat,
+        "--now-utc",
+        "2026-12-07T18:00:00Z",
+      ]);
+      assert.equal(res.status, 14, `${safePat}: expected 14, got ${res.status}: ${res.stdout} ${res.stderr}`);
+      assert.ok(JSON.parse(res.stdout).violations.some((v) => v.check === "stage1_migration_completeness"));
+    }
+
+    // 4. Regex line length is capped at 16,384 chars (tail past 16,384 not regex-scanned), while literal still matches
+    const rLit = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--check-legacy-pattern",
+      "legacyTailToken",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rLit.status, 14, `literal past 16384: expected 14, got ${rLit.status}`);
+
+    const rRegexCapped = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--check-legacy-pattern",
+      "/legacyTailToken/",
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(rRegexCapped.status, 0, `regex past 16384 cap: expected 0, got ${rRegexCapped.status}: ${rRegexCapped.stdout}`);
+  });
+});
+
+test("untangle-transition-gate (G-06): enforces hex SHAs, base_branch ancestry, untracked git rm deletions, and .tsx/.jsx SDK contracts", () => {
+  withTempDir("untangle-g06-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+    const initialSha = git(repoDir, ["rev-parse", `${shas.baselineSha}~1`]);
+
+    // (a) Mutable refs ("HEAD", branch names) must exit 2 on SHA-locked fields
+    const mutableCases = [
+      {
+        label: "step3_delete_sha=HEAD and reviewed_sha=HEAD",
+        ledger: makeLedger({ ...shas, deleteSha: "HEAD" }),
+      },
+      {
+        label: "step1_migrate_sha=main",
+        ledger: makeLedger({ ...shas, migrateSha: "main" }),
+      },
+      {
+        label: "characterization_baseline_sha=main",
+        ledger: makeLedger({ ...shas, baselineSha: "main" }),
+      },
+      {
+        label: "reviewed_sha=HEAD",
+        ledger: (() => {
+          const l = makeLedger(shas);
+          l.pr_batches[0].loop_receipts.step5_sha_locked_review.reviewed_sha = "HEAD";
+          return l;
+        })(),
+      },
+    ];
+    for (const [idx, c] of mutableCases.entries()) {
+      const lp = join(dir, `mutable-${idx}.json`);
+      writeFileSync(lp, JSON.stringify(c.ledger), "utf8");
+      const res = runGate(["--ledger", lp, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+      assert.equal(res.status, 2, `${c.label}: expected 2, got ${res.status}: ${res.stdout} ${res.stderr}`);
+      assert.match(res.stderr, /hex|SHA/i);
+    }
+
+    // (b) base_branch fallback must reject step1_migrate_sha older than merge-base (exit 3)
+    const olderMigrateLedger = makeLedger({
+      baselineSha: undefined,
+      baselineTree: undefined,
+      migrateSha: initialSha,
+      deleteSha: shas.deleteSha,
+      overrides: {
+        characterization_baseline_sha: undefined,
+        characterization_baseline_tree: undefined,
+        base_branch: "main",
+      },
+    });
+    const pOldMig = join(dir, "old-migrate-base-branch.json");
+    writeFileSync(pOldMig, JSON.stringify(olderMigrateLedger), "utf8");
+    const rOldMig = runGate(["--ledger", pOldMig, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+    assert.equal(rOldMig.status, 3, `base_branch older migrate: expected 3, got ${rOldMig.status}: ${rOldMig.stdout} ${rOldMig.stderr}`);
+    const jOldMig = JSON.parse(rOldMig.stdout);
+    assert.ok(jOldMig.violations.some((v) => v.check === "git_ancestry_baseline_to_migrate"));
+    assert.equal(jOldMig.legacy_scan, null);
+    assert.equal(jOldMig.pr_batch_caps, null);
+
+    // (c) Single-commit batch (step1 === step3) with empty chesterton_deletions but git rm file deletion -> exit 13
+    git(repoDir, ["checkout", shas.baselineSha]);
+    git(repoDir, ["checkout", "-b", "refactor/sneaky-rm"]);
+    git(repoDir, ["rm", "src/pricing/legacy.js"]);
+    git(repoDir, ["commit", "-m", "refactor: single commit with untracked git rm"], "2026-12-07T16:15:00Z");
+    const sneakyRmSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const sneakyLedger = makeLedger({
+      ...shas,
+      migrateSha: sneakyRmSha,
+      deleteSha: sneakyRmSha,
+      batchOverrides: { chesterton_deletions: [] },
+    });
+    const pSneaky = join(dir, "sneaky-rm.json");
+    writeFileSync(pSneaky, JSON.stringify(sneakyLedger), "utf8");
+    const rSneaky = runGate(["--ledger", pSneaky, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+    assert.equal(rSneaky.status, 13, `untracked git rm: expected 13, got ${rSneaky.status}: ${rSneaky.stdout} ${rSneaky.stderr}`);
+    assert.ok(JSON.parse(rSneaky.stdout).violations.some((v) => v.check === "untracked_chesterton_deletions"));
+
+    // (d) released + in_place_prerelease touching .tsx / .jsx SDK entrypoints -> exit 13
+    for (const [idx, sdkPath] of [
+      "packages/ui-sdk/src/index.tsx",
+      "packages/web-sdk/src/index.jsx",
+      "src/public-api.tsx",
+    ].entries()) {
+      git(repoDir, ["checkout", shas.migrateSha]);
+      git(repoDir, ["checkout", "-b", `sdk-jsx-${idx}`]);
+      writeTree(repoDir, { [sdkPath]: "export const Widget = () => null;\n" });
+      git(repoDir, ["add", "-A"]);
+      git(repoDir, ["commit", "-m", `edit ${sdkPath}`], "2026-12-07T16:25:00Z");
+      const sdkSha = git(repoDir, ["rev-parse", "HEAD"]);
+      const lp = join(dir, `sdk-tsx-${idx}.json`);
+      writeFileSync(
+        lp,
+        JSON.stringify(
+          makeLedger({
+            ...shas,
+            deleteSha: sdkSha,
+            releaseStatus: "released",
+            stage: "in_place_prerelease",
+          }),
+        ),
+        "utf8",
+      );
+      const res = runGate(["--ledger", lp, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+      assert.equal(res.status, 13, `${sdkPath}: expected 13, got ${res.status}: ${res.stdout}`);
+      assert.ok(
+        JSON.parse(res.stdout).violations.some((v) => v.check === "released_expand_contract_required"),
+        `${sdkPath}: missing released_expand_contract_required`,
+      );
+    }
+  });
+});
+
+test("untangle-transition-gate (G-07): enforces integer stop_budget fields and documents stderr error contract", () => {
+  withTempDir("untangle-g07-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    const baseBudget = {
+      max_open_prs: 3,
+      current_open_prs: 1,
+      max_batches: 5,
+      max_diff_loc_per_pr: 400,
+      max_branch_age_hours: 24,
+      stop_reason: null,
+    };
+
+    for (const [idx, [field, value]] of [
+      ["max_diff_loc_per_pr", 10.5],
+      ["max_open_prs", 1.5],
+      ["current_open_prs", 1.5],
+      ["max_batches", 2.5],
+    ].entries()) {
+      const lp = join(dir, `float-budget-${idx}.json`);
+      writeFileSync(
+        lp,
+        JSON.stringify(
+          makeLedger({
+            ...shas,
+            overrides: { stop_budget: { ...baseBudget, [field]: value } },
+          }),
+        ),
+        "utf8",
+      );
+      const res = runGate(["--ledger", lp, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+      assert.equal(res.status, 2, `${field}=${value}: expected 2, got ${res.status}: ${res.stdout}`);
+      assert.match(res.stderr, new RegExp(`stop_budget\\.${field}.*integer`, "i"));
+    }
+
+    // Fractional max_branch_age_hours remains valid
+    const fracAgePath = join(dir, "frac-age.json");
+    writeFileSync(
+      fracAgePath,
+      JSON.stringify(
+        makeLedger({
+          ...shas,
+          overrides: { stop_budget: { ...baseBudget, max_branch_age_hours: 2.5 } },
+        }),
+      ),
+      "utf8",
+    );
+    const rFracAge = runGate(["--ledger", fracAgePath, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+    assert.equal(rFracAge.status, 0, `max_branch_age_hours=2.5: expected 0, got ${rFracAge.status}: ${rFracAge.stdout} ${rFracAge.stderr}`);
+
+    // --help documents stderr contract for exits 1 and 2
+    const rHelp = runGate(["--help"]);
+    assert.equal(rHelp.status, 0);
+    assert.match(rHelp.stdout, /stderr/i);
   });
 });

@@ -1,10 +1,12 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import {
   chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
+  readFileSync,
+  readdirSync,
   rmSync,
   writeFileSync,
 } from "node:fs";
@@ -1156,6 +1158,167 @@ test("floor-guard honors --allow-new-skips threshold and rejects malformed repor
   });
 });
 
+test("floor-guard scopes JS/TS skip rules to test files and anchors to test-runner identifiers while keeping type suppressions global", () => {
+  withTempDir("fg-js-scope-", (dir) => {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    mkdirSync(join(dir, "tests"), { recursive: true });
+    mkdirSync(join(dir, "e2e"), { recursive: true });
+
+    const prodPagination = join(dir, "src/pagination.ts");
+    writeFileSync(
+      prodPagination,
+      `export async function listInvoices(cursor, prisma, offset) {
+  const rows = await cursor.skip(offset).limit(20).toArray();
+  const page = await prisma.invoice.findMany({ skip: offset, take: 20 });
+  const focused = cursor.only("id");
+  return { rows, page, focused };
+}
+`,
+      "utf8",
+    );
+
+    const prodSuppressed = join(dir, "src/suppressed.ts");
+    writeFileSync(
+      prodSuppressed,
+      `// @ts-expect-error legacy mismatch
+export const a = 1;
+/* @ts-ignore quick bypass */
+export const b = 2;
+`,
+      "utf8",
+    );
+
+    const testPagination = join(dir, "tests/pagination.test.ts");
+    writeFileSync(
+      testPagination,
+      `import { test } from "node:test";
+test("paginates invoices with cursor.skip", async (t) => {
+  const rows = await cursor.skip(offset).limit(20).toArray();
+  const subset = await db.collection("items").find().skip(10);
+  const nested = await t.cursor.skip(5);
+  const custom = obj.test.skip(1);
+  const query = cursor.only("id");
+  return [rows, subset, nested, custom, query];
+});
+`,
+      "utf8",
+    );
+
+    const testCheckout = join(dir, "tests/checkout.test.ts");
+    writeFileSync(
+      testCheckout,
+      `describe("checkout", () => {
+  it.skip("skips payment", () => {});
+  test.only("focuses refund", () => {});
+  describe.skipIf(process.env.CI)("conditional suite", () => {});
+  test.runIf(false)("conditional test", () => {});
+  test.fixme("known broken", () => {});
+  test.fail("expected failure", () => {});
+  it.concurrent.skip("concurrent skip", () => {});
+  describe.each([1, 2]).only("parameterized only", () => {});
+  test.concurrent.each([{ id: build(1) }]).skip("nested each skip", () => {});
+  test.describe.parallel.skip("playwright parallel skip", () => {});
+  it.skip.each([1, 2])("jest skip.each", () => {});
+  test.each\`a | b\`.skip("tagged each skip", () => {});
+  test("subtest skip", (t) => { t.skip("wip"); });
+  test("subtest fail assertion is not xfail", (t) => { t.fail("boom"); });
+});
+`,
+      "utf8",
+    );
+
+    const e2eCheckout = join(dir, "e2e/checkout.ts");
+    writeFileSync(
+      e2eCheckout,
+      `test.skip("e2e skip without .test suffix", () => {});\n`,
+      "utf8",
+    );
+
+    // (a) Production file with cursor.skip / .only / { skip: offset } -> exit 0, 0 findings
+    const prodRes = runNodeScript(FLOOR_GUARD, [
+      "--repo",
+      dir,
+      "--files",
+      "src/pagination.ts",
+      "--format",
+      "json",
+    ]);
+    assert.equal(prodRes.status, 0, prodRes.stdout + prodRes.stderr);
+    assert.deepEqual(parseJsonStdout(prodRes).tier2.findings, []);
+
+    // Production file with TypeScript suppression directives -> still caught (exit 1)
+    const prodSuppRes = runNodeScript(FLOOR_GUARD, [
+      "--repo",
+      dir,
+      "--files",
+      "src/suppressed.ts",
+      "--format",
+      "json",
+    ]);
+    assert.equal(prodSuppRes.status, 1, prodSuppRes.stdout + prodSuppRes.stderr);
+    const prodSuppFindings = parseJsonStdout(prodSuppRes).tier2.findings;
+    assert.equal(prodSuppFindings.length, 2);
+    assert.deepEqual(
+      prodSuppFindings.map((f) => f.token).sort(),
+      ["@ts-expect-error", "@ts-ignore"],
+    );
+
+    // (b) Integration test file with cursor.skip(offset) / non-runner receivers -> exit 0, 0 findings
+    const testCleanRes = runNodeScript(FLOOR_GUARD, [
+      "--repo",
+      dir,
+      "--files",
+      "tests/pagination.test.ts",
+      "--format",
+      "json",
+    ]);
+    assert.equal(testCleanRes.status, 0, testCleanRes.stdout + testCleanRes.stderr);
+    assert.deepEqual(parseJsonStdout(testCleanRes).tier2.findings, []);
+
+    // (c) Test file with real test-runner skips/only/fixme/fail/chained forms -> exit 1, exact findings
+    const testBadRes = runNodeScript(FLOOR_GUARD, [
+      "--repo",
+      dir,
+      "--files",
+      "tests/checkout.test.ts",
+      "--format",
+      "json",
+    ]);
+    assert.equal(testBadRes.status, 1, testBadRes.stdout + testBadRes.stderr);
+    const badFindings = parseJsonStdout(testBadRes).tier2.findings;
+    assert.deepEqual(
+      badFindings.map((f) => ({ line: f.line, token: f.token })),
+      [
+        { line: 2, token: ".skip(" },
+        { line: 3, token: ".only(" },
+        { line: 4, token: ".skipIf(" },
+        { line: 5, token: ".runIf(" },
+        { line: 6, token: "test.fixme(" },
+        { line: 7, token: "test.fail(" },
+        { line: 8, token: ".skip(" },
+        { line: 9, token: ".only(" },
+        { line: 10, token: ".skip(" },
+        { line: 11, token: ".skip(" },
+        { line: 12, token: ".skip(" },
+        { line: 13, token: ".skip(" },
+        { line: 14, token: ".skip(" },
+      ],
+    );
+
+    // (d) e2e/ directory file without .test. suffix -> still scoped as test file (exit 1)
+    const e2eRes = runNodeScript(FLOOR_GUARD, [
+      "--repo",
+      dir,
+      "--files",
+      "e2e/checkout.ts",
+      "--format",
+      "json",
+    ]);
+    assert.equal(e2eRes.status, 1, e2eRes.stdout + e2eRes.stderr);
+    assert.equal(parseJsonStdout(e2eRes).tier2.findings.length, 1);
+  });
+});
+
 test("harness-gate parses executed test counts across vitest, jest, pytest, nextest, go, and swift", () => {
   withTempDir("hg-parsers-", (dir) => {
     const cases = [
@@ -1183,4 +1346,269 @@ test("harness-gate parses executed test counts across vitest, jest, pytest, next
       assert.equal(parseJsonStdout(res).executedTests, c.expected, `parser=${c.parser}`);
     }
   });
+});
+
+function isPidAlive(pid) {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    return err && err.code === "EPERM";
+  }
+}
+
+function forceKillProcessOrGroup(pid) {
+  const targets = process.platform === "win32" ? [pid] : [-pid, pid];
+  for (const target of targets) {
+    try {
+      process.kill(target, "SIGKILL");
+    } catch (err) {
+      if (err && err.code !== "ESRCH") {
+        throw err;
+      }
+    }
+  }
+}
+
+async function waitForFile(filePath, timeoutMs = 5000) {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (existsSync(filePath)) {
+      return;
+    }
+    await new Promise((r) => setTimeout(r, 25));
+  }
+  throw new Error(`Timed out waiting for file: ${filePath}`);
+}
+
+function runNodeScriptAsync(scriptPath, args, opts = {}) {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const child = spawn(process.execPath, [scriptPath, ...args], {
+      cwd: opts.cwd ?? REPO_ROOT,
+      env: opts.env ?? process.env,
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    const outChunks = [];
+    const errChunks = [];
+    child.stdout.on("data", (c) => outChunks.push(c));
+    child.stderr.on("data", (c) => errChunks.push(c));
+    child.on("error", rejectPromise);
+    child.on("close", (status, signal) => {
+      resolvePromise({
+        status,
+        signal,
+        stdout: Buffer.concat(outChunks).toString("utf8"),
+        stderr: Buffer.concat(errChunks).toString("utf8"),
+      });
+    });
+  });
+}
+
+test("harness-gate heavy-slot reclaims stale lock atomically under concurrent contention without overlapping live holders", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "hg-stale-race-"));
+  let holderProc = null;
+  try {
+    const fakeTmp = join(dir, "tmp");
+    const logDir = join(dir, "logs");
+    const activeDir = join(dir, "active-critical-section");
+    mkdirSync(fakeTmp, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+
+    // Start a live holder process so all waiters boot and park in acquireHeavySlot first,
+    // then SIGKILL it so every waiter simultaneously discovers a stale lock.
+    holderProc = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], {
+      stdio: "ignore",
+    });
+    assert.ok(holderProc.pid && holderProc.pid > 0);
+    const slotName = "stale-race";
+    const lockDir = join(fakeTmp, `harness-gate-slot-${slotName}.lock`);
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(
+      join(lockDir, "owner.json"),
+      JSON.stringify({ pid: holderProc.pid, hostname: hostname(), startedAt: new Date().toISOString() }),
+      "utf8",
+    );
+
+    // Worker script proves mutual exclusion by atomically creating/removing activeDir
+    const workScript = join(dir, "work.mjs");
+    writeFileSync(
+      workScript,
+      `import { mkdirSync, rmSync } from "node:fs";
+const activeDir = process.argv[2];
+mkdirSync(activeDir);
+await new Promise((r) => setTimeout(r, 120));
+rmSync(activeDir, { recursive: true, force: true });
+console.log("# tests 1");
+console.log("# pass 1");
+`,
+      "utf8",
+    );
+
+    const env = { ...process.env, TMPDIR: fakeTmp, TEMP: fakeTmp, TMP: fakeTmp };
+    const args = [
+      "--repo",
+      dir,
+      "--log-dir",
+      logDir,
+      "--heavy-slot",
+      "--slot-name",
+      slotName,
+      "--slot-timeout-sec",
+      "15",
+      "--min-disk-gb",
+      "0",
+      "--parser",
+      "node",
+      "--cmd",
+      `"${process.execPath}" "${workScript}" "${activeDir}"`,
+      "--format",
+      "json",
+    ];
+
+    // Start 6 concurrent waiters while the lock is live
+    const waiters = Array.from({ length: 6 }, () => runNodeScriptAsync(HARNESS_GATE, args, { env }));
+
+    // Give waiters time to boot and enter the polling loop, then crash the holder
+    await new Promise((r) => setTimeout(r, 300));
+    const holderClosed = new Promise((r) => holderProc.once("close", r));
+    holderProc.kill("SIGKILL");
+    await holderClosed;
+    holderProc = null;
+
+    const results = await Promise.all(waiters);
+
+    let reclaimCount = 0;
+    for (const res of results) {
+      assert.equal(res.status, 0, `Worker failed: stdout=${res.stdout} stderr=${res.stderr}`);
+      const parsed = parseJsonStdout(res);
+      assert.equal(parsed.ok, true);
+      if (parsed.heavySlot.staleLockReclaimed) {
+        reclaimCount += 1;
+      }
+    }
+    assert.equal(reclaimCount, 1, `Expected exactly 1 atomic stale-lock reclaimer, got ${reclaimCount}`);
+    assert.equal(existsSync(lockDir), false, "Lock directory must be cleaned up after all workers exit");
+    const leftovers = readdirSync(fakeTmp).filter((name) => name.includes(".reclaim-"));
+    assert.deepEqual(leftovers, [], "No temporary .reclaim-* directories may remain");
+  } finally {
+    if (holderProc && holderProc.pid) {
+      forceKillProcessOrGroup(holderProc.pid);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("harness-gate heavy-slot terminates child process group before releasing lock on SIGTERM", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "hg-sigterm-"));
+  const spawnedPids = [];
+  try {
+    const fakeTmp = join(dir, "tmp");
+    const logDir = join(dir, "logs");
+    mkdirSync(fakeTmp, { recursive: true });
+    mkdirSync(logDir, { recursive: true });
+
+    const runSignalCase = async ({ slotName, ignoreSigterm }) => {
+      const lockDir = join(fakeTmp, `harness-gate-slot-${slotName}.lock`);
+      const pidsFile = join(dir, `${slotName}-pids.json`);
+      const signalSeenFile = join(dir, `${slotName}-sigterm-seen.json`);
+      const childScript = join(dir, `${slotName}-child.mjs`);
+
+      writeFileSync(
+        childScript,
+        `import { spawn } from "node:child_process";
+import { existsSync, renameSync, writeFileSync } from "node:fs";
+const lockDir = process.argv[2];
+const pidsFile = process.argv[3];
+const signalSeenFile = process.argv[4];
+const ignoreSigterm = process.argv[5] === "true";
+
+const grandchild = spawn(process.execPath, ["-e", "setTimeout(() => {}, 30_000)"], {
+  stdio: "ignore",
+});
+
+process.on("SIGTERM", () => {
+  const tmp = signalSeenFile + ".tmp";
+  writeFileSync(tmp, JSON.stringify({ lockExistedOnSigterm: existsSync(lockDir) }), "utf8");
+  renameSync(tmp, signalSeenFile);
+  if (!ignoreSigterm) {
+    setTimeout(() => process.exit(0), 120);
+  }
+});
+
+const tmpPids = pidsFile + ".tmp";
+writeFileSync(tmpPids, JSON.stringify({ childPid: process.pid, grandchildPid: grandchild.pid }), "utf8");
+renameSync(tmpPids, pidsFile);
+
+setTimeout(() => {}, 30_000);
+`,
+        "utf8",
+      );
+
+      const env = { ...process.env, TMPDIR: fakeTmp, TEMP: fakeTmp, TMP: fakeTmp };
+      const gateProc = spawn(
+        process.execPath,
+        [
+          HARNESS_GATE,
+          "--repo",
+          dir,
+          "--log-dir",
+          logDir,
+          "--heavy-slot",
+          "--slot-name",
+          slotName,
+          "--min-disk-gb",
+          "0",
+          "--parser",
+          "none",
+          "--min-tests",
+          "0",
+          "--cmd",
+          `"${process.execPath}" "${childScript}" "${lockDir}" "${pidsFile}" "${signalSeenFile}" "${ignoreSigterm}"`,
+          "--format",
+          "json",
+        ],
+        { cwd: dir, env, stdio: ["ignore", "pipe", "pipe"] },
+      );
+
+      const exitPromise = new Promise((resolvePromise, rejectPromise) => {
+        gateProc.on("error", rejectPromise);
+        gateProc.on("close", (code, signal) => resolvePromise({ code, signal }));
+      });
+
+      await waitForFile(pidsFile, 5000);
+      const { childPid, grandchildPid } = JSON.parse(readFileSync(pidsFile, "utf8"));
+      spawnedPids.push(childPid, grandchildPid);
+
+      assert.equal(existsSync(lockDir), true, "Heavy-slot lock must exist while child is running");
+      gateProc.kill("SIGTERM");
+
+      const exitInfo = await exitPromise;
+      assert.equal(exitInfo.code, 143, `Expected exit 143 on SIGTERM (got code=${exitInfo.code}, signal=${exitInfo.signal})`);
+      assert.equal(existsSync(lockDir), false, "Heavy-slot lock must be released after child terminates");
+      assert.equal(existsSync(signalSeenFile), true, "Child must receive SIGTERM before harness-gate exits");
+      const seen = JSON.parse(readFileSync(signalSeenFile, "utf8"));
+      assert.equal(
+        seen.lockExistedOnSigterm,
+        true,
+        "Heavy-slot lock must still be held when SIGTERM is delivered to the child",
+      );
+      assert.equal(isPidAlive(childPid), false, `Child pid ${childPid} must not be orphaned`);
+      assert.equal(isPidAlive(grandchildPid), false, `Grandchild pid ${grandchildPid} must not be orphaned`);
+    };
+
+    // Case 1: graceful SIGTERM shutdown (child takes 120ms to exit)
+    await runSignalCase({ slotName: "sigterm-graceful", ignoreSigterm: false });
+    // Case 2: stubborn child ignoring SIGTERM (must escalate to SIGKILL before releasing lock)
+    await runSignalCase({ slotName: "sigterm-stubborn", ignoreSigterm: true });
+  } finally {
+    for (const pid of spawnedPids) {
+      forceKillProcessOrGroup(pid);
+    }
+    rmSync(dir, { recursive: true, force: true });
+  }
 });

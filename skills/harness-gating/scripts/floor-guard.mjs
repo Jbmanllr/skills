@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
 import { existsSync, readFileSync } from "node:fs";
-import { extname, isAbsolute, resolve } from "node:path";
+import { extname, isAbsolute, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage: node skills/harness-gating/scripts/floor-guard.mjs [options]
@@ -678,20 +678,189 @@ function lineNumberAt(lineStarts, index) {
   return hi + 1;
 }
 
-const JS_CODE_RULES = [
-  { kind: "focused-test", token: ".only(", regex: /\.\s*only\s*\(/g },
-  { kind: "unconditional-skip", token: ".skip(", regex: /\.\s*skip\s*\(/g },
-  { kind: "conditional-skip", token: ".skipIf(", regex: /\.\s*skipIf\s*\(/g },
-  { kind: "conditional-skip", token: ".runIf(", regex: /\.\s*runIf\s*\(/g },
+const JS_OPTION_SKIP_RULES = [
   { kind: "option-skip", token: "{ skip:", regex: /\{\s*skip\s*:(?!\s*false(?:\s*[,}]|$))\s*[^},\s]/g },
-  { kind: "fixme-skip", token: "test.fixme(", regex: /\b(?:test|it|describe)(?:\.[A-Za-z_$][\w$]*)*\.fixme\s*\(/g },
-  { kind: "expected-fail", token: "test.fail(", regex: /\b(?:test|it|describe)(?:\.[A-Za-z_$][\w$]*)*\.fail\s*\(/g },
 ];
 
 const JS_COMMENT_RULES = [
   { kind: "type-suppression", token: "@ts-expect-error", regex: /(?:^|[\s*/])@ts-expect-error\b/g },
   { kind: "type-suppression", token: "@ts-ignore", regex: /(?:^|[\s*/])@ts-ignore\b/g },
 ];
+
+const JS_ANCHORED_SKIP_METHODS = new Map([
+  ["only", { kind: "focused-test", token: ".only(" }],
+  ["skip", { kind: "unconditional-skip", token: ".skip(" }],
+  ["skipIf", { kind: "conditional-skip", token: ".skipIf(" }],
+  ["runIf", { kind: "conditional-skip", token: ".runIf(" }],
+]);
+
+const JS_ANCHORED_FIX_FAIL_METHODS = new Map([
+  ["fixme", { kind: "fixme-skip", token: "test.fixme(" }],
+  ["fail", { kind: "expected-fail", token: "test.fail(" }],
+]);
+
+const JS_FIX_FAIL_ROOTS = new Set(["test", "it", "describe", "suite", "context", "specify"]);
+
+const JS_CHAIN_MODIFIERS = new Set([
+  "concurrent",
+  "sequential",
+  "serial",
+  "parallel",
+  "describe",
+  "suite",
+  "step",
+  "failing",
+  "fails",
+  "shuffle",
+  "cb",
+]);
+
+const JS_PARAM_CHAIN_MODIFIERS = new Set(["each", "for", "extend"]);
+
+function isJsTestFile(filePath) {
+  const norm = filePath.replaceAll("\\", "/");
+  return (
+    /(?:^|\/)[^/]+\.(?:test|spec)\.[^/]+$/i.test(norm) ||
+    /(?:^|\/)(?:__tests__|tests|test|e2e)\//i.test(norm)
+  );
+}
+
+function skipWhitespace(text, pos) {
+  while (pos < text.length && /\s/.test(text[pos])) {
+    pos += 1;
+  }
+  return pos;
+}
+
+function skipBalancedParensInCode(codeText, openIdx) {
+  let depth = 1;
+  let pos = openIdx + 1;
+  while (pos < codeText.length && depth > 0) {
+    if (codeText[pos] === "(") depth += 1;
+    else if (codeText[pos] === ")") depth -= 1;
+    pos += 1;
+  }
+  return depth === 0 ? pos : -1;
+}
+
+function skipTemplateLiteralInCode(codeText, startIdx) {
+  let pos = startIdx + 1;
+  const braceStack = [];
+  while (pos < codeText.length) {
+    const ch = codeText[pos];
+    if (braceStack.length === 0) {
+      if (ch === "`") return pos + 1;
+      if (ch === "$" && codeText[pos + 1] === "{") {
+        braceStack.push(0);
+        pos += 2;
+        continue;
+      }
+      pos += 1;
+    } else {
+      if (ch === "`") {
+        const nextPos = skipTemplateLiteralInCode(codeText, pos);
+        if (nextPos < 0) return -1;
+        pos = nextPos;
+        continue;
+      }
+      if (ch === "{") {
+        braceStack[braceStack.length - 1] += 1;
+      } else if (ch === "}") {
+        const depth = braceStack[braceStack.length - 1];
+        if (depth === 0) {
+          braceStack.pop();
+        } else {
+          braceStack[braceStack.length - 1] -= 1;
+        }
+      }
+      pos += 1;
+    }
+  }
+  return -1;
+}
+
+function readIdentAt(text, pos) {
+  if (pos >= text.length || !/[A-Za-z_$]/.test(text[pos])) return null;
+  let end = pos + 1;
+  while (end < text.length && /[\w$]/.test(text[end])) {
+    end += 1;
+  }
+  return { name: text.slice(pos, end), end };
+}
+
+function findJsAnchoredSkipMatches(codeText) {
+  const matches = [];
+  const rootRe = /(?<![.\w$])(test|it|describe|suite|context|specify|bench|t|fixture)\b/g;
+  let m;
+  while ((m = rootRe.exec(codeText)) !== null) {
+    const rootName = m[1];
+    let pos = skipWhitespace(codeText, m.index + m[0].length);
+    while (pos < codeText.length && codeText[pos] === ".") {
+      const dotIdx = pos;
+      pos = skipWhitespace(codeText, pos + 1);
+      const ident = readIdentAt(codeText, pos);
+      if (!ident) break;
+      const afterIdent = skipWhitespace(codeText, ident.end);
+
+      const skipRule =
+        JS_ANCHORED_SKIP_METHODS.get(ident.name) ??
+        (JS_FIX_FAIL_ROOTS.has(rootName) ? JS_ANCHORED_FIX_FAIL_METHODS.get(ident.name) : null);
+      if (skipRule) {
+        if (codeText[afterIdent] === "(") {
+          matches.push({
+            startIndex: m.index,
+            methodIndex: dotIdx,
+            endIndex: afterIdent,
+            kind: skipRule.kind,
+            token: skipRule.token,
+          });
+          break;
+        }
+        // Support Jest/Vitest reversed form: test.skip.each(...) / it.only.for(...)
+        if ((ident.name === "skip" || ident.name === "only") && codeText[afterIdent] === ".") {
+          const nextPos = skipWhitespace(codeText, afterIdent + 1);
+          const nextIdent = readIdentAt(codeText, nextPos);
+          if (nextIdent && (nextIdent.name === "each" || nextIdent.name === "for")) {
+            const afterNext = skipWhitespace(codeText, nextIdent.end);
+            if (codeText[afterNext] === "(" || codeText[afterNext] === "`") {
+              matches.push({
+                startIndex: m.index,
+                methodIndex: dotIdx,
+                endIndex: afterNext,
+                kind: skipRule.kind,
+                token: skipRule.token,
+              });
+            }
+          }
+        }
+        break;
+      }
+
+      if (JS_CHAIN_MODIFIERS.has(ident.name)) {
+        pos = afterIdent;
+        continue;
+      }
+
+      if (JS_PARAM_CHAIN_MODIFIERS.has(ident.name)) {
+        if (codeText[afterIdent] === "(") {
+          const closed = skipBalancedParensInCode(codeText, afterIdent);
+          if (closed < 0) break;
+          pos = skipWhitespace(codeText, closed);
+          continue;
+        }
+        if (codeText[afterIdent] === "`") {
+          const closed = skipTemplateLiteralInCode(codeText, afterIdent);
+          if (closed < 0) break;
+          pos = skipWhitespace(codeText, closed);
+          continue;
+        }
+      }
+
+      break;
+    }
+  }
+  return matches;
+}
 
 const PY_CODE_RULES = [
   { kind: "conditional-skip", token: "pytest.skip(", regex: /\bpytest\.skip\s*\(/g },
@@ -742,7 +911,7 @@ const GO_TEST_CODE_RULES = [
   { kind: "runtime-skip", token: "t.Skip(", regex: /\b[A-Za-z_][\w]*\.Skip(?:f|Now)?\s*\(/g },
 ];
 
-function scanSingleFile(fileLabel, rawText, lang, allowedLines) {
+function scanSingleFile(fileLabel, rawText, lang, allowedLines, scopePath = fileLabel) {
   const { normalizedText, codeText, commentText } = lexSource(rawText, lang);
   const rawLines = normalizedText.split("\n");
   const lineStarts = buildLineStarts(normalizedText);
@@ -783,7 +952,36 @@ function scanSingleFile(fileLabel, rawText, lang, allowedLines) {
   };
 
   if (lang === "js") {
-    recordMatches(codeText, JS_CODE_RULES);
+    if (isJsTestFile(scopePath)) {
+      for (const hit of findJsAnchoredSkipMatches(codeText)) {
+        const startLine = lineNumberAt(lineStarts, hit.startIndex);
+        const methodLine = lineNumberAt(lineStarts, hit.methodIndex);
+        const endLine = lineNumberAt(lineStarts, hit.endIndex);
+        let matchedLine = null;
+        if (allowedLines === null) {
+          matchedLine = methodLine;
+        } else {
+          for (let ln = startLine; ln <= endLine; ln += 1) {
+            if (allowedLines.has(ln)) {
+              matchedLine = ln;
+              break;
+            }
+          }
+        }
+        if (matchedLine === null) continue;
+        const key = `${matchedLine}:${hit.token}:${hit.methodIndex}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        findings.push({
+          file: fileLabel,
+          line: matchedLine,
+          kind: hit.kind,
+          token: hit.token,
+          excerpt: (rawLines[matchedLine - 1] ?? "").trim().slice(0, 140),
+        });
+      }
+      recordMatches(codeText, JS_OPTION_SKIP_RULES);
+    }
     recordMatches(commentText, JS_COMMENT_RULES);
   } else if (lang === "py") {
     recordMatches(codeText, PY_CODE_RULES);
@@ -817,7 +1015,7 @@ function scanSingleFile(fileLabel, rawText, lang, allowedLines) {
         excerpt: (rawLines[matchedLine - 1] ?? "").trim().slice(0, 140),
       });
     }
-  } else if (lang === "go" && /_test\.go$/i.test(fileLabel)) {
+  } else if (lang === "go" && /_test\.go$/i.test(scopePath)) {
     recordMatches(codeText, GO_TEST_CODE_RULES);
   }
 
@@ -929,7 +1127,9 @@ function runTier2Files(repoDir, filesCsv) {
     }
     scannedFiles.push(rawPath);
     const content = readFileSync(absPath, "utf8");
-    findings.push(...scanSingleFile(rawPath, content, lang, null));
+    const rel = relative(repoDir, absPath).replaceAll("\\", "/");
+    const scopePath = rel && !rel.startsWith("..") && !isAbsolute(rel) ? rel : rawPath;
+    findings.push(...scanSingleFile(rawPath, content, lang, null, scopePath));
   }
 
   return { scannedFiles, unsupportedFiles, findings };

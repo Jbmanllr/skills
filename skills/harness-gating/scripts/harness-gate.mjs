@@ -347,8 +347,19 @@ async function acquireHeavySlot(params) {
   const ownerPath = join(lockDir, "owner.json");
   const deadline = Date.now() + slotTimeoutSec * 1000;
   let staleLockReclaimed = false;
+  let reclaimSeq = 0;
   let lastProgressAt = 0;
   let lastHolder = null;
+
+  const readOwnerRecord = (dirPath) => {
+    const recordPath = join(dirPath, "owner.json");
+    if (!existsSync(recordPath)) return null;
+    try {
+      return JSON.parse(readFileSync(recordPath, "utf8"));
+    } catch {
+      return null;
+    }
+  };
 
   while (true) {
     try {
@@ -374,15 +385,18 @@ async function acquireHeavySlot(params) {
         throw err;
       }
 
-      // Inspect lock holder for stale PID reclamation
-      let holder = null;
-      if (existsSync(ownerPath)) {
-        try {
-          holder = JSON.parse(readFileSync(ownerPath, "utf8"));
-        } catch {
-          holder = null;
+      // Capture lock inode before inspecting holder to prevent ABA reclamation races
+      let observedIno = null;
+      try {
+        observedIno = statSync(lockDir, { bigint: true }).ino;
+      } catch (statErr) {
+        if (statErr && statErr.code === "ENOENT" && Date.now() < deadline) {
+          continue;
         }
       }
+
+      // Inspect lock holder for stale PID reclamation
+      const holder = readOwnerRecord(lockDir);
       lastHolder = holder;
 
       if (
@@ -392,9 +406,93 @@ async function acquireHeavySlot(params) {
         Number.isInteger(holder.pid) &&
         !isPidAlive(holder.pid)
       ) {
-        rmSync(lockDir, { recursive: true, force: true });
-        staleLockReclaimed = true;
-        continue;
+        const guardKey = `${holder.pid}-${observedIno ?? 0n}`;
+        const claimGuardDir = `${lockDir}.reclaim-guard-${guardKey}`;
+        let guardAcquired = false;
+        try {
+          mkdirSync(claimGuardDir);
+          guardAcquired = true;
+        } catch (guardErr) {
+          if (guardErr && guardErr.code === "EEXIST") {
+            // Reclaim abandoned guard directory only if older than 5s
+            try {
+              const guardStat = statSync(claimGuardDir);
+              if (Date.now() - guardStat.mtimeMs > 5000) {
+                rmSync(claimGuardDir, { recursive: true, force: true });
+              }
+            } catch {
+              // Guard already removed by winner
+            }
+          } else if (
+            guardErr &&
+            guardErr.code !== "ENOENT" &&
+            guardErr.code !== "EACCES" &&
+            guardErr.code !== "EPERM"
+          ) {
+            throw guardErr;
+          }
+        }
+
+        if (guardAcquired) {
+          let reclaimedNow = false;
+          let lockVanished = false;
+          try {
+            let currentIno = null;
+            try {
+              currentIno = statSync(lockDir, { bigint: true }).ino;
+            } catch (reStatErr) {
+              if (reStatErr && reStatErr.code === "ENOENT") {
+                lockVanished = true;
+              }
+            }
+            const currentHolder = lockVanished ? null : readOwnerRecord(lockDir);
+            const stillSameStaleLock =
+              !lockVanished &&
+              (observedIno === null || observedIno === 0n || currentIno === observedIno) &&
+              currentHolder &&
+              currentHolder.hostname === holder.hostname &&
+              currentHolder.pid === holder.pid &&
+              currentHolder.startedAt === holder.startedAt &&
+              !isPidAlive(currentHolder.pid);
+
+            if (stillSameStaleLock) {
+              reclaimSeq += 1;
+              const reclaimDir = `${lockDir}.reclaim-${process.pid}-${Date.now()}-${reclaimSeq}`;
+              let renamed = false;
+              try {
+                renameSync(lockDir, reclaimDir);
+                renamed = true;
+              } catch (renameErr) {
+                const code = renameErr?.code;
+                if (code === "ENOENT") {
+                  lockVanished = true;
+                } else if (
+                  code !== "ENOTEMPTY" &&
+                  code !== "EACCES" &&
+                  code !== "EEXIST" &&
+                  code !== "EBUSY" &&
+                  code !== "EPERM"
+                ) {
+                  throw renameErr;
+                }
+              }
+              if (renamed) {
+                rmSync(reclaimDir, { recursive: true, force: true });
+                staleLockReclaimed = true;
+                reclaimedNow = true;
+              }
+            }
+          } finally {
+            try {
+              rmSync(claimGuardDir, { recursive: true, force: true });
+            } catch {
+              // Best effort guard cleanup
+            }
+          }
+          if (reclaimedNow || (lockVanished && Date.now() < deadline)) {
+            continue;
+          }
+        }
       }
 
       if (Date.now() >= deadline) {
@@ -426,6 +524,23 @@ async function acquireHeavySlot(params) {
 function releaseHeavySlot(lockDir) {
   if (!lockDir) return;
   try {
+    const ownerPath = join(lockDir, "owner.json");
+    if (existsSync(ownerPath)) {
+      try {
+        const owner = JSON.parse(readFileSync(ownerPath, "utf8"));
+        if (
+          owner &&
+          typeof owner.hostname === "string" &&
+          owner.hostname === hostname() &&
+          Number.isInteger(owner.pid) &&
+          owner.pid !== process.pid
+        ) {
+          return;
+        }
+      } catch {
+        // Proceed with cleanup if owner record is unreadable
+      }
+    }
     rmSync(lockDir, { recursive: true, force: true });
   } catch {
     // Best effort cleanup
@@ -856,7 +971,7 @@ function runPlanMode(opts) {
 // ============================================================================
 
 function runWrappedCommand(params) {
-  const { cmd, useShell, repoDir, timeoutSec, env } = params;
+  const { cmd, useShell, repoDir, timeoutSec, env, onRegisterTerminator = null } = params;
   return new Promise((resolvePromise, rejectPromise) => {
     let spawnBin;
     let spawnArgs;
@@ -888,57 +1003,107 @@ function runWrappedCommand(params) {
     child.stderr.on("data", (chunk) => chunks.push(chunk));
 
     let timedOut = false;
+    let childClosed = false;
+    let terminatePromise = null;
     let killTimer = null;
+    let settleTimer = null;
     const timeoutMs = Math.max(1, Math.round(timeoutSec * 1000));
 
-    const terminateChild = () => {
+    const killGroupOrChild = (signalName) => {
       try {
         if (useProcessGroup && child.pid) {
-          process.kill(-child.pid, "SIGTERM");
+          process.kill(-child.pid, signalName);
         } else {
-          child.kill("SIGTERM");
+          child.kill(signalName);
         }
       } catch {
-        // Child may already have exited
+        // Child or process group may already have exited
       }
-      killTimer = setTimeout(() => {
-        try {
-          if (useProcessGroup && child.pid) {
-            process.kill(-child.pid, "SIGKILL");
-          } else {
-            child.kill("SIGKILL");
-          }
-        } catch {
-          // Already exited
-        }
-      }, 400);
-      killTimer.unref();
     };
+
+    const terminateChild = () => {
+      if (childClosed) {
+        return Promise.resolve();
+      }
+      if (terminatePromise) {
+        return terminatePromise;
+      }
+      terminatePromise = new Promise((resolveTerminate) => {
+        const finishTerminate = () => {
+          if (killTimer) {
+            clearTimeout(killTimer);
+            killTimer = null;
+          }
+          if (settleTimer) {
+            clearTimeout(settleTimer);
+            settleTimer = null;
+          }
+          resolveTerminate();
+        };
+
+        child.once("close", finishTerminate);
+        child.once("error", finishTerminate);
+
+        killGroupOrChild("SIGTERM");
+
+        killTimer = setTimeout(() => {
+          killTimer = null;
+          if (!childClosed) {
+            killGroupOrChild("SIGKILL");
+          }
+        }, 400);
+
+        settleTimer = setTimeout(() => {
+          settleTimer = null;
+          finishTerminate();
+        }, 1200);
+      });
+      return terminatePromise;
+    };
+
+    if (onRegisterTerminator) {
+      onRegisterTerminator(terminateChild);
+    }
 
     const timer = setTimeout(() => {
       timedOut = true;
-      terminateChild();
+      void terminateChild();
     }, timeoutMs);
 
     const onSignal = () => {
-      terminateChild();
+      void terminateChild();
     };
-    process.once("SIGINT", onSignal);
-    process.once("SIGTERM", onSignal);
+    if (!onRegisterTerminator) {
+      process.once("SIGINT", onSignal);
+      process.once("SIGTERM", onSignal);
+    }
+
+    const cleanupListeners = () => {
+      childClosed = true;
+      clearTimeout(timer);
+      if (killTimer) {
+        clearTimeout(killTimer);
+        killTimer = null;
+      }
+      if (settleTimer) {
+        clearTimeout(settleTimer);
+        settleTimer = null;
+      }
+      if (onRegisterTerminator) {
+        onRegisterTerminator(null);
+      } else {
+        process.removeListener("SIGINT", onSignal);
+        process.removeListener("SIGTERM", onSignal);
+      }
+    };
 
     child.on("error", (err) => {
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      process.removeListener("SIGINT", onSignal);
-      process.removeListener("SIGTERM", onSignal);
+      cleanupListeners();
       rejectPromise(err);
     });
 
     child.on("close", (code, signal) => {
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-      process.removeListener("SIGINT", onSignal);
-      process.removeListener("SIGTERM", onSignal);
+      cleanupListeners();
       const output = Buffer.concat(chunks).toString("utf8");
       const commandExitCode = typeof code === "number" ? code : signal ? 128 : 1;
       resolvePromise({ commandExitCode, signal, timedOut, output });
@@ -1151,13 +1316,33 @@ async function main() {
 
   // 3. Heavy-slot admission lock & disk check (exit 75)
   let acquiredLockDir = null;
+  let activeTerminateChild = null;
+  let fatalSignalInFlight = false;
   const cleanupLock = () => {
     releaseHeavySlot(acquiredLockDir);
     acquiredLockDir = null;
   };
   const onFatalSignal = (sig) => {
-    cleanupLock();
-    process.exit(sig === "SIGINT" ? 130 : 143);
+    if (fatalSignalInFlight) return;
+    fatalSignalInFlight = true;
+    const exitCode = sig === "SIGINT" ? 130 : 143;
+    const terminator = activeTerminateChild;
+    const finish = () => {
+      cleanupLock();
+      process.exit(exitCode);
+    };
+    if (terminator) {
+      let termination;
+      try {
+        termination = terminator();
+      } catch {
+        finish();
+        return;
+      }
+      Promise.resolve(termination).then(finish, finish);
+    } else {
+      finish();
+    }
   };
 
   if (opts["heavy-slot"]) {
@@ -1183,8 +1368,8 @@ async function main() {
       emitAndExit(format, baseResult);
     }
     acquiredLockDir = slotResult.lockDir;
-    process.once("SIGINT", onFatalSignal);
-    process.once("SIGTERM", onFatalSignal);
+    process.on("SIGINT", onFatalSignal);
+    process.on("SIGTERM", onFatalSignal);
   }
 
   try {
@@ -1206,11 +1391,23 @@ async function main() {
         repoDir,
         timeoutSec,
         env: sanitizedEnv(),
+        onRegisterTerminator: opts["heavy-slot"]
+          ? (fn) => {
+              activeTerminateChild = fn;
+            }
+          : null,
       });
     } catch (err) {
+      if (fatalSignalInFlight) {
+        await new Promise(() => {});
+      }
       baseResult.exitCode = 1;
       baseResult.error = err.message;
       runRes = null;
+    }
+
+    if (fatalSignalInFlight) {
+      await new Promise(() => {});
     }
 
     if (runRes !== null) {
@@ -1307,9 +1504,11 @@ async function main() {
       }
     }
   } finally {
-    process.removeListener("SIGINT", onFatalSignal);
-    process.removeListener("SIGTERM", onFatalSignal);
-    cleanupLock();
+    if (!fatalSignalInFlight) {
+      process.removeListener("SIGINT", onFatalSignal);
+      process.removeListener("SIGTERM", onFatalSignal);
+      cleanupLock();
+    }
   }
 
   emitAndExit(format, baseResult);

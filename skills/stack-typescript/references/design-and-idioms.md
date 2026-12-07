@@ -46,5 +46,5 @@ Keep fast-moving framework APIs out of this pack. When working in any framework 
 | **Turborepo** | `node_modules/turbo/docs/README.md` (`vercel/turborepo`) | `syncpack`, workspace export/cycle hygiene |
 | **Effect-TS** | `node_modules/effect/AGENTS.md` and `node_modules/effect/` source | Strict `tsconfig`, `knip`, boundary lint, packaging |
 | **SolidJS / Hono / NestJS / tRPC** | Installed package `AGENTS.md`/`SKILL.md` or project `.agents/skills/` | Strict L4 types, `V0` gates, MSW/Vitest/StrykerJS rigor |
-| **Prisma / Drizzle** | Installed package skills (`prisma/orm`, `drizzle-team`) | Raw SQL handoff to `stack-postgres-data`'s `references/v0-toolchain.md` |
-| **React / Browser UI** | Project `.agents/skills/` + `stack-web-ui`'s `references/design-and-idioms.md` | TS type soundness, Node/Bun build & test tooling |
+| **Prisma / Drizzle** | Installed package skills (`prisma/orm`, `drizzle-team`) | Raw SQL handoff to `stack-postgres-data`'s `references/v0-toolchain.md` if installed; otherwise lint emitted `.sql` migrations directly |
+| **React / Browser UI** | Project `.agents/skills/` + `stack-web-ui`'s `references/design-and-idioms.md` if installed; otherwise inspect installed framework docs | TS type soundness, Node/Bun build & test tooling |

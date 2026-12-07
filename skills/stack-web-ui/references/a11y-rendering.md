@@ -4,7 +4,8 @@ High-risk Slot 5 specialist reference covering WCAG 2.2 AA / EAA / ADA Title II 
 
 ## 1. Automated Accessibility Ceiling (`30-41%`) and Legal Baselines
 
-- **Compliance baselines:** Target **WCAG 2.2 Level AA** (aligned with the European Accessibility Act active `2025-06-28` and US ADA Title II public-entity deadlines `2027-04-26` / `2028-04-26`).
+- **Compliance baselines:** Target **WCAG 2.2 Level AA** (`ISO/IEC 40500:2025`), which aligns with the European Accessibility Act (active `2025-06-28`) and strictly supersets the **WCAG 2.1 Level AA** technical standard legally mandated by the US ADA Title II IFR (`91 FR 20902`, public-entity deadlines `2027-04-26` / `2028-04-26`).
+- **3-way Accessibility DRY split:** `spec-tdd`'s `references/a11y-visual-journeys.md` owns cross-platform automated CI matrices (Web + mobile) and `@J0001` journey tagging; this pack (`stack-web-ui`) owns Web/DOM/CSS/ARIA/Playwright WCAG 2.2 AA rules and rendering stress vectors; `exploratory-qa`'s `references/telemetry-a11y-security-probes.md` owns live post-build unscripted probing and `QA-NNN` graduation if installed; otherwise combine automated DOM scans, scripted keyboard journeys, and documented manual AT walkthroughs directly.
 - **Hard empirical ceiling on automated scanners:** In the UK Government Digital Service (GDS) audit of real accessibility barriers, top automated tools detected only **`30-41%` of distinct barrier types** (`29%` were missed by all tools combined). While `axe-core` catches roughly `~57%` of raw issue volume (contrast, missing labels, invalid ARIA syntax), it provides **`0%` coverage** of keyboard traps, logical tab order, modal focus return, semantic alt-text accuracy, `200-400%` zoom reflow, and screen-reader clarity.
 - **Mandatory epistemic rule:** **`0` `axe-core` violations NEVER proves WCAG 2.2 AA compliance.** Always pair automated DOM scans with scripted keyboard/focus journeys and explicitly flag assistive-technology verification as requiring human WCAG-EM review (`UNVERIFIED_RUNTIME` in automated review passes).
 
@@ -13,7 +14,7 @@ High-risk Slot 5 specialist reference covering WCAG 2.2 AA / EAA / ADA Title II 
 ### Layer 1 — Rendered-DOM Automated Scan (`V0` via `axe-core`)
 
 - Run `@axe-core/playwright` (or `@storybook/addon-a11y`) targeting `wcag2a`, `wcag2aa`, `wcag21aa`, `wcag22aa` tags.
-- **Inspect EVERY dynamic UI state:** Because `axe-core` checks only the currently rendered DOM, run scans across:
+- **Inspect EVERY dynamic UI state (`WebAIM Million` unopened-state trap):** In the `WebAIM Million (Feb '26, 56.1 M errors / 1 M pages)` dataset, scanning only the default closed DOM systematically depresses violation counts by missing unopened overlays and validation states. Because `axe-core` inspects only the currently rendered DOM, run scans across:
   1. Default loaded view,
   2. Open modal, drawer, popover, combobox, and accordion states,
   3. Form validation error and empty/loading states,
@@ -25,7 +26,7 @@ High-risk Slot 5 specialist reference covering WCAG 2.2 AA / EAA / ADA Title II 
 Automate deterministic keyboard journeys across critical user flows:
 
 - **Full keyboard reachability and zero traps:** Navigate start-to-finish with `Tab`, `Shift+Tab`, `Enter`, `Space`, `Escape`, and arrow keys; confirm every interactive control is reachable, activatable, and escapable.
-- **Modal/dialog/popover focus restoration and inert cleanup:** Open the surface via keyboard, assert focus moves inside it, close with `Escape` and close button, assert **focus returns to the exact triggering element**, and verify `document.body` is **NOT** left `inert`, `aria-hidden="true"`, or scroll-locked after close (catches Radix `#1241`-class broken-page bugs).
+- **Modal/dialog/popover focus restoration, trigger deletion, and inert cleanup:** Open the surface via keyboard, assert focus moves inside it, close with `Escape` and close button, assert **focus returns to the exact triggering element**, and verify `document.body` is **NOT** left `inert`, `aria-hidden="true"`, or scroll-locked after close (catches Radix `#1241`-class broken-page bugs). When a modal/confirmation action deletes its own trigger (e.g., removing a row or list item), assert focus moves deterministically to a surviving logical neighbor (or container heading/empty-state control) rather than dropping onto `document.body`.
 - **WCAG 2.2 visual-interaction checks:**
   - **`2.4.11` Focus Not Obscured:** Confirm sticky headers, cookie banners, or floating footers do not completely hide the currently focused element when tabbing.
   - **`2.5.8` Target Size (Minimum):** Verify interactive touch/pointer targets meet `>= 24x24 CSS px` (or adequate spacing exemptions).
@@ -34,7 +35,7 @@ Automate deterministic keyboard journeys across critical user flows:
 
 ### Layer 3 — Human and Assistive-Technology WCAG-EM Audit (Mandatory Before Compliance Sign-Off)
 
-Verify critical journeys with real screen readers (**VoiceOver**, **NVDA**, **JAWS**, optionally supplemented by `guidepup` or W3C `at-driver`): confirm logical heading hierarchy, clear `aria-live` polite/assertive announcements without chatter, meaningful alt text, and predictable table/form navigation.
+Verify critical journeys with real screen readers (**VoiceOver**, **NVDA**, **JAWS**, optionally supplemented by `guidepup` or W3C `at-driver`): confirm logical heading hierarchy, clear `aria-live` polite/assertive announcements without chatter, meaningful alt text, and predictable table/form navigation. For live post-build unscripted probing and runtime manual a11y/telemetry capture, load `exploratory-qa`'s `references/telemetry-a11y-security-probes.md` if installed; otherwise execute structured manual screen-reader/keyboard walkthroughs and log unverified AT coverage explicitly.
 
 ## 3. Zoom, Preferences, Worst-Case i18n, and Responsiveness
 

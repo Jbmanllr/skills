@@ -12,7 +12,7 @@ Invoke only tools configured in the repository's base-ref `pyproject.toml`, lock
 ## 2. Lint & Format (`Ruff`)
 
 - Run `ruff check .` (or scoped paths on large repos) with a curated low-FP rule set:
-  - `F` (Pyflakes correctness), `B` (flake8-bugbear), `I` (import sorting), `TID` (banned/tidy imports), `S` (Bandit security subset — exempt `S101` under `tests/` via `per-file-ignores`), and **`RUF100`** (`unused-noqa`).
+  - `F` (Pyflakes correctness), `B` (flake8-bugbear), `I` (import sorting), `ASYNC` (async pitfalls; allow targeted excludes such as `ASYNC109` where explicit timeout parameters are intentional), `PT` (pytest style), `TID` (tidy imports, including `TID251` `banned-api` when banning `unittest.mock` / monkeypatching in favor of real boundaries and `Protocol`/DI fakes), `S` (Bandit security subset — exempt `S101` under `tests/` via `per-file-ignores`), and **`RUF100`** (`unused-noqa`).
 - **`RUF100` anti-suppression rule:** Keep `RUF100` enabled so stale `# noqa` comments fail CI instead of masking future bugs.
 - **Never run `--unsafe-fixes` blindly:** Unsafe fixes can alter runtime semantics (e.g., removing seemingly unused side-effecting expressions or changing exception tuples). Inspect diffs explicitly before accepting any unsafe fix.
 - **Format scoping:** Run `ruff format --check <touched-files>` in PR review or follow the repo's exact format target to avoid unrelated diff churn.
@@ -23,10 +23,10 @@ Match the type checker already declared in `pyproject.toml` / CI:
 
 | Checker | When to Use | Non-Negotiable Flags & Traps |
 | :--- | :--- | :--- |
-| **`ty`** (`ty check`) | Modern Python repos pairing with `uv` + `Ruff` without legacy mypy plugins. | Verify `[tool.ty.environment]` and `[tool.ty.rules]` directly against the installed `ty` binary (`ty --help` / official docs). Never copy unverified migration blog keys into `[tool.ty]` — verify every key against the installed version. |
+| **`ty`** (`1.2+` GA, `ty check`) | Modern Python repos pairing with `uv` + `Ruff` without legacy mypy plugins. | Verify `[tool.ty.environment]` and `[tool.ty.rules]` directly against the installed `ty` binary (`ty --help` / official docs). Never copy unverified migration blog keys into `[tool.ty]` — verify every key against the installed version. |
 | **`Pyrefly`** (`pyrefly check`) | Fast full-program inference, including partially annotated legacy repos. | Check stub/plugin compatibility for Django/SQLAlchemy/Pydantic before replacing `mypy` or `basedpyright`. |
 | **`basedpyright`** | Strict Pyright semantics (`reportAny`, `reportUnreachable`, `reportUnusedCallResult`). | Default `recommended`/`all` mode is noisy on untyped legacy trees — adopt via `--writebaseline` or start at `typeCheckingMode = "standard"` rather than adding blanket `# pyright: ignore`. |
-| **`mypy`** | Repos relying on Django (`django-stubs`), SQLAlchemy 2.0, or Pydantic mypy plugins. | **Bare `mypy` skips untyped function bodies!** Enforce `--strict` (or explicit `disallow_untyped_defs = true`) AND **`--warn-unused-ignores`** (`warn_unused_ignores = true`) to defeat stale `# type: ignore` rot. |
+| **`mypy`** (`2.4+`) | Repos relying on Django (`django-stubs`), SQLAlchemy 2.0, or Pydantic mypy plugins. | **Bare `mypy` skips untyped function bodies!** Enforce `--strict` (or explicit `disallow_untyped_defs = true`) AND **`--warn-unused-ignores`** (`warn_unused_ignores = true`) to defeat stale `# type: ignore` rot. |
 
 ## 4. Module Boundaries, Dependencies & Dead Code
 

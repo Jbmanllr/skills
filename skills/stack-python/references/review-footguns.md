@@ -37,9 +37,9 @@ Use this reference inside a fresh-context review slice (`evidence-review`). Repo
 11. **Timezone-Naive `datetime` Mixing & Binary `float` Financial Math:**
     - *Failure mode:* Mixing naive `datetime.now()` / deprecated `datetime.utcnow()` with timezone-aware timestamps raises `TypeError` or shifts billing/expiry windows on DST; binary `float` introduces rounding drift in money calculations.
     - *Check:* Require `datetime.now(UTC)` (or injected aware clocks) and `decimal.Decimal` / integer minor units for monetary amounts.
-12. **Test-Diff Blind Spots (`ASGITransport` & `mock.patch` Target):**
-    - *Failure mode:* `httpx.ASGITransport(app=app)` skips FastAPI/Starlette lifespan startup/shutdown hooks; `unittest.mock.patch("provider.fn")` when consumer did `from provider import fn` silently fails to patch; missing `autospec=True` lets renamed parameters pass green.
-    - *Check:* Flag unwrapped `ASGITransport` when the app depends on lifespan state, provider-site patches of imported symbols, and un-specced mocks on changing interfaces.
+12. **Test-Diff Blind Spots (`ASGITransport`, Async Backends, Skips, and Mocking):**
+    - *Failure mode:* `httpx.ASGITransport(app=app)` skips FastAPI/Starlette lifespan startup/shutdown hooks; mixing `anyio_mode="auto"` with `asyncio_mode="auto"` or referencing removed `event_loop` fixtures in `pytest-asyncio >= 1.0` breaks async loop lifecycle; runtime `pytest.skip()` calls evade decorator-only skip audits and `-p no:randomly` hides order coupling; where `unittest.mock` is banned via Ruff `TID251`, introducing monkeypatching breaks doubles-first discipline, and where `unittest.mock` is permitted, provider-site `patch("provider.fn")` or missing `autospec=True` / `spec_set=True` lets renamed signatures pass green.
+    - *Check:* Flag unwrapped `ASGITransport` when the app depends on lifespan state, conflicting async auto-modes or single-backend cancellation tests, unexplained runtime `pytest.skip()` / `-p no:randomly`, `unittest.mock` violations of `TID251`, and (where mocking is allowed) provider-site patches or un-specced mocks on changing interfaces.
 
 ## 2. Valid Patterns — Do NOT Flag
 
@@ -49,10 +49,10 @@ Do **not** report these intentional, idiomatic Python patterns as defects:
 2. **Django Foreign-Key Raw ID Access (`obj.fk_id`):** Reading `obj.fk_id` instead of `obj.fk.id` (deliberate `1+N` avoidance when the relation does not need to be fetched; supported by `django-stubs`).
 3. **`assert` Statements Inside `tests/`:** Pytest uses native `assert` with AST assertion rewriting; flag `assert` (`S101`) only in production runtime code.
 4. **Returning `dict` or Pydantic Models Directly in FastAPI:** Omitting `ORJSONResponse` is not a bug or performance regression — modern FastAPI + Pydantic v2 Rust serialization handles JSON encoding natively.
-5. **`time-machine` Instead of `freezegun`:** Using `time-machine` (`O(1)` CPython clock hook) in unit tests is preferred over `freezegun` for speed and reliability.
+5. **`time-machine` Instead of `freezegun`:** Using `time-machine` (`O(1)` CPython clock hook) in unit tests is preferred over `freezegun` for speed and reliability (noting it is CPython-only and does not intercept C extensions calling OS `clock_gettime` directly).
 6. **`TYPE_CHECKING` Guarded Imports:** Imports placed inside `if TYPE_CHECKING:` (with `from __future__ import annotations` or string annotations) are intentional cycle-breakers, not dead imports.
 7. **Destructive Migration Drops in `pre-release` Repos:** Dropping or renaming columns/tables in place is expected when `AGENTS.md` declares `release_status: pre-release`.
 
 ## 3. Cross-Stack Review Handoff
 
-When a Python diff adds or modifies PostgreSQL DDL migrations, raw SQL queries, indexes, transactions, or RLS policies, check whether the `stack-postgres-data` skill is installed and load its `references/review-footguns.md` and its `references/migrations-rls.md` in a separate fresh slice.
+When a Python diff adds or modifies PostgreSQL DDL migrations, raw SQL queries, indexes, transactions, or RLS policies, check whether the `stack-postgres-data` skill is installed and load its `references/review-footguns.md` and its `references/migrations-rls.md` in a separate fresh slice; otherwise audit emitted DDL locks, non-superuser RLS policies, and query safety directly.

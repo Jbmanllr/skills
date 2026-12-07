@@ -10,7 +10,7 @@ Slow-changing React 19 architectural invariants, semantic HTML and CSS layout di
   - Model pending, success, and error states explicitly so interactive forms stay responsive and recoverable.
   - Design every `useOptimistic` transition to roll back cleanly when the underlying async action rejects, surfacing a clear error state without leaving stale phantom entries in the UI.
   - Create or cache promises passed to `use()` outside unstable render paths so re-renders do not trigger infinite suspense loops.
-- **`Activity` and `ViewTransition` (React 19.3+):**
+- **`Activity` (`19.2+`) and `ViewTransition` (`19.3+`):**
   - `<Activity mode="hidden">` preserves component state while unmounting/pausing effects — verify subscriptions, media playback, and timers tear down in effect cleanups and resume cleanly when switching back to `"visible"`.
   - Pair `<ViewTransition>` transitions with `prefers-reduced-motion` fallbacks and keep transitions interruptible so rapid navigation never locks input.
 - **React Compiler purity:** Keep render functions pure (no mutating props, state, external caches, or ref values during render). If bisecting a compiler regression, add `"use no memo"` only on the narrow offending component with a linked tracking issue.
@@ -36,4 +36,4 @@ Keep fast-moving framework routing, caching, and design-system APIs out of this 
 | **SolidJS (`2.0`)** | `node_modules/solid-js` embedded skills (`solidjs/solid`) | CSS layout, WCAG/a11y, Playwright/Vitest Browser Mode, byte budgets |
 | **shadcn/ui** | Project `.agents/skills/` (`shadcn-ui/ui`, run CLI neutrally) | Focus return, `inert` body guards, `axe-core` + keyboard journeys |
 | **Vue / Nuxt / Angular / SvelteKit** | Official 1st-party skills (`vuejs-ai/skills`, `angular/skills`) | Browser rendering, CSS logical layout, WCAG 2.2, VRT, byte/CLS gates |
-| **TypeScript / Node build** | `stack-typescript`'s `references/v0-toolchain.md` and its `references/design-and-idioms.md` | Browser runtime, React 19, CSS, WCAG, and frontend perf |
+| **TypeScript / Node build** | `stack-typescript`'s `references/v0-toolchain.md` and its `references/design-and-idioms.md` if installed; otherwise inspect `tsconfig.json` and `package.json` scripts | Browser runtime, React 19, CSS, WCAG, and frontend perf |

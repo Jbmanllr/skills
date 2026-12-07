@@ -1,6 +1,6 @@
 ---
 name: stack-postgres-data
-description: "PostgreSQL 18+ and SQL specialist for Expand-Contract DDL migrations, squawk, eugene, pgroll, MVCC, multi-tenant RLS, query-plan buffers, and Outbox idempotency. Use when working on Postgres schemas or queries."
+description: "PostgreSQL 16–19+ and SQL specialist for Expand-Contract DDL migrations, squawk, eugene, pgroll, MVCC, multi-tenant RLS, query-plan buffers, and Outbox idempotency. Use when working on Postgres schemas or queries."
 license: MIT
 compatibility: "Targets PostgreSQL 16-19+ and SQL migration/query workflows; V0/V1 tools (squawk, eugene, pgroll, sqlc, SQLFluff, pgTAP, RegreSQL, HypoPG) are optional and invoked when configured."
 metadata:
@@ -33,7 +33,7 @@ Load **only one** reference slot per task or fresh-context worker to avoid conte
 | Designing constraints, MVCC/SSI isolation, keyset pagination, PgBouncer safety, or Outbox idempotency (`system-architect` / `software-design` / `untangle-evolve`) | [references/design-and-idioms.md](references/design-and-idioms.md) |
 | Reviewing SQL/migration/query diffs with anti-FP calibration (`evidence-review`) | [references/review-footguns.md](references/review-footguns.md) |
 | Writing real-Postgres tests, 6-input pinned `EXPLAIN` checks, N+1 query-count gates, or restore drills (`spec-tdd` / `harness-gating` / `ops-readiness`) | [references/testing-and-perf.md](references/testing-and-perf.md) |
-| Auditing or designing `released` zero-downtime DDL locks, `INVALID` indexes, `SubtransSLRU`, or 7-probe non-superuser RLS (`evidence-review` / `spec-tdd` / `untangle-evolve` / `system-architect` / `ops-readiness`) | [references/migrations-rls.md](references/migrations-rls.md) |
+| Auditing or designing `released` zero-downtime DDL locks, `INVALID` indexes, `SubtransSLRU`, or the canonical non-superuser RLS and catalog matrix (`evidence-review` / `spec-tdd` / `untangle-evolve` / `system-architect` / `ops-readiness`) | [references/migrations-rls.md](references/migrations-rls.md) |
 
 ## 3. Minimal Quick-Check Gate and Handoffs
 
@@ -43,8 +43,9 @@ Load **only one** reference slot per task or fresh-context worker to avoid conte
 - **SQLite-for-Postgres hard ban:** Never validate PostgreSQL SQL, MVCC/SSI, locks, JSONB, CTEs, or RLS against in-memory SQLite; verify against a real Postgres instance matching the production major version.
 - **Execution isolation:** If your host supports parallel subagents, run SQL review, DDL/RLS audit, and query-plan checks in **fresh context windows** loading one reference slot each; otherwise execute each slice sequentially with a clean context reset between slots.
 - **Cross-skill handoffs:**
-  - For multi-deploy Expand-Contract release sequencing across `N-1`/`N` app versions, load `untangle-evolve`'s `references/release-switch-and-expand-contract.md` if installed.
-  - For disposable test DB isolation and counted-work registers, load `harness-gating`'s `references/db-isolation-teardown.md` and its `references/counted-work-and-load.md` if installed.
-  - For language-specific DB client callers (`pg`, SQLAlchemy, `pgx`, `sqlx`), load the matching `stack-*` pack (`stack-typescript`, `stack-python`, `stack-go`, or `stack-rust`) if installed.
+  - For multi-deploy Expand-Contract release sequencing across `N-1`/`N` app versions, load `untangle-evolve`'s `references/release-switch-and-expand-contract.md` if installed; otherwise stage additive DDL, backfill, cutover, and contract drops across separate releases directly.
+  - For disposable test DB isolation and counted-work registers, load `harness-gating`'s `references/db-isolation-teardown.md` and its `references/counted-work-and-load.md` if installed; otherwise isolate disposable Postgres databases per worker and enforce fixed query-count ceilings directly.
+  - For engine-agnostic CRUD/authorization matrices and negative TLS verification oracles, load `spec-tdd`'s `references/security-rls-authz.md` if installed; otherwise verify cross-tenant CRUD isolation, role boundaries, and fail-closed TLS directly.
+  - For language-specific DB client callers (`pg`, SQLAlchemy, `pgx`, `sqlx`), load the matching `stack-*` pack (`stack-typescript`, `stack-python`, `stack-go`, or `stack-rust`) if installed; otherwise inspect client pool limits, TLS verification, and driver timeouts directly in repository code.
 
 **Done when:** configured SQL and migration `V0` gates pass against the pinned PG major version, `released` DDL satisfies lock/Expand-Contract rules, RLS suites execute under a non-superuser `NOBYPASSRLS` role, and query/plan tests run against real PostgreSQL with pinned inputs.

@@ -2,10 +2,10 @@
 
 Falsifiable React 19, CSS layout, accessibility, browser-test, and bundle defect classes for PR review and codebase audits, paired with an anti-false-positive shield. File a finding only when live UI code or tests trigger the hazard without an active guard.
 
-## 1. Top 12 Falsifiable Web UI Defect Classes
+## 1. High-Precision Falsifiable Web UI Defect Classes
 
 1. **Client-Trusted `'use server'` Server Functions:** Protecting a mutation solely by hiding/disabling a React button, or accepting client-supplied `userId`, `tenantId`, `role`, or `price` inside a `'use server'` function without server-side session authz and schema validation. *Verify:* trace every `'use server'` entrypoint for independent authn, resource authz, and negative-auth test proof.
-2. **Untested Optimistic Rollback (`useOptimistic` / `useActionState`):** Implementing optimistic UI updates whose tests only mock resolved promises, leaving phantom optimistic records, stuck pending states, or swallowed errors when the server action rejects. *Verify:* check rejection handling and held-promise failure tests.
+2. **Untested Optimistic Rollback and Swallowed `NEXT_REDIRECT`:** Implementing `useOptimistic` / `useActionState` updates whose tests only mock resolved promises (leaving phantom optimistic records, stuck pending states, or swallowed errors on rejection), or wrapping Next.js `redirect()` / `notFound()` calls in generic `try/catch` blocks that swallow internal `NEXT_REDIRECT` / `NEXT_NOT_FOUND` control-flow throws. *Verify:* check rejection handling, held-promise failure tests, and error-catch boundaries around server navigation helpers.
 3. **`happy-dom` / `jsdom` Geometry or Sanitization Blindness:** Asserting `getBoundingClientRect`, sticky/overflow layout, `<dialog>`/Popover top-layer stacking, `IntersectionObserver`/`ResizeObserver`, `:has()`, `ViewTransition`, focus order, or DOMPurify HTML sanitization inside `happy-dom` or `jsdom` instead of a real browser. *Verify:* check test runner environment config (`Vitest Browser Mode` / `Playwright`).
 4. **Derived-State `useEffect` Cascades and Missing Cleanups:** Mirroring props or computable state into `useState` via `useEffect`, omitting cleanup functions for event listeners/observers/WebSockets (breaking StrictMode and `<Activity mode="hidden">`), or passing unstable object/function literals into effect dependencies causing fetch loops. *Verify:* trace effect triggers and teardown paths.
 5. **Broken Keyboard Access and Modal Focus/Inert Traps:** Binding `onClick` to `<div>`/`<span>` without semantic `<button>` or keyboard activation, trapping Tab focus, failing to restore focus to the triggering control on modal/popover close, or leaving `document.body` `inert`/scroll-locked after closing nested dialogs (Radix `#1241` failure class). *Verify:* inspect dialog/popover lifecycle and keyboard journey tests.
@@ -16,11 +16,12 @@ Falsifiable React 19, CSS layout, accessibility, browser-test, and bundle defect
 10. **Client Bundle Leakage and Unshaken Barrels:** Importing server-only modules, entire icon/utility barrels, or heavy chart/locale bundles into initial client chunks without code-splitting, blowing brotli byte budgets or leaking server code. *Verify:* check `size-limit` brotli output and client import graphs.
 11. **Detached-DOM SPA Memory Leaks:** Retaining references to unmounted DOM nodes, unremoved `window`/`document` listeners, or open `ResizeObserver`/`MutationObserver` instances across client-side route transitions. *Verify:* trace teardown hooks and `memlab` 3-snapshot retainers.
 12. **Worst-Case Content and Unicode Grapheme Breakage:** Flex/grid items missing `min-w-0` / `overflow-wrap: anywhere` overflowing on long unbroken URLs/CJK strings, or truncating user names/labels via UTF-16 `.slice()`/`.length` instead of `Intl.Segmenter` (corrupting emoji or combining accents). *Verify:* inspect string truncation helpers and container CSS.
+13. **Pre-Hydration First-Click Drops and Async RSC Hydration Drift:** SSR-rendered interactive controls that silently drop a user's first click right after initial HTML paint before client hydration attaches handlers, or async React Server Components (`Next.js 16.5+`) that pass dev/unit mocks while mismatching or stalling hydration on production builds. *Verify:* run production-build Playwright E2E clicking immediately after SSR paint and listening for `pageerror` / hydration console errors.
 
 ## 2. High-Signal Audit Triggers
 
 - **Any diff touching modals, forms, navigation, focus, themes, or ARIA:** Spawn a fresh review slice loading [a11y-rendering.md](a11y-rendering.md).
-- **Any diff touching TypeScript configs, shared packages, or Node build scripts:** Load `stack-typescript`'s `references/review-footguns.md` if installed.
+- **Any diff touching TypeScript configs, shared packages, or Node build scripts:** Load `stack-typescript`'s `references/review-footguns.md` if installed; otherwise audit strict `tsconfig`, export conditions, and async/lint exit-code guards directly.
 
 ## 3. Valid Patterns — Do NOT Flag
 

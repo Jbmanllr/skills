@@ -1,6 +1,6 @@
 ---
 name: stack-python
-description: "Python 3.13-3.14 free-threaded specialist for uv, Ruff, ty/Pyrefly/mypy, tach, asyncio/AnyIO cancellation, SQLAlchemy/Django migrations, Hypothesis, and mutmut. Use when working in Python repositories."
+description: "Python 3.12-3.15 free-threaded specialist for uv, Ruff, ty/Pyrefly/mypy, tach, asyncio/AnyIO cancellation, SQLAlchemy/Django migrations, Hypothesis, and mutmut. Use when working in Python repositories."
 license: MIT
 compatibility: "Targets Python 3.12-3.15 (including PEP 779 free-threaded 3.13t/3.14t/3.15t); V0 tools are optional and invoked only when configured in pyproject.toml or CI."
 metadata:

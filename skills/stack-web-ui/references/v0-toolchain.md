@@ -9,6 +9,7 @@ Clean OSI-permissive static React/JSX/a11y checks, real-browser component and E2
 | **`eslint-plugin-react-hooks` + React Compiler** (`MIT`) | Rules of Hooks, stale closures, impure render mutation, and React Compiler memoization diagnostics. | Enforce as blocking errors in CI; never suppress Compiler purity errors globally — bisect regressions with tracked `"use no memo"` tickets only. |
 | **`oxlint` (`jsx-a11y` + React rules)** (`MIT`, `v1.97+`) | Native Rust JSX accessibility and React correctness checks (`oxlint --deny-warnings`). | Static JSX AST rules catch missing `alt`, `<div onClick>`, and invalid ARIA props in milliseconds, but remain blind to CSS contrast, runtime ARIA, and layout. |
 | **`eslint-plugin-jsx-a11y`** (`MIT`, `v6.10+`) | ESLint JSX accessibility rules when already running ESLint flat config. | Configure the `components` mapping for custom design-system wrappers (`Button`, `Input`, `Link`) or custom elements silently escape static checks. |
+| **`eslint-plugin-testing-library` + `eslint-plugin-jest-dom`** (`MIT`) | Testing Library async query discipline and semantic DOM matchers in ESLint. | Enforce `findBy*`/role queries, ban redundant manual `act()` wrappers around RTL calls, and prefer explicit DOM matchers (`toBeVisible`, `toHaveAccessibleName`) over raw DOM node checks. |
 
 ### Hard Exclusion: `millionco/react-doctor`
 
@@ -29,7 +30,7 @@ Do **not** invoke or vendor `millionco/react-doctor`. Its license is a non-OSI `
 ## 4. Bundle Byte Budgets and Runtime Performance (`V0` vs `V1`)
 
 - **`size-limit` (`14.3+`, `MIT`) — `V0` Blocking on Brotli Bytes ONLY:**
-  - Gate PR CI strictly on compressed **brotli bytes** (`@size-limit/file`, `@size-limit/esbuild`, `@size-limit/webpack`) with pinned Node, lockfile, and bundler entrypoints.
+  - Gate PR CI strictly on compressed **brotli bytes** (`@size-limit/file`, `@size-limit/esbuild`, `@size-limit/webpack`) with pinned Node, lockfile, bundler entrypoints, and explicit build feature-flag env vars (preventing developer `.env.local` toggles from skewing local vs CI budgets).
   - **REJECT `@size-limit/time` as a blocking `V0` gate:** its headless-Chrome execution-time plugin suffers severe shared-CI variance.
   - Diagnose budget overruns with `webpack-bundle-analyzer` or `rollup-plugin-visualizer` (`MIT`).
 - **`Lighthouse CI` (`@lhci/cli` `v0.16+`, `Apache-2.0`) — Strict `V0` vs `V1` Split:**

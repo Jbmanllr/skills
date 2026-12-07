@@ -32,7 +32,7 @@ Raw `EXPLAIN` text and wall-clock execution milliseconds flake in CI because of 
 ## 3. Counted-Work SQL Gates (Deterministic N+1 Prevention)
 
 - **Measure exact query counts, never wall-clock latency:** Assert exact SQL query counts (`V0`) over a seeded fixture containing **`>= 3` parent records** (each with multiple children) so `1 + N` loops visibly exceed the fixed ceiling (`<= k` queries regardless of `N`).
-- **Implementation hooks and driver counter self-test:** Instrument via the database driver's query event hook (`pg` client wrapper, SQLAlchemy `before_cursor_execute`, Django `assertNumQueries`, Prisma query event, or OTel `db.query` spans fingerprinted via `libpg_query`). Guard query counters with a **`+1` fault self-test** verifying a real query increments the count — driver upgrades (such as `postgres` v4 moving wire reads to `onread`) can silently zero naive instrumentation hooks.
+- **Implementation hooks and driver counter self-test:** Instrument via the database driver's query event hook (`pg` client wrapper, SQLAlchemy `before_cursor_execute`, Django `assertNumQueries`, Prisma query event, or OTel `db.query` spans fingerprinted via `libpg_query`). Guard query counters with a **`+1` fault self-test** verifying a real query increments the count — driver upgrades or client-wrapper changes can silently zero naive instrumentation hooks.
 - **Anti-masking guard:** Assert exact response payload equivalence alongside query count so an accidental `JOIN` Cartesian row multiplication is caught immediately. For cross-service register ceilings and `+1` fault probes, load `harness-gating`'s `references/counted-work-and-load.md` if installed; otherwise enforce fixed per-endpoint query ceilings with a seeded `+1` counter self-test directly.
 
 ## 4. Concurrency, TLS Verification, Outbox, and RLS Verification
@@ -47,7 +47,7 @@ Raw `EXPLAIN` text and wall-clock execution milliseconds flake in CI because of 
 
 ## 5. Backup and Restore Reality
 
-- **`pg_verifybackup` is not a restore test:** `pg_verifybackup` validates backup manifest file checksums **only** — it never proves WAL replay completeness, role/extension compatibility, or application query readiness.
+- **`pg_verifybackup` is not a restore test:** `pg_verifybackup` verifies backup manifest file checksums and can check required WAL presence and parseability (via `pg_waldump`), but it still **never proves** full WAL replay, role/extension compatibility, or application query readiness.
 - **Application-level restore drill:** Periodically restore a real physical/logical backup into an isolated Postgres instance, run schema/row-count integrity checks plus read-only application smoke queries, and record RTO/RPO measurements (for full launch/DR sign-off, load `ops-readiness`'s `references/iac-rollback-and-restore.md` if installed; otherwise record RTO/RPO and verify schema, row counts, and read-only smoke queries after restore).
 
 ## 6. Real SQLite-in-Production, Data Pipelines, and Streaming

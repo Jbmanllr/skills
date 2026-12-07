@@ -37,9 +37,9 @@ Use this reference inside a fresh-context review slice (`evidence-review`). Repo
 11. **`t.FailNow()` / `testify/require` Called Inside Child Goroutines:**
     - *Failure mode:* Calling `t.FailNow()`, `t.Fatal()`, or `require.*` inside a spawned goroutine calls `runtime.Goexit()` on the child goroutine instead of failing cleanly (`go vet testinggoroutine` catches direct calls but misses helper wrappers).
     - *Check:* Require `t.Error` + synchronization or returning errors over a channel to the test goroutine.
-12. **`synctest.Wait()` Misused to Advance Fake Time:**
-    - *Failure mode:* Calling `synctest.Wait()` expecting the fake clock to advance deadlocks or evaluates pre-deadline state because `Wait()` only waits for durable blocking.
-    - *Check:* Require Go `1.27+` `synctest.Sleep(d)` (which combines `time.Sleep(d)` + `synctest.Wait()` atomically), or on Go `1.25`--`1.26` require `time.Sleep(d)` followed by `synctest.Wait()`.
+12. **`synctest.Wait()` Misused to Advance Fake Time (and Bubble `t.*` Panics):**
+    - *Failure mode:* Calling `synctest.Wait()` expecting the fake clock to advance deadlocks or evaluates pre-deadline state because `Wait()` only waits for durable blocking; calling `t.Parallel()`, `t.Deadline()`, or bubble-escaping subtests inside a `synctest.Test` bubble panics.
+    - *Check:* Require Go `1.27+` `synctest.Sleep(d)` (which sequentially calls `time.Sleep(d)` followed by `synctest.Wait()` — not an atomic primitive), or on Go `1.25`--`1.26` require `time.Sleep(d)` followed by `synctest.Wait()`, and keep `synctest.Test` inside leaf tests/subtests without `t.Parallel`/`t.Deadline` inside the bubble.
 13. **Deferred Cleanup Inside Loops & Ignored Write-Path `Close()` Errors:**
     - *Failure mode:* `defer f.Close()` inside a loop holds all descriptors open until function exit; ignoring `f.Close()` error on writable files/compressors drops buffered flush failures silently.
     - *Check:* Extract per-iteration helper or close explicitly, and check `Close()` error on write handles.

@@ -13,7 +13,7 @@ Clean OSI-permissive static React/JSX/a11y checks, real-browser component and E2
 
 ### Hard Exclusion: `millionco/react-doctor`
 
-Do **not** invoke or vendor `millionco/react-doctor`. Its license is a non-OSI `Modified-MIT` variant that prohibits AI/ML evaluation data usage, and its default workflow relies on unpinned remote download-and-execute prompt fetches. Replace it entirely with `eslint-plugin-react-hooks`, React Compiler diagnostics, and `oxlint` (`MIT`).
+Do **not** invoke or vendor `millionco/react-doctor`. Its license is a non-OSI `Modified-MIT` variant restricting AI training and large-scale commercial use, and its default workflow relies on unpinned remote download-and-execute prompt fetches. Replace it entirely with `eslint-plugin-react-hooks`, React Compiler diagnostics, and `oxlint` (`MIT`).
 
 ## 2. Real-Browser Component, Story, and E2E Runners (2026 Retirements)
 

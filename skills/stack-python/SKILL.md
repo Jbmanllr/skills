@@ -2,7 +2,7 @@
 name: stack-python
 description: "Python 3.12-3.15 free-threaded specialist for uv, Ruff, ty/Pyrefly/mypy, tach, asyncio/AnyIO cancellation, SQLAlchemy/Django migrations, Hypothesis, and mutmut. Use when working in Python repositories."
 license: MIT
-compatibility: "Targets Python 3.12-3.15 (including PEP 779 free-threaded 3.13t/3.14t/3.15t); V0 tools are optional and invoked only when configured in pyproject.toml or CI."
+compatibility: "Targets Python 3.12-3.15 (including free-threaded builds: PEP 703 experimental 3.13t and PEP 779 supported 3.14t/3.15t); V0 tools are optional and invoked only when configured in pyproject.toml or CI."
 metadata:
   internal: "true"
   layer: "stack"
@@ -12,7 +12,7 @@ metadata:
 
 # Python Engineering & Verification Pack
 
-Slow-changing soundness, deterministic `V0` toolchain, review, and verification invariants for Python 3.12-3.15 repositories, including PEP 779 free-threaded (`3.13t`/`3.14t`/`3.15t`) builds.
+Slow-changing soundness, deterministic `V0` toolchain, review, and verification invariants for Python 3.12-3.15 repositories, including free-threaded builds (PEP 703 experimental `3.13t`; PEP 779 supported `3.14t`/`3.15t`).
 
 ## 1. Context & 4-Level Precedence Ladder
 

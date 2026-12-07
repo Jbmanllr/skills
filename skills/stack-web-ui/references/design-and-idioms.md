@@ -34,6 +34,6 @@ Keep fast-moving framework routing, caching, and design-system APIs out of this 
 | :--- | :--- | :--- |
 | **Next.js (`16.5+`)** | `node_modules/next/dist/docs/` or project `.agents/skills/` (`vercel/next.js`) | `'use server'` authz, real-browser testing, WCAG 2.2, `size-limit` |
 | **SolidJS (`2.0`)** | `node_modules/solid-js` embedded skills (`solidjs/solid`) | CSS layout, WCAG/a11y, Playwright/Vitest Browser Mode, byte budgets |
-| **shadcn/ui** | Project `.agents/skills/` (`shadcn-ui/ui`, run CLI neutrally) | Focus return, `inert` body guards, `axe-core` + keyboard journeys |
+| **shadcn/ui** | Project `.agents/skills/` (`shadcn-ui/ui`, run CLI neutrally) | Focus return, `body` `pointer-events`/`inert` cleanup, `axe-core` + keyboard journeys |
 | **Vue / Nuxt / Angular / SvelteKit** | Official 1st-party skills (`vuejs-ai/skills`, `angular/skills`) | Browser rendering, CSS logical layout, WCAG 2.2, VRT, byte/CLS gates |
 | **TypeScript / Node build** | `stack-typescript`'s `references/v0-toolchain.md` and its `references/design-and-idioms.md` if installed; otherwise inspect `tsconfig.json` and `package.json` scripts | Browser runtime, React 19, CSS, WCAG, and frontend perf |

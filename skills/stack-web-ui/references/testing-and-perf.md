@@ -14,7 +14,7 @@ Apply all five guards when configuring `Vitest 5.1+` Browser Mode so suites stay
 2. **Pin desktop viewport, locale, and timezone:** Explicitly set viewport to `1024x768` (default browser-mode viewport is mobile `414x896`), locale to `en-US`, and timezone to `UTC` (testing responsive mobile breakpoints intentionally in dedicated cases; note WebKit and Firefox diverge from Chromium on `:focus-visible` heuristics).
 3. **Use realistic poll windows instead of sleeps:** Set `expect.poll` timeout to `>= 5 s` for real browser layout/async settling rather than arbitrary `setTimeout` waits.
 4. **Reset persistent overlays and verify readback across `--repeats`:** Explicitly clear persistent toasts, portal containers, `localStorage`, and caches in `afterEach` (`browserStateReset`), followed by a post-reset readback assertion so `--repeats` flake checks never fail on stale UI state.
-5. **Pin Chromium and detect async leaks:** Pin the exact Chromium browser revision across local worktrees and CI, and enable `detectAsyncLeaks` to catch unclosed handles causing teardown hangs.
+5. **Pin Chromium and diagnose async leaks on demand:** Pin the exact Chromium browser revision across local worktrees and CI, and use `detectAsyncLeaks` as an opt-in diagnostic option (for teardown hangs or dedicated CI leak checks rather than unconditionally on every fast local run, as handle tracking carries overhead) to catch unclosed handles.
 
 ## 3. React 19 Testing, Pre-Hydration, and Server Function Authz
 
@@ -29,7 +29,7 @@ Apply all five guards when configuring `Vitest 5.1+` Browser Mode so suites stay
 
 ## 4. Playwright (`v1.65+`), Lightpanda Smoke Pointer, Storybook 11, and VRT
 
-- **Fast non-visual smoke tier (`Lightpanda 1.0.7`):** Delegate eligible non-visual DOM/auth/CRUD `*.smoke.spec.ts` routing, the external-binary AGPL-3.0 guard, and the 11 Chromium-only exclusions to `harness-gating`'s `references/real-browser-harnesses.md` if installed; otherwise execute all smoke and E2E suites on pinned Playwright/Chromium.
+- **Optional fast non-visual smoke pilot (`Lightpanda 1.0.7`):** Treat Lightpanda strictly as a measured optional pilot for eligible non-visual DOM/auth/CRUD `*.smoke.spec.ts` checks — subject to open experimental Playwright/CDP constraints (`lightpanda-io/browser#3076`) — while keeping pinned Playwright/Chromium as the mandatory full baseline. Delegate eligibility routing, the external-binary AGPL-3.0 guard, and the 10 Chromium-mandatory exclusions to `harness-gating`'s `references/real-browser-harnesses.md` if installed; otherwise execute all smoke and E2E suites on pinned Playwright/Chromium.
 - **Component & story execution:**
   - Use **`@storybook/addon-vitest`** (`composeStories` inside Vitest Browser Mode) — never archived `storybookjs/test-runner`.
   - In Playwright, mount stories via **`mount('story-id')`** against your own dev server — never removed/unpublished `@playwright/experimental-ct-*`.
@@ -45,5 +45,6 @@ Apply all five guards when configuring `Vitest 5.1+` Browser Mode so suites stay
 ## 5. Deterministic Frontend Performance and Memory Gates
 
 - **`V0` Blocking — Brotli Bundle Bytes (`size-limit`):** Gate PRs strictly on compressed brotli bytes (`size-limit` with `@size-limit/file` / `/esbuild` / `/webpack`), pinning build feature-flag env vars inside the `size-limit` script so `.env.local` flags cannot skew budgets. **Never block PRs on `@size-limit/time`.**
-- **`V0` Blocking — Cumulative Layout Shift (`CLS`):** Attach a Playwright `PerformanceObserver` for `layout-shift` entries (`!entry.hadRecentInput`) on key journeys and assert `CLS <= 0.1` alongside explicit media `width`/`height`/`aspect-ratio`.
-- **`V1` Advisory — Lighthouse CI & `memlab`:** Keep LHCI throttled LCP/TBT/INP strictly advisory (`2.2-3.1 s` CI variance); run `Meta memlab` 3-snapshot (`baseline -> target -> revert`) checks on scheduled/release pipelines to catch detached DOM leaks.
+- **`V0` Blocking — Deterministic Re-Render Count Checks:** Guard memoized or expensive subtrees (large tables, editors, virtualized lists) in Vitest Browser Mode with a `<React.Profiler onRender={...}>` commit counter (or render counter). Reset the counter once initial mount settles, trigger an unrelated parent state or prop change, and assert `0` redundant child renders/commits (delta-`0` assertions stay stable even under `StrictMode`, unlike brittle exact initial-mount counts).
+- **`V0` Blocking — Cumulative Layout Shift (`CLS`) vs. Headless FPS Ban:** Attach a Playwright `PerformanceObserver` for `layout-shift` entries (`!entry.hadRecentInput`) on key journeys and gate **`CLS <= 0.1`** in `V0` alongside explicit media `width`/`height`/`aspect-ratio`. **Never gate PRs on raw headless CI FPS** (virtualized CI runners lack deterministic hardware GPU frame pacing) — track **`INP` / `LoAF > 50 ms`** in `V1`, and measure true 60/120 Hz animation FPS on real GPU/hardware devices.
+- **`V1` Advisory — `INP`/`LoAF`, Lighthouse CI, and `memlab`:** Track `INP` / Long Animation Frames (`LoAF > 50 ms`) and LHCI throttled LCP/TBT/INP strictly as `V1` advisory telemetry (`2.2-3.1 s` CI variance); run `Meta memlab` 3-snapshot (`baseline -> target -> revert`) checks on scheduled/release pipelines to catch detached DOM leaks.

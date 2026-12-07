@@ -19,12 +19,13 @@ Verification patterns for `spec-tdd`, `harness-gating`, and `proof-pruning` in G
 ## 2. Deterministic Time, HTTP & Stdlib Conformance Testing
 
 - **Bubble Time Instead of Real `time.Sleep` (`testing/synctest`, Go `1.25`--`1.27`):** Wrap retries, backoff, debounce, timeouts, and ticker logic inside `synctest.Test(t, func(t *testing.T) { ... })` (GA in Go `1.25`, enhanced in `1.27`) so time-dependent tests run in microseconds with zero wall-clock flake.
+  - **Bubble panic rules:** Inside a `synctest.Test` bubble, calling `t.Parallel()` or `t.Deadline()` on the bubble `*testing.T` panics, and calling `t.Run` inside a bubble is restricted / panics when subtests violate bubble isolation rules (e.g., `t.Run` inside a bubble cannot escape bubble constraints or call `t.Parallel()`). Keep `synctest.Test` inside each leaf test or `t.Run` subtest rather than nesting `t.Parallel`/`t.Deadline`/subtests inside the bubble.
 - **CRITICAL TRAP -- `synctest.Wait()` Does NOT Advance Fake Time:**
   - `synctest.Wait()` blocks only until every goroutine in the bubble is *durably blocked* (e.g., on channel ops, timers, or bubble-internal sync).
-  - Advance fake time explicitly: in Go `1.27+`, **`synctest.Sleep(d)` combines `time.Sleep(d)` + `synctest.Wait()` atomically**; in Go `1.25`--`1.26`, call `time.Sleep(d)` followed by `synctest.Wait()` before asserting post-deadline behavior.
+  - Advance fake time explicitly: in Go `1.27+`, `synctest.Sleep(d)` is a convenience helper that sequentially calls `time.Sleep(d)` followed by `synctest.Wait()` (not an atomic primitive); in Go `1.25`--`1.26`, call `time.Sleep(d)` followed by `synctest.Wait()` before asserting post-deadline behavior.
 - **`httptest` Lifecycle & Transport Boundary Caveats:**
   - Real OS sockets sit outside a synctest bubble and are not durably blocking. Isolate in-bubble HTTP tests with Go `1.27`'s in-memory **`httptest.NewTestServer`** or `net.Pipe()`.
-  - Always pair `httptest.NewServer` / `httptest.NewTLSServer` with `defer srv.Close()` (or `t.Cleanup(srv.Close)` when subtests call `t.Parallel()` so the listener outlives the parent function until parallel subtests complete). Remember in-memory `httptest.NewTestServer` and `httptest.NewRecorder` do **not** exercise TLS handshakes or real TCP socket timeouts -- verify TLS/timeout contracts against a real loopback listener.
+  - Always pair `httptest.NewServer` / `httptest.NewTLSServer` with `defer srv.Close()` (or `t.Cleanup(srv.Close)` when subtests call `t.Parallel()` so the listener outlives the parent function until parallel subtests complete). Remember `httptest.NewTestServer` can exercise TLS in memory (via its TLS config/client), whereas in-memory pipes (`httptest.NewTestServer` / `net.Pipe()`, and `httptest.NewRecorder` which bypasses HTTP transport) do **not** exercise real kernel TCP socket timeouts, buffers, or OS socket lifecycle -- verify real TCP socket behavior against a real loopback listener.
 - **Stdlib Conformance & Integration Binary Coverage:**
   - Verify custom `io.Reader` / streaming code with **`testing/iotest`** (`OneByteReader`, `HalfReader`, `DataErrReader`, `TestReader`), custom filesystems with **`testing/fstest.TestFS`**, and custom `slog.Handler` implementations with **`testing/slogtest.Run`**.
   - Measure real black-box/E2E binary coverage via `go build -cover`, collecting profiles under `GOCOVERDIR` and merging/reporting with `go tool covdata`.
@@ -33,7 +34,7 @@ Verification patterns for `spec-tdd`, `harness-gating`, and `proof-pruning` in G
 
 Use **`go.uber.org/goleak`** and Go `1.27`'s **`goroutineleak`** profile as **complementary** checks (not replacements for each other):
 - **Go `1.27+` `goroutineleak` Profile (`runtime/pprof` -- Near-`0%` FP Unreachable Proofs & Prod Diagnostics):** Uses the Go GC reachability graph to prove mathematically that blocked goroutines can never be unblocked again (safe even in production `pprof`). **Blind spot:** GC reachability **misses leaked goroutines that still hold live references** (e.g., unstopped `time.Ticker` loops, background pollers, or goroutines waiting on package-global channels).
-- **`go.uber.org/goleak` (Deterministic Test-Exit Assertions):** Enforce `goleak.VerifyTestMain(m)` in `TestMain` or `defer goleak.VerifyNone(t)` on concurrency-heavy packages to catch *all* lingering goroutines at test exit, including live-referenced tickers and pollers that `goroutineleak` cannot flag.
+- **`go.uber.org/goleak` (Deterministic Test-Exit Assertions):** Enforce `goleak.VerifyTestMain(m)` in `TestMain` or `defer goleak.VerifyNone(t)` on concurrency-heavy packages to catch *all* lingering goroutines at test exit, including live-referenced tickers and pollers that `goroutineleak` cannot flag. **`t.Parallel()` caveat:** `defer goleak.VerifyNone(t)` cannot reliably attribute leaks per test when tests run under `t.Parallel()` — prefer `goleak.VerifyTestMain(m)` for parallel test packages.
 
 ## 4. Native Fuzzing (`testing.F`) & Property-Based Testing (`rapid`)
 
@@ -46,7 +47,7 @@ Use **`go.uber.org/goleak`** and Go `1.27`'s **`goroutineleak`** profile as **co
 
 ## 5. Diff-Scoped Mutation Testing (`gremlins`)
 
-- Run **`gremlins unleash --diff <base-ref>`** (`Apache-2.0`) scoped to changed packages to audit test oracle strength against surviving boundary/branch mutants (ensure CI checks out full git history with `fetch-depth: 0` so `<base-ref>` resolves; pair with `proof-pruning`'s `references/diff-mutation-audit.md` if installed; otherwise inspect every surviving mutant on changed lines and add a concrete failing assertion).
+- Run **`gremlins unleash --diff <base-ref>`** (`Apache-2.0`) scoped to changed packages to audit test oracle strength against surviving boundary/branch mutants (ensure CI checks out full git history with `fetch-depth: 0` so `<base-ref>` resolves, and pass `--fail-on` — plus configured threshold flags such as `--threshold-efficacy` / `--threshold-mcover` as needed — because `gremlins unleash --diff` otherwise exits `0` without failing CI; pair with `proof-pruning`'s `references/diff-mutation-audit.md` if installed; otherwise inspect every surviving mutant on changed lines and add a concrete failing assertion).
 - Confirm generated mutant counts are non-zero before treating a run as clean; keep diff-scoped because Go recompiles per mutated package.
 - **Do NOT install `zimmski/go-mutesting`** (unmaintained since 2021; use `gremlins` or maintained `avito-tech/go-mutesting` only if already present).
 
@@ -54,7 +55,7 @@ Use **`go.uber.org/goleak`** and Go `1.27`'s **`goroutineleak`** profile as **co
 
 - **`testing.AllocsPerRun` (`V0` Exact Allocation Gate):**
   - Gate `0 allocs/op` (or exact allocation caps) on hot parsers, codecs, and middleware with `allocs := testing.AllocsPerRun(100, fn)`.
-  - Run under **`GOMAXPROCS=1`** and **NEVER inside `t.Parallel()`** -- Go `1.25+` explicitly panics if `AllocsPerRun` executes during a parallel test to prevent cross-test heap contamination.
+  - `testing.AllocsPerRun` sets `GOMAXPROCS=1` internally during measurement and must **NEVER run inside `t.Parallel()`** -- Go `1.25+` explicitly panics if `AllocsPerRun` executes during a parallel test to prevent cross-test heap contamination.
 - **`b.Loop()` Benchmarks (Go `1.25`--`1.26+`):**
   - Prefer `for b.Loop() { ... }` over manual `for range b.N` loops: automatically excludes setup/teardown from timing and prevents dead-code elimination without package-global sink hacks. *(Note: Go `1.24`'s initial `b.Loop()` inlining limitation was fixed in Go `1.25`/`1.26`.)*
 - **Statistical Comparison (`benchstat`, `V1`):**

@@ -1,6 +1,6 @@
 # Python Design & Idioms (L4 Invariants)
 
-Slow-changing Python 3.12-3.15 design contracts for type soundness, structured concurrency, PEP 779 free-threaded safety, module boundaries, and ORM persistence.
+Slow-changing Python 3.12-3.15 design contracts for type soundness, structured concurrency, free-threaded (PEP 703 / PEP 779) safety, module boundaries, and ORM persistence.
 
 ## 1. Type-Enforced Domain Invariants
 
@@ -26,7 +26,7 @@ Slow-changing Python 3.12-3.15 design contracts for type soundness, structured c
 - **Keep the event loop non-blocking:** Offload blocking file I/O, synchronous DB/HTTP clients, compression, and CPU-bound parsing via `asyncio.to_thread()` / `anyio.to_thread.run_sync()` (or process pools / free-threaded workers when CPU-bound).
 - **Per-task state:** Store request/trace context in `contextvars.ContextVar` (never thread-locals or module globals) so concurrent coroutines never bleed state across `await` boundaries.
 
-## 4. PEP 779 Free-Threaded Python (`3.13t` / `3.14t` / `3.15t` No-GIL)
+## 4. Free-Threaded Python (PEP 703 `3.13t` Experimental; PEP 779 `3.14t`+ Supported)
 
 When targeting or supporting free-threaded CPython builds (`sys._is_gil_enabled() is False`):
 

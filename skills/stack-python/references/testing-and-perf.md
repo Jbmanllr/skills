@@ -9,7 +9,7 @@ Verification patterns for `spec-tdd`, `harness-gating`, and `proof-pruning` in P
 - **Native `subtests` & TOML Config (`pytest >= 9.0`):** Use the built-in `subtests` fixture and native `[tool.pytest]` TOML tables shipped in `pytest 9.0.0` without adding legacy `pytest-subtests` plugins. Note Python `3.15`'s `assertWarns` propagates unmatched warnings instead of suppressing them silently.
 - **Runtime Skips, Windows Parity, Wheel Smoke, and Adapter Matrix:**
   - Decorator scans (`@pytest.mark.skip*`) miss runtime `pytest.skip()` calls inside test bodies — audit skip floors via `harness-gating`'s `scripts/floor-guard.mjs` if installed; otherwise inspect and fail CI on unexplained runtime `pytest.skip()` additions.
-  - Track Windows `CTRL_C_EVENT` signal parity explicitly when gating POSIX signal tests, and smoke-test built wheels in an isolated `sys.executable` subprocess with explicit `PYTHONPATH`.
+  - Track Windows signal parity explicitly when gating POSIX signal tests: `GenerateConsoleCtrlEvent` with `CTRL_C_EVENT` cannot target a specific process group, so use `CTRL_BREAK_EVENT` paired with `CREATE_NEW_PROCESS_GROUP` for targeted Windows subprocess-group termination. Smoke-test built wheels in an isolated `sys.executable` subprocess with explicit `PYTHONPATH`.
   - Exercise every workspace member and optional-extra AI/framework adapter in CI (using offline deterministic test engines/cassettes in PR CI and isolating live-credential suites).
 - **Stage 1 failed-first resume:** For failed-first resume (`pytest --lf --lfnf=none -x`) and adaptive execution, load `harness-gating`'s `references/adaptive-execution-and-resume.md` if installed; otherwise confirm a non-empty failure cache before running failed-first reruns.
 
@@ -30,7 +30,7 @@ Verification patterns for `spec-tdd`, `harness-gating`, and `proof-pruning` in P
 
 ## 3. Test Doubles, Mocking, and Clock Hygiene (`TID251`, `unittest.mock`, `time-machine`)
 
-- **Default to Real Boundaries and `Protocol`/DI Fakes:** Prefer real in-process boundaries and narrow `Protocol`/DI fakes over patching; enforce repo-wide bans on `unittest.mock` and monkeypatching via Ruff `TID251` (`banned-api`) when configured.
+- **Default to Real Boundaries and `Protocol`/DI Fakes:** Prefer real in-process boundaries and narrow `Protocol`/DI fakes over patching; enforce repo-wide bans on `unittest.mock` and monkeypatching via Ruff `TID251` only when `[tool.ruff.lint.flake8-tidy-imports.banned-api]` is explicitly configured (enabling Ruff's `TID` rule family alone defines zero banned APIs by default; apply `autospec=True` / `spec_set=True` below wherever mocking is permitted).
 - **Only Where `unittest.mock` Is Permitted:**
   - **Patch at the lookup site, never the definition site:** When `app/service.py` executes `from app.clock import now`, patch `"app.service.now"` — patching `"app.clock.now"` leaves `service.now` bound to the original function.
   - **Require `autospec=True` / `spec_set=True`:** Use `patch("consumer.dep", autospec=True)` or `create_autospec(..., spec_set=True)`. Note that `Mock(unsafe=False)` (default) blocks **only** `assert*`/`assret*`/`asert*`/`aseert*`/`assrt*` prefix typos, whereas `autospec=True`/`spec_set=True` catches **all other attribute typos and callable signature drift**. On free-threaded Python `3.14t` (no-GIL), avoid sharing or creating `autospec` mocks concurrently across threads (known race hazard).
@@ -40,7 +40,7 @@ Verification patterns for `spec-tdd`, `harness-gating`, and `proof-pruning` in P
 
 - **Process-level isolation (`pytest-xdist`):** Isolate per-worker databases, ports, temp directories, and spawned daemons via `worker_id`, and group shared-resource specs with `--dist=loadscope` or `--dist=loadgroup` (`pytest-xdist` runs separate OS worker processes, distinct from thread-level `pytest-run-parallel`).
 - **Order randomization and hang timeouts:** Keep **`pytest-randomly`** enabled in CI (ban `-p no:randomly` workarounds that hide test-order coupling), and configure **`pytest-timeout`** strictly below the outer runner kill timeout so deadlocks emit stack traces.
-- **Thread-level no-GIL concurrency (`pytest-run-parallel`):** When supporting Python `3.13t` / `3.14t` / `3.15t` (free-threaded no-GIL), run `pytest --parallel-threads=auto` with **`pytest-run-parallel`** under a free-threaded interpreter build to surface unsynchronized module caches, lazy singleton races, and non-thread-safe C extensions. Mark intentionally non-thread-safe harness tests (e.g., global env-var monkeypatching) explicitly with `@pytest.mark.thread_unsafe` rather than disabling parallel runs repo-wide.
+- **Thread-level no-GIL concurrency (`pytest-run-parallel`):** When supporting free-threaded Python (PEP 703 experimental `3.13t`; PEP 779 supported `3.14t` / `3.15t`), run `pytest --parallel-threads=auto` with **`pytest-run-parallel`** under a free-threaded interpreter build to surface unsynchronized module caches, lazy singleton races, and non-thread-safe C extensions. Mark intentionally non-thread-safe harness tests (e.g., global env-var monkeypatching) explicitly with `@pytest.mark.thread_unsafe` rather than disabling parallel runs repo-wide.
 
 ## 5. Property-Based Testing (`Hypothesis`) & Fuzzing (`Schemathesis`, `Atheris`)
 
@@ -49,21 +49,21 @@ Verification patterns for `spec-tdd`, `harness-gating`, and `proof-pruning` in P
   - Promote every discovered failing counterexample to an explicit `@example(...)` decorator committed in test source while keeping the property active.
   - Avoid heavy `.filter(...)` chains that trigger `HealthCheck.filter_too_much`; construct valid inputs directly with composed strategies and `@st.composite`. Use `RuleBasedStateMachine` for stateful protocol invariants and register named CI profiles (`settings.register_profile(...)` / `--hypothesis-profile=ci`).
 - **`Schemathesis` & `Atheris`:**
-  - Point `Schemathesis` directly at the ASGI/WSGI app object (`schemathesis.openapi.from_asgi(...)` / `from_wsgi(...)`) for zero-socket spec-vs-runtime testing (5xx crashes, undocumented status codes, response schema drift, stateful OpenAPI link sequences). Pin `--hypothesis-seed` and `--max-examples` in CI, and isolate/roll back DB state between stateful scenarios.
+  - Point `Schemathesis` v4 directly at the ASGI/WSGI app via `schemathesis.openapi.from_asgi("/openapi.json", app)` / `schemathesis.openapi.from_wsgi("/openapi.json", app)` (schema `path` first, `app` second) for zero-socket spec-vs-runtime testing (5xx crashes, undocumented status codes, response schema drift, stateful OpenAPI link sequences). Pin `--seed` and `--max-examples` in the Schemathesis v4 CLI (`st run`), and isolate/roll back DB state between stateful scenarios.
   - Use **`Atheris`** for coverage-guided fuzzing across Python C-extension parsing and serialization boundaries.
 
 ## 6. Diff-Scoped Mutation Testing (`mutmut`)
 
-- Run `mutmut` (v3 function-hashed mutant schemata + POSIX `fork()`) scoped via `--paths-to-mutate=` to changed or high-risk modules when auditing oracle strength (pair with `proof-pruning`'s `references/diff-mutation-audit.md` if installed; otherwise filter equivalent/arid mutants and prove unique contract kills manually). Isolate/clean `mutmut` caches and quarantine spawned child processes so partial `--paths-to-mutate=` runs never corrupt mutant state.
+- Run `mutmut` (v3 function-hashed mutant schemata; POSIX `fork`/`forkserver` or `spawn`) scoped via `--paths-to-mutate=` to changed or high-risk modules when auditing oracle strength (pair with `proof-pruning`'s `references/diff-mutation-audit.md` if installed; otherwise filter equivalent/arid mutants and prove unique contract kills manually). Isolate/clean `mutmut` caches and quarantine child processes so partial `--paths-to-mutate=` runs never corrupt mutant state.
 - **CRITICAL CONFLICT — NEVER Combine `mutmut` with `pytest-testmon`:** `pytest-testmon` corrupts `mutmut`'s mutant execution and caching state. Disable testmon explicitly (`-p no:testmon` / clean `addopts`) whenever invoking `mutmut`.
-- **Platform note:** `mutmut` v3 relies on POSIX `fork()`, limiting native Windows execution; use `cosmic-ray` when Windows mutation execution is required.
+- **Platform note:** `mutmut 3.9.0+` supports native Windows execution via `process_isolation = "spawn"` (selected automatically on Windows, with higher per-mutant startup overhead than POSIX `fork`/`forkserver`); fall back to `cosmic-ray` only if pinned to `mutmut < 3.9.0` or needing distributed Windows runs.
 
 ## 7. Coverage (`sysmon`) & Counted-Work Performance (`pytest-memray`, SQL Counts)
 
-- **Python `coverage.py` `sysmon` (Do NOT Hardcode `core = "sysmon"`):**
-  - Do **not** hardcode `core = "sysmon"` in `[tool.coverage.run]`: in `coverage.py` (`7.18+`), `sysmon` (PEP 669) is **already the default** on Python `3.14+` for near-zero-overhead line and branch coverage.
-  - Hardcoding `core = "sysmon"` alongside `branch = true` raises `ConfigError` on Python `3.12`/`3.13` (where `sysmon` does not support branch coverage — let `coverage.py` stay on `ctrace` on `< 3.14`).
-  - Even on Python `3.14+`, `sysmon` breaks coverage plugins and dynamic contexts (including `pytest-testmon`), which require explicitly using `ctrace` when enabled.
+- **Python `coverage.py` `sysmon` (Omit `core` in `[tool.coverage.run]`):**
+  - **Omit `core` in `[tool.coverage.run]`:** `sysmon` (PEP 669) is already the default on Python `3.14+` (`coverage.py >= 7.9.1`) while `< 3.14` uses `ctrace` automatically (where `sysmon` does not support `branch = true`).
+  - Hardcoding `core = "sysmon"` alongside `branch = true` on Python `3.12`/`3.13` raised `ConfigError` only in `coverage.py` `7.11.1`–`7.11.2` before reverting to a `CoverageWarning` + automatic fallback to `ctrace` in `7.11.3` (confirmed in `7.18+`).
+  - Explicitly set `core = "ctrace"` only when enabling coverage plugins or dynamic contexts (such as `pytest-testmon`), which `sysmon` does not support even on Python `3.14+`.
 - **Deterministic Heap & SQL Gates (`V0` over Wall-Clock `V1`):**
   - **Memory bounds:** Use **`pytest-memray`** with `@pytest.mark.limit_memory("<budget>")` (and `--memray`) to fail PRs deterministically on heap spikes instead of noisy CI timing thresholds.
   - **SQL `1+N` bounds:** Gate critical endpoints with `Django assertNumQueries(N)` or SQLAlchemy `before_cursor_execute` event counters seeded with `>= 3` parent records (load `harness-gating`'s `references/counted-work-and-load.md` if installed; otherwise assert fixed query-count ceilings with a seeded `+1` counter self-test directly).

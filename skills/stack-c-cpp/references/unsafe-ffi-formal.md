@@ -38,10 +38,15 @@ Per `Winters P1863R1`, C++ ABI breaks corrupt memory silently without link error
      abi-baseline.xml build/libfoo.so
    rc=$?
    set -e
-   # 8-bit exit bitmask: 1=error, 2=usage, 4=ABI change, 8=ABIDIFF_ABI_INCOMPATIBLE_CHANGE (12=4|8)
+   # 8-bit exit bitmask: 1=error, 2=usage error, 4=ABIDIFF_ABI_CHANGE (requires review),
+   # 8=ABIDIFF_ABI_INCOMPATIBLE_CHANGE (commonly returned as 12 = 4 | 8)
    if (( (rc & 8) != 0 || (rc & 3) != 0 )); then exit 1; fi
+   if (( (rc & 4) != 0 )); then
+     echo "abidiff reported ABI changes (rc=$rc); require explicit ABI review/approval or verified .abignore suppression" >&2
+     exit 1
+   fi
    ```
-   - **Exit-bitmask gate (do NOT pass nonexistent `--fail-on-breaking-change`):** `abidiff` encodes status in an 8-bit bitmask (`1` error, `2` usage error, `4` compatible/any ABI change, `8` `ABIDIFF_ABI_INCOMPATIBLE_CHANGE`, `12` = `4 | 8`). Fail CI whenever `(rc & 8) != 0 || (rc & 3) != 0`.
+   - **Exit-bitmask gate (do NOT pass nonexistent `--fail-on-breaking-change` and NEVER auto-accept bit `4`):** `abidiff` encodes status in an 8-bit bitmask: bit `1` = error, bit `2` = usage error, bit `4` = `ABIDIFF_ABI_CHANGE` (ABI change requiring review/judgment), and bit `8` = `ABIDIFF_ABI_INCOMPATIBLE_CHANGE` (commonly returned as `12 = 4 | 8`). Fail CI automatically whenever `(rc & 8) != 0 || (rc & 3) != 0`, AND require explicit ABI review/approval (or a verified `.abignore` suppression) whenever `(rc & 4) != 0` — never silently pass unclassified bit-4 changes!
    - Use `--headers-dir1` / `--headers-dir2` to scope diffing to public headers and `--suppressions <.abignore>` for reviewed private-type changes. Verify the actually loaded `.so` path via `ldd` / `readelf -d` before blaming ABI layout vs search-path drift; retire both `abi-compliance-checker` and `abi-dumper` in favor of `libabigail` (`abidw` + `abidiff`).
 2. **Precompiled N-1 Consumer Smoke Test:** Keep a small consumer binary compiled against the previous release headers/library and run it directly against the new `.so` *without recompiling the consumer* -- catching subtle template/inline behavioral breaks that DWARF-only inspection can miss.
 
@@ -49,13 +54,16 @@ Per `Winters P1863R1`, C++ ABI breaks corrupt memory silently without link error
 
 ```bash
 set -euo pipefail
-frama-c -eva -wp -wp-rte -wp-smoke-tests -wp-prover alt-ergo,z3 \
-  src/module.c -then -report | tee frama-c.report
-# Fail CI on any non-zero exit (including 3) OR any unproved/timed-out goal in report
+# Capture output directly (or via -wp-report-json / -report-csv) without bare `| tee`
+# so frama-c's exit status is checked first (any rc != 0 fails, including 3 = unimplemented feature).
+frama-c -no-unicode -eva -wp -wp-rte -wp-smoke-tests -wp-prover alt-ergo,z3 \
+  src/module.c -then -report -report-csv frama-c.csv > frama-c.report 2>&1
+# Parse frama-c.report / frama-c.csv next: require Y > 0 proof obligations,
+# X == Y proved regular goals, 0 timeouts, and expected verdicts on all smoke-test obligations.
 ```
 - Combine **`Eva`** (abstract interpretation for runtime-error absence: OOB, signed overflow, div-by-zero, uninitialized reads) with **`WP`** (ACSL functional proofs). C only (not modern C++).
-- **MANDATORY SOUNDNESS GUARD 1 -- Exit `0` Does NOT Mean All Goals Proved (and Exit `3` = Unimplemented Feature):** Per the Frama-C Manual (§3.5), exit code `3` indicates an *unimplemented feature* (treat any non-zero exit code as a hard CI failure). More critically, **`frama-c -wp` exits `0` even when proof obligations remain unproved or timed out!** Always chain **`-then -report`** and parse the report output to enforce `Proved goals: X / Y` with `X == Y` and `0` timeouts.
-- **MANDATORY SOUNDNESS GUARD 2 -- Vacuity Smoke Check:** Enable `-wp-smoke-tests` (and verify a temporary `/*@ assert \false; */` is **rejected**). If `\false` proves, contradictory `requires` clauses or ACSL axioms made the entire specification vacuously true!
+- **MANDATORY SOUNDNESS GUARD 1 -- Check Exit Code First, Never Pipe Through Bare `tee`, and Enforce Non-Empty Goal Proof (`Y > 0`, `X == Y`, `0` Timeouts):** Never pipe `frama-c` through a bare `| tee frama-c.report` (which masks `frama-c`'s exit code without `pipefail` and enforces nothing). Capture output directly to a file (and/or export via `-report-csv` / `-wp-report-json`), check `frama-c`'s exit code first (`rc != 0` fails, including exit `3` = *unimplemented feature* per the Frama-C Manual §3.5), and then parse the report because **`frama-c -wp` exits `0` even when proof obligations remain unproved or timed out!** Enforce a **non-empty obligation manifest (`Y > 0`)**, `X == Y` proved regular goals, and `0` timeouts — blind `X == Y` checks pass vacuously on `0 / 0`!
+- **MANDATORY SOUNDNESS GUARD 2 -- Vacuity & Smoke-Test Verdict Check:** Enable `-wp-smoke-tests` (and confirm a temporary `/*@ assert \false; */` is **rejected**). Explicitly verify **smoke-test obligations** separately in the parsed report: smoke goals use inverted/reachability semantics (proving a smoke contradiction flags dead code or contradictory `requires` clauses/ACSL axioms), so every smoke-test obligation must match its expected verdict rather than being folded into a naive `X == Y` count.
 
 ## 5. Bounded Model Checking -- `CBMC` (`6.11.0`) & `ESBMC` (`v8.8`)
 

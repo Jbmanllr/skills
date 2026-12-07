@@ -13,7 +13,7 @@ Use this reference inside a fresh-context review slice (`evidence-review`). Repo
 3. **Blocking Calls Inside `async def` Event Loops:**
    - *Failure mode:* Calling synchronous HTTP clients (`requests`, sync `httpx`), blocking DB drivers, `time.sleep()`, large file I/O, or CPU loops directly inside `async def` freezes all concurrent coroutines on the loop.
    - *Check:* Require async drivers or explicit offloading via `asyncio.to_thread()` / `anyio.to_thread.run_sync()`.
-4. **PEP 779 Free-Threaded (`3.13t`/`3.14t`/`3.15t`) Data Races:**
+4. **Free-Threaded (PEP 703 `3.13t` Experimental / PEP 779 `3.14t`+ Supported) Data Races:**
    - *Failure mode:* Unsynchronized module-level mutable caches (`_CACHE[k] = ...`), lazy singleton checks (`if _client is None: _client = ...`), or shared mutable buffers that previously relied on the GIL race under free-threaded builds.
    - *Check:* When the repo targets `3.13t`/`3.14t`/`3.15t` (or advertises free-threaded support), require explicit `threading.Lock`, `contextvars.ContextVar`, or immutable state.
 5. **Alembic Autogenerate Rename Destruction & Broken Offline `--sql`:**
@@ -38,8 +38,8 @@ Use this reference inside a fresh-context review slice (`evidence-review`). Repo
     - *Failure mode:* Mixing naive `datetime.now()` / deprecated `datetime.utcnow()` with timezone-aware timestamps raises `TypeError` or shifts billing/expiry windows on DST; binary `float` introduces rounding drift in money calculations.
     - *Check:* Require `datetime.now(UTC)` (or injected aware clocks) and `decimal.Decimal` / integer minor units for monetary amounts.
 12. **Test-Diff Blind Spots (`ASGITransport`, Async Backends, Skips, and Mocking):**
-    - *Failure mode:* `httpx.ASGITransport(app=app)` skips FastAPI/Starlette lifespan startup/shutdown hooks; mixing `anyio_mode="auto"` with `asyncio_mode="auto"` or referencing removed `event_loop` fixtures in `pytest-asyncio >= 1.0` breaks async loop lifecycle; runtime `pytest.skip()` calls evade decorator-only skip audits and `-p no:randomly` hides order coupling; where `unittest.mock` is banned via Ruff `TID251`, introducing monkeypatching breaks doubles-first discipline, and where `unittest.mock` is permitted, provider-site `patch("provider.fn")` or missing `autospec=True` / `spec_set=True` lets renamed signatures pass green.
-    - *Check:* Flag unwrapped `ASGITransport` when the app depends on lifespan state, conflicting async auto-modes or single-backend cancellation tests, unexplained runtime `pytest.skip()` / `-p no:randomly`, `unittest.mock` violations of `TID251`, and (where mocking is allowed) provider-site patches or un-specced mocks on changing interfaces.
+    - *Failure mode:* `httpx.ASGITransport(app=app)` skips FastAPI/Starlette lifespan startup/shutdown hooks; mixing `anyio_mode="auto"` with `asyncio_mode="auto"` or referencing removed `event_loop` fixtures in `pytest-asyncio >= 1.0` breaks async loop lifecycle; runtime `pytest.skip()` calls evade decorator-only skip audits and `-p no:randomly` hides order coupling; where `unittest.mock` is explicitly banned via configured `[tool.ruff.lint.flake8-tidy-imports.banned-api]` (`TID251` — enabling Ruff's `TID` rule family alone defines zero banned APIs by default), introducing monkeypatching breaks doubles-first discipline, and where `unittest.mock` is permitted, provider-site `patch("provider.fn")` or missing `autospec=True` / `spec_set=True` lets renamed signatures pass green.
+    - *Check:* Flag unwrapped `ASGITransport` when the app depends on lifespan state, conflicting async auto-modes or single-backend cancellation tests, unexplained runtime `pytest.skip()` / `-p no:randomly`, `unittest.mock` violations when `[tool.ruff.lint.flake8-tidy-imports.banned-api]` (`TID251`) is configured, and (where mocking is permitted) provider-site patches or missing `autospec=True` / `spec_set=True` on changing interfaces.
 
 ## 2. Valid Patterns — Do NOT Flag
 

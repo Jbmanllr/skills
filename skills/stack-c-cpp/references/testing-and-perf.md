@@ -8,27 +8,41 @@ Sanitizers have strict link and platform incompatibilities; define dedicated pre
 
 | Sanitizer | Combines With | Hard Platform & Build Constraints |
 | :--- | :--- | :--- |
-| **`ASan`** (`-fsanitize=address`) | `UBSan`, `LSan` (Linux) | Mutually exclusive with `TSan` and `MSan`; keep `llvm-symbolizer` on `PATH` for symbolized traces |
+| **`ASan`** (`-fsanitize=address`) | `UBSan`, `LSan` (where supported) | Mutually exclusive with `TSan` and `MSan`; keep `llvm-symbolizer` on `PATH` for symbolized traces |
 | **`UBSan`** (`-fsanitize=undefined`) | Any (`ASan`, `TSan`, `MSan`, `HWASan`) | Always pass `-fno-sanitize-recover=all` and `UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"` |
-| **`LSan`** (`detect_leaks=1` / `-fsanitize=leak`) | `ASan`, `UBSan` | **Linux-only** (unsupported on macOS Apple Clang; incompatible with `TSan` and `MSan`). On macOS use `leaks --atExit` or Instruments |
+| **`LSan`** (`detect_leaks=1` / `-fsanitize=leak`) | `ASan`, `UBSan` | Incompatible with `TSan` and `MSan`. Default-enabled with ASan on Linux; **Apple Clang/Xcode ASan does not supply leak detection** (use `leaks --atExit` or Instruments on Apple Xcode), while upstream LLVM documents opt-in LSan on supported macOS toolchains |
 | **`TSan`** (`-fsanitize=thread`) | `UBSan` | Mutually exclusive with `ASan`, `MSan`, and `LSan` |
 | **`MSan`** (`-fsanitize=memory`) | `UBSan` | **Clang-only** (not GCC), Linux x86_64/arm64; requires `-O1`/`-O2`, `-fno-omit-frame-pointer`, and full-closure instrumented `libc++`/`.so` deps |
 
-### Build 1 -- `ASan` (+ Linux `LSan`) + `UBSan` (Fast Combined PR Gate)
+### Build 1 -- `ASan` (+ `LSan` Where Supported) + `UBSan` (Fast Combined PR Gate)
 ```bash
-CXXFLAGS="-fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -O1"
-ASAN_OPTS="halt_on_error=1:strict_string_checks=1:check_initialization_order=1:strict_init_order=1"
-[ "$(uname -s)" = "Linux" ] && ASAN_OPTS="detect_leaks=1:${ASAN_OPTS}"
+# Setting CXXFLAGS right before `ctest` does NOT instrument already-compiled binaries.
+# Define a dedicated CMake preset (`asan-ubsan`) that compiles AND links every target with:
+#   -fsanitize=address,undefined -fno-sanitize-recover=all -fno-omit-frame-pointer -g -O1
+cmake --preset asan-ubsan
+cmake --build --preset asan-ubsan
+# Confirm the built test binary actually carries sanitizer instrumentation (e.g., __asan_init symbol
+# or a known sanitizer smoke check) before trusting a green ctest run.
+
+ASAN_OPTS="halt_on_error=1:strict_string_checks=1"
+if [ "$(uname -s)" = "Linux" ]; then
+  # Enable LSan and static init-order checks only on platforms/runtimes that support them
+  ASAN_OPTS="detect_leaks=1:check_initialization_order=1:strict_init_order=1:${ASAN_OPTS}"
+fi
 ASAN_OPTIONS="$ASAN_OPTS" UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1" \
   ctest --preset asan-ubsan --no-tests=error --stop-on-failure --output-on-failure -j <N> --timeout 120
 ```
+- **CRITICAL INSTRUMENTATION TRAP:** Exporting `CXXFLAGS=...` right before `ctest` never instruments pre-built binaries. Always configure, compile, and link a dedicated **instrumented CMake preset** (passing sanitizer flags to both compiler and linker) and verify sanitizer activation with a known check before running `ctest`.
 - **CRITICAL UBSAN EXIT-0 TRAP (Canonical Rule):** Always compile with **`-fno-sanitize-recover=all`** and set `UBSAN_OPTIONS="print_stacktrace=1:halt_on_error=1"`. Without `-fno-sanitize-recover=all`, UBSan prints UB to stderr and **exits `0`**, silently passing CI!
-- **CRITICAL macOS & `abort_on_error` PORTABILITY TRAP:** Never set `ASAN_OPTIONS="detect_leaks=1:abort_on_error=1"` unconditionally: `detect_leaks=1` is unsupported on macOS Apple Clang (and causes Apple Silicon Homebrew FPs), while `abort_on_error=1` raises `SIGABRT` (exit `134`) instead of a clean sanitizer exit. Guard `detect_leaks=1` strictly to Linux (use `leaks --atExit` or Instruments on macOS), default to **`halt_on_error=1`**, enable `check_initialization_order=1:strict_init_order=1` to catch static initialization-order fiasco, and keep `llvm-symbolizer` on `PATH`.
-- Catches heap/stack/global buffer overflows, use-after-free, double-free, Linux unreachable leaks (`LSan`), signed overflow, null/misaligned derefs, invalid shifts, and vptr/enum UB with `0%` FP on triggered paths.
+- **CRITICAL macOS, `LSan`, Init-Order & `abort_on_error` PORTABILITY TRAP:** Never set `ASAN_OPTIONS="detect_leaks=1:abort_on_error=1"` unconditionally: Apple Clang/Xcode ASan does not supply leak detection (use `leaks --atExit` or Instruments on Apple Xcode; upstream LLVM documents opt-in LSan on supported macOS toolchains, so gate `detect_leaks=1` to toolchains where LSan is actually enabled), while `abort_on_error=1` raises `SIGABRT` (exit `134`) instead of a clean sanitizer exit. Platform-gate `check_initialization_order=1:strict_init_order=1` as well (runtime/platform-dependent behavior across OSes and dynamic loaders), default to **`halt_on_error=1`**, and keep `llvm-symbolizer` on `PATH`.
+- Catches heap/stack/global buffer overflows, use-after-free, double-free, unreachable leaks (`LSan` where supported), signed overflow, null/misaligned derefs, invalid shifts, and vptr/enum UB with `0%` FP on triggered paths.
 
 ### Build 2 -- `TSan` (Separate Concurrent Build)
 ```bash
-CXXFLAGS="-fsanitize=thread -fno-omit-frame-pointer -g -O1"
+# Configure, compile, and link a dedicated `tsan` CMake preset with:
+#   -fsanitize=thread -fno-omit-frame-pointer -g -O1
+cmake --preset tsan
+cmake --build --preset tsan
 TSAN_OPTIONS="halt_on_error=1" \
   ctest --preset tsan --no-tests=error --stop-on-failure --output-on-failure -j <N> --timeout 180
 ```
@@ -57,11 +71,12 @@ TSAN_OPTIONS="halt_on_error=1" \
 ## 3. Diff-Targeted LLVM IR Mutation Testing (`Mull` `v0.39.1`, `Apache-2.0`)
 
 ```bash
-# Compile target + tests with -g and matching LLVM pass plugin, then run:
-mull-runner-23 ./build/unit_tests
+# Compile target + tests with -g and the version-matched LLVM pass plugin
+# (-fpass-plugin=.../mull-ir-frontend-<llvm-major>), then run the unified runner:
+mull-runner ./build/unit_tests
 ```
 - Evaluates all LLVM IR mutants inside a single compiled binary (`10--100x` faster than source-level recompile-per-mutant tools).
-- **Strict version coupling & diff scoping:** Match the exact **LLVM/Clang major version** and compile with `-g` debug info. Scope mutations to diff-changed lines/functions via `mull.yml` `gitDiffRef` paired with **`gitProjectRoot: .`** (required so Mull resolves diff paths reliably). Coordinate survivor triage with `proof-pruning`'s `references/diff-mutation-audit.md` if installed; otherwise inspect every surviving mutant on changed lines and add a concrete behavioral assertion.
+- **Strict version coupling & diff scoping:** Match the compiler pass plugin (`mull-ir-frontend-<llvm-major>`) to the exact **LLVM/Clang major version** and compile with `-g` debug info; use the unified `mull-runner` binary (version-suffixed `mull-runner-<N>` names are deprecated in Mull `>= 0.36`). Scope mutations to diff-changed lines/functions via `mull.yml` `gitDiffRef` paired with **`gitProjectRoot: .`** (required so Mull resolves diff paths reliably). Coordinate survivor triage with `proof-pruning`'s `references/diff-mutation-audit.md` if installed; otherwise inspect every surviving mutant on changed lines and add a concrete behavioral assertion.
 
 ## 4. Test Runners, Deterministic Perf & Profiling
 

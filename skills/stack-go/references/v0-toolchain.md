@@ -7,7 +7,7 @@ Invoke only tools configured in the repository's base-ref `go.mod`, `.golangci.y
 | Gate | Command Pattern | Verified Contract & Critical Traps |
 | :--- | :--- | :--- |
 | **`go vet`** | `go vet ./...` | Near-`0%` FP stdlib checks (`printf`, `structtag`, `copylocks`, `testinggoroutine`, `waitgroup`, `slog`, and **`stdversion`**). Since Go `1.27`, `go test` runs `stdversion` automatically to catch stdlib APIs newer than `go.mod`. Intentionally conservative — pair with `golangci-lint` for error, body-close, and enum checks. |
-| **`go fix` (`modernize`)** | `go fix -diff ./...` | Rewritten in Go `1.26`–`1.27` on `go/analysis` as the native `modernize` engine (`any`, `min`/`max`, `strings.Cut`, `for range n`, `fmt.Appendf`, `slices`/`maps`), bounded by `go.mod` and automatically skipping generated files. **Trap:** cascading rewrites can unlock secondary fixes — iterate to a fixed point locally, and run `-diff` as a read-only check in CI. |
+| **`go fix` (`modernize`)** | `go fix -diff ./...` | Rewritten in Go `1.26`–`1.27` on `go/analysis` as the native `modernize` engine (`any`, `min`/`max`, `strings.Cut`, `for range n`, `slices`/`maps`), bounded by `go.mod` and automatically skipping generated files. **Trap:** cascading rewrites can unlock secondary fixes — iterate to a fixed point locally, and run `-diff` as a read-only check in CI. |
 
 ## 2. Meta-Linter Orchestration (`golangci-lint` v2)
 

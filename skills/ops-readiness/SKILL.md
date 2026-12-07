@@ -40,12 +40,13 @@ Prepare operational artifacts and run independent launch, reliability, rollback,
 
 ## Step 3 — Delegate Peer & Stack Lifecycles (One Slot per Slice)
 
-Check the host's installed skill catalog and first-party docs first; load at most **one** matching `stack-*` slot per fresh worker/slice and return receipts to the coordinator (fallback: inspect repo manifests and `V0` configs directly):
+Check installed skills and first-party docs first; load <= **1** matching `stack-*` slot per fresh slice and return receipts (fallback: inspect repo manifests and `V0` configs):
 
-- **PostgreSQL (separate slices):** Load `stack-postgres-data`'s `references/migrations-rls.md` for `N-1` DDL safety, OR `stack-postgres-data`'s `references/testing-and-perf.md` in a separate slice for restore receipts and query plans (never both in one worker).
+- **PostgreSQL:** Load `stack-postgres-data`'s `references/migrations-rls.md` (`N-1` DDL safety) OR its `references/testing-and-perf.md` (restore receipts, query plans) in separate slices (never both in one worker).
 - **Web UI accessibility:** Load `stack-web-ui`'s `references/a11y-rendering.md` (and `spec-tdd`'s `references/a11y-visual-journeys.md` in a test slice if installed) before `H1` assistive-tech evaluation.
-- **Native Rust/C++ ABI libraries:** Load `stack-rust`'s `references/unsafe-ffi-formal.md` OR `stack-c-cpp`'s `references/unsafe-ffi-formal.md` (1 slot per slice) to verify target-triple ABI diffs and precompiled `N-1` consumer receipts bound to the deployed digest.
-- **Core peers (one slice each; fallback when absent):** Topology/threats -> `system-architect`'s `references/l1-l2-system-architecture-design.md` or `system-architect`'s `references/threat-stpa-fmea-models.md` (otherwise list boundaries/hazards); read-only review -> `evidence-review`'s `references/lens-l1-l2-systems.md` or `evidence-review`'s `references/risk-routing-t0-t4.md` (otherwise cite verbatim `file:line` read-only); Expand-Contract -> `untangle-evolve`'s `references/release-switch-and-expand-contract.md` (otherwise run Expand-Switch-Drain-Contract on `released` services); load/debug -> `harness-gating`'s `references/counted-work-and-load.md` or `spec-tdd`'s `references/scientific-debugging.md` (otherwise require open-loop arrival checks and minimal reproducers).
+- **Native Rust/C++ ABI:** Load `stack-rust`'s `references/unsafe-ffi-formal.md` OR `stack-c-cpp`'s `references/unsafe-ffi-formal.md` (1 slot/slice) to verify target-triple ABI diffs and digest-bound precompiled `N-1` consumer receipts.
+- **Core peers (one slice each; fallback if absent):** Topology/threats -> `system-architect`'s `references/l1-l2-system-architecture-design.md` or its `references/threat-stpa-fmea-models.md` (else list boundaries/hazards); read-only review -> `evidence-review`'s `references/lens-l1-l2-systems.md` or its `references/risk-routing-t0-t4.md` (else cite verbatim `file:line` read-only); Expand-Contract -> `untangle-evolve`'s `references/release-switch-and-expand-contract.md` (else Expand-Switch-Drain-Contract on `released` services); load/debug -> `harness-gating`'s `references/counted-work-and-load.md` or `spec-tdd`'s `references/scientific-debugging.md` (else require open-loop arrival checks and minimal reproducers).
+- **Pre-release UX/UI QA:** Load `exploratory-qa` (separate slice if installed) for live-app dogfooding and exploratory walkthroughs alongside operational PRR/ORR; else `UNVERIFIED_RUNTIME`/`H1`.
 
 ## Output & Done When
 

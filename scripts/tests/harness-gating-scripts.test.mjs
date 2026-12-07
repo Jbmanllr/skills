@@ -19,6 +19,8 @@ import { fileURLToPath } from "node:url";
 const REPO_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 const FLOOR_GUARD = resolve(REPO_ROOT, "skills/harness-gating/scripts/floor-guard.mjs");
 const HARNESS_GATE = resolve(REPO_ROOT, "skills/harness-gating/scripts/harness-gate.mjs");
+const GATE_PROBE = resolve(REPO_ROOT, "skills/harness-gating/scripts/gate-probe.mjs");
+const GATE_RESUME = resolve(REPO_ROOT, "skills/harness-gating/scripts/gate-resume.mjs");
 
 function withTempDir(prefix, fn) {
   const dir = mkdtempSync(join(tmpdir(), prefix));
@@ -1039,7 +1041,8 @@ test("harness-gate --plan --resume computes HEAD^{tree} stamps, docsOnly fast pa
     assert.deepEqual(docsPlan.changedFiles, ["docs/guide.md"]);
     assert.equal(docsPlan.docsOnly, true);
     assert.equal(docsPlan.resumeHit, false);
-    assert.ok(docsPlan.stampPath.includes(expectedTree));
+    assert.equal(docsPlan.proofKey, null);
+    assert.equal(docsPlan.stampPath, null);
 
     // Code branch + stamp write + resume hit + dirty invalidation + new commit miss
     git(dir, "checkout", "-q", "-b", "feat-branch", "main");
@@ -1058,6 +1061,7 @@ test("harness-gate --plan --resume computes HEAD^{tree} stamps, docsOnly fast pa
     git(dir, "add", ".");
     git(dir, "commit", "-m", "code change");
 
+    const gateCmd = `"${process.execPath}" --test "${okTest}"`;
     const codePlan1 = parseJsonStdout(
       runNodeScript(HARNESS_GATE, [
         "--plan",
@@ -1066,12 +1070,15 @@ test("harness-gate --plan --resume computes HEAD^{tree} stamps, docsOnly fast pa
         "--resume",
         "--stamp-dir",
         stampDir,
+        "--cmd",
+        gateCmd,
         "--format",
         "json",
       ]),
     );
     assert.equal(codePlan1.docsOnly, false);
     assert.equal(codePlan1.resumeHit, false);
+    assert.ok(codePlan1.stampPath && codePlan1.stampPath.includes(codePlan1.treeHash));
 
     // Run passing gate writing stamp (logs outside repo so working tree stays clean)
     const externalLogDir = mkdtempSync(join(tmpdir(), "hg-plan-logs-"));
@@ -1084,7 +1091,7 @@ test("harness-gate --plan --resume computes HEAD^{tree} stamps, docsOnly fast pa
         "--stamp-dir",
         stampDir,
         "--cmd",
-        `"${process.execPath}" --test "${okTest}"`,
+        gateCmd,
         "--format",
         "json",
       ]);
@@ -1093,7 +1100,7 @@ test("harness-gate --plan --resume computes HEAD^{tree} stamps, docsOnly fast pa
       rmSync(externalLogDir, { recursive: true, force: true });
     }
 
-    // Same clean tree -> resumeHit === true
+    // Same clean tree + matching composite proof key -> resumeHit === true
     const codePlan2 = parseJsonStdout(
       runNodeScript(HARNESS_GATE, [
         "--plan",
@@ -1102,6 +1109,8 @@ test("harness-gate --plan --resume computes HEAD^{tree} stamps, docsOnly fast pa
         "--resume",
         "--stamp-dir",
         stampDir,
+        "--cmd",
+        gateCmd,
         "--format",
         "json",
       ]),
@@ -1118,6 +1127,8 @@ test("harness-gate --plan --resume computes HEAD^{tree} stamps, docsOnly fast pa
         "--resume",
         "--stamp-dir",
         stampDir,
+        "--cmd",
+        gateCmd,
         "--format",
         "json",
       ]),
@@ -1135,6 +1146,8 @@ test("harness-gate --plan --resume computes HEAD^{tree} stamps, docsOnly fast pa
         "--resume",
         "--stamp-dir",
         stampDir,
+        "--cmd",
+        gateCmd,
         "--format",
         "json",
       ]),
@@ -2684,7 +2697,7 @@ test("computeWorkingTreeDigest hashes working-tree bytes + global invalidation f
     assert.equal(foMissing.failOpen, true);
   });
 
-  // canReuseStep: true IFF all 6 invariants hold
+  // canReuseStep: true IFF all invariants hold (incl. structured parser + executedTests >= minTests)
   const nowMs = Date.parse("2026-12-07T18:00:00Z");
   const validRecord = {
     inputDigest: "abc123",
@@ -2692,6 +2705,10 @@ test("computeWorkingTreeDigest hashes working-tree bytes + global invalidation f
     exitCode: 0,
     retried: false,
     stochastic: false,
+    requestedParser: "auto",
+    parser: "node",
+    minTests: 1,
+    executedTests: 1,
     cachedAt: "2026-12-07T17:00:00Z",
     ttlSeconds: 86400,
     hostFingerprint: "darwin-arm64|node22",
@@ -3780,6 +3797,10 @@ test("computeWorkers reports memory_headroom_single_worker, parseLinuxCgroup rej
     exitCode: 0,
     retried: false,
     stochastic: false,
+    requestedParser: "auto",
+    parser: "node",
+    minTests: 1,
+    executedTests: 1,
     cachedAt: "2026-12-07T18:00:10Z", // +10s in the future
     ttlSeconds: 3600,
     hostFingerprint: "darwin-arm64|node22",
@@ -3792,4 +3813,1542 @@ test("computeWorkers reports memory_headroom_single_worker, parseLinuxCgroup rej
   assert.equal(canReuseStep({ ...baseRec, ttlSeconds: 0 }, opts), false);
   assert.equal(canReuseStep({ ...baseRec, ttlSeconds: -5 }, opts), false);
   assert.equal(canReuseStep({ ...baseRec, cachedAt: "2026-12-07T18:01:05Z" }, opts), false);
+});
+
+// ============================================================================
+// Lot 4A: Sibling CLIs, LPT straggler bound, P0-01, P0-02, P0-04, P1-08, Locking
+// ============================================================================
+
+test("gate-probe.mjs and gate-resume.mjs work as standalone CLIs and computeLptShards enforces indivisible straggler bound", async () => {
+  // 1. gate-probe.mjs standalone CLI + exports
+  const probeHelp = runNodeScript(GATE_PROBE, ["--help"]);
+  assert.equal(probeHelp.status, 0, probeHelp.stderr);
+  assert.match(probeHelp.stdout, /gate-probe\.mjs/);
+
+  const probeWorkers = runNodeScript(GATE_PROBE, ["--probe", "--workers-for", "unit", "--format", "json"]);
+  assert.ok(probeWorkers.status === 0 || probeWorkers.status === 75, probeWorkers.stderr);
+  const probeData = parseJsonStdout(probeWorkers);
+  assert.equal(probeData.profile, "unit");
+  assert.ok(probeData.probe && typeof probeData.probe.cEff === "number");
+
+  const probeUsageErr = runNodeScript(GATE_PROBE, []);
+  assert.equal(probeUsageErr.status, 2);
+
+  // 2. gate-resume.mjs standalone CLI + exports
+  const resumeHelp = runNodeScript(GATE_RESUME, ["--help"]);
+  assert.equal(resumeHelp.status, 0, resumeHelp.stderr);
+  assert.match(resumeHelp.stdout, /gate-resume\.mjs/);
+
+  const resumeUsageErr = runNodeScript(GATE_RESUME, []);
+  assert.equal(resumeUsageErr.status, 2);
+
+  const regimeRes = runNodeScript(GATE_RESUME, [
+    "--regime",
+    "ci",
+    "--failed-count",
+    "16",
+    "--failed-packages",
+    "1",
+    "--format",
+    "json",
+  ]);
+  assert.equal(regimeRes.status, 0, regimeRes.stderr);
+  const regimeData = parseJsonStdout(regimeRes);
+  assert.equal(regimeData.halt, true);
+  assert.equal(regimeData.reason, "max_failures_exceeded");
+
+  // 3. computeLptShards indivisible straggler bound: K <= Math.max(1, Math.ceil(totalSec / maxItemSec))
+  const { computeLptShards } = await import(GATE_RESUME);
+  const { computeLptShards: reexportedLpt } = await import(HARNESS_GATE);
+  assert.equal(computeLptShards, reexportedLpt);
+
+  // Giant straggler (100s) + four 5s tests -> total 120s, maxItem 100s -> stragglerCap = ceil(120/100) = 2
+  const stragglerPlan = computeLptShards({
+    tests: ["t_giant", "t_a", "t_b", "t_c", "t_d"],
+    durations: { t_giant: 100, t_a: 5, t_b: 5, t_c: 5, t_d: 5 },
+    shards: 8,
+    bootSec: 5, // 2*8*5 = 80 <= 120, so boot gate passes, straggler cap constrains K -> 2
+  });
+  assert.equal(stragglerPlan.maxItemDuration, 100);
+  assert.equal(stragglerPlan.stragglerCap, 2);
+  assert.equal(stragglerPlan.stragglerCapped, true);
+  assert.equal(stragglerPlan.effectiveShards, 2);
+  assert.equal(stragglerPlan.shards.length, 2);
+  assert.equal(stragglerPlan.makespan, 100);
+
+  // Single dominant test + zero-duration tests -> ceil(10/10) = 1
+  const dominantPlan = computeLptShards({
+    tests: ["t_dom", "t_z1", "t_z2", "t_z3"],
+    durations: { t_dom: 10, t_z1: 0, t_z2: 0, t_z3: 0 },
+    shards: 4,
+    bootSec: 0,
+  });
+  assert.equal(dominantPlan.stragglerCap, 1);
+  assert.equal(dominantPlan.effectiveShards, 1);
+
+  // CLI --lpt-plan alias on gate-resume.mjs
+  withTempDir("gr-lpt-", (dir) => {
+    const testsFile = join(dir, "tests.txt");
+    const durFile = join(dir, "dur.json");
+    writeFileSync(testsFile, "t_giant\nt_a\nt_b\nt_c\nt_d\n", "utf8");
+    writeFileSync(durFile, JSON.stringify({ t_giant: 100, t_a: 5, t_b: 5, t_c: 5, t_d: 5 }), "utf8");
+    const lptRes = runNodeScript(GATE_RESUME, [
+      "--lpt-plan",
+      "--tests-file",
+      testsFile,
+      "--durations-file",
+      durFile,
+      "--shards",
+      "8",
+      "--boot-sec",
+      "5",
+      "--format",
+      "json",
+    ]);
+    assert.equal(lptRes.status, 0, lptRes.stderr);
+    const lptData = parseJsonStdout(lptRes);
+    assert.equal(lptData.effectiveShards, 2);
+    assert.equal(lptData.stragglerCap, 2);
+  });
+});
+
+test("harness-gate --plan --resume enforces composite proof-reuse key and rejects bare tree stamps, parser=none, retried, mismatched cmd/step/minTests, and expired TTL (P0-01)", () => {
+  withTempDir("hg-p0-01-", (dir) => {
+    initGitRepo(dir);
+    const okTest = join(dir, "ok.test.mjs");
+    writeFileSync(okTest, `import test from "node:test";\ntest("ok", () => {});\n`, "utf8");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "init");
+
+    const treeHash = git(dir, "rev-parse", "HEAD^{tree}");
+    const stampDir = join(dir, ".stamps");
+    mkdirSync(stampDir, { recursive: true });
+
+    // 1. Bare legacy `${treeHash}.json` MUST NEVER produce resumeHit: true
+    writeFileSync(join(stampDir, `${treeHash}.json`), JSON.stringify({ treeHash, ok: true }), "utf8");
+    const cmdA = `"${process.execPath}" --test "${okTest}"`;
+    const bareWithoutCmd = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, ["--plan", "--repo", dir, "--resume", "--stamp-dir", stampDir, "--format", "json"]),
+    );
+    assert.equal(bareWithoutCmd.resumeHit, false, "Bare treeHash.json without --cmd must never hit");
+
+    const bareWithCmd = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, [
+        "--plan",
+        "--repo",
+        dir,
+        "--resume",
+        "--stamp-dir",
+        stampDir,
+        "--cmd",
+        cmdA,
+        "--step-id",
+        "unit",
+        "--format",
+        "json",
+      ]),
+    );
+    assert.equal(bareWithCmd.resumeHit, false, "Bare treeHash.json must never satisfy composite proof key");
+
+    const externalLogs = mkdtempSync(join(tmpdir(), "hg-p0-01-logs-"));
+    try {
+      // 2. Run with --parser none --min-tests 0 -> MUST NOT produce resumeHit: true
+      const noneCmd = `"${process.execPath}" -e "console.log('ok')"`;
+      const noneExec = runNodeScript(HARNESS_GATE, [
+        "--repo",
+        dir,
+        "--log-dir",
+        externalLogs,
+        "--stamp-dir",
+        stampDir,
+        "--step-id",
+        "noop",
+        "--parser",
+        "none",
+        "--min-tests",
+        "0",
+        "--cmd",
+        noneCmd,
+        "--format",
+        "json",
+      ]);
+      assert.equal(noneExec.status, 0, noneExec.stdout + noneExec.stderr);
+      const nonePlan = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--repo",
+          dir,
+          "--resume",
+          "--stamp-dir",
+          stampDir,
+          "--step-id",
+          "noop",
+          "--parser",
+          "none",
+          "--min-tests",
+          "0",
+          "--cmd",
+          noneCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(nonePlan.resumeHit, false, "--parser none run must never be reused as proof");
+
+      // 3. Run with --retried -> MUST NOT produce resumeHit: true
+      const retriedExec = runNodeScript(HARNESS_GATE, [
+        "--repo",
+        dir,
+        "--log-dir",
+        externalLogs,
+        "--stamp-dir",
+        stampDir,
+        "--step-id",
+        "unit-retried",
+        "--retried",
+        "--cmd",
+        cmdA,
+        "--format",
+        "json",
+      ]);
+      assert.equal(retriedExec.status, 0, retriedExec.stdout + retriedExec.stderr);
+      const retriedPlan = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--repo",
+          dir,
+          "--resume",
+          "--stamp-dir",
+          stampDir,
+          "--step-id",
+          "unit-retried",
+          "--cmd",
+          cmdA,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(retriedPlan.resumeHit, false, "Retried run must never produce resumeHit: true");
+
+      // 4. Real clean passing run -> exact composite key matches
+      const cleanExec = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--repo",
+          dir,
+          "--log-dir",
+          externalLogs,
+          "--stamp-dir",
+          stampDir,
+          "--step-id",
+          "unit",
+          "--parser",
+          "node",
+          "--min-tests",
+          "1",
+          "--cmd",
+          cmdA,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(cleanExec.ok, true);
+      assert.ok(cleanExec.stampWritten && existsSync(cleanExec.stampWritten));
+
+      const exactPlan = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--repo",
+          dir,
+          "--resume",
+          "--stamp-dir",
+          stampDir,
+          "--step-id",
+          "unit",
+          "--parser",
+          "node",
+          "--min-tests",
+          "1",
+          "--cmd",
+          cmdA,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(exactPlan.resumeHit, true);
+
+      // 5. Mismatched step-id, cmd, parser, or min-tests -> MUST be false
+      const wrongStep = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--repo",
+          dir,
+          "--resume",
+          "--stamp-dir",
+          stampDir,
+          "--step-id",
+          "integration",
+          "--parser",
+          "node",
+          "--min-tests",
+          "1",
+          "--cmd",
+          cmdA,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(wrongStep.resumeHit, false);
+
+      const wrongCmd = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--repo",
+          dir,
+          "--resume",
+          "--stamp-dir",
+          stampDir,
+          "--step-id",
+          "unit",
+          "--parser",
+          "node",
+          "--min-tests",
+          "1",
+          "--cmd",
+          `"${process.execPath}" --test "${okTest}" --test-name-pattern foo`,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(wrongCmd.resumeHit, false);
+
+      const wrongParser = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--repo",
+          dir,
+          "--resume",
+          "--stamp-dir",
+          stampDir,
+          "--step-id",
+          "unit",
+          "--parser",
+          "vitest",
+          "--min-tests",
+          "1",
+          "--cmd",
+          cmdA,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(wrongParser.resumeHit, false);
+
+      const higherMinTests = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--repo",
+          dir,
+          "--resume",
+          "--stamp-dir",
+          stampDir,
+          "--step-id",
+          "unit",
+          "--parser",
+          "node",
+          "--min-tests",
+          "5",
+          "--cmd",
+          cmdA,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(higherMinTests.resumeHit, false);
+
+      // 6. Expired TTL (backdated passedAt in stamp file) -> MUST be false
+      const stampObj = JSON.parse(readFileSync(cleanExec.stampWritten, "utf8"));
+      stampObj.passedAt = new Date(Date.now() - 100_000 * 1000).toISOString();
+      writeFileSync(cleanExec.stampWritten, JSON.stringify(stampObj, null, 2), "utf8");
+
+      const expiredPlan = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--repo",
+          dir,
+          "--resume",
+          "--stamp-dir",
+          stampDir,
+          "--step-id",
+          "unit",
+          "--parser",
+          "node",
+          "--min-tests",
+          "1",
+          "--cmd",
+          cmdA,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(expiredPlan.resumeHit, false);
+    } finally {
+      rmSync(externalLogs, { recursive: true, force: true });
+    }
+  });
+});
+
+test("harness-gate preserves exact 128+sigNum commandExitCode, blocks pass stamps when child catches SIGTERM during parent fatal signal, and exits 130/143 without --heavy-slot (P0-02)", async () => {
+  if (process.platform === "win32") {
+    return;
+  }
+
+  const { signalExitCode } = await import(HARNESS_GATE);
+  assert.equal(signalExitCode("SIGHUP"), 129);
+  assert.equal(signalExitCode("SIGINT"), 130);
+  assert.equal(signalExitCode("SIGKILL"), 137);
+  assert.equal(signalExitCode("SIGSEGV"), 139);
+  assert.equal(signalExitCode("SIGTERM"), 143);
+
+  const dir = mkdtempSync(join(tmpdir(), "hg-p0-02-"));
+  const externalLogs = mkdtempSync(join(tmpdir(), "hg-p0-02-logs-"));
+  try {
+    // (a) Child killed by SIGKILL -> commandExitCode === 137; child killed by SIGTERM -> commandExitCode === 143
+    const sigkillRes = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      externalLogs,
+      "--parser",
+      "none",
+      "--min-tests",
+      "0",
+      "--cmd",
+      `"${process.execPath}" -e "process.kill(process.pid, 'SIGKILL')"`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(sigkillRes.status, 1, sigkillRes.stdout + sigkillRes.stderr);
+    const sigkillData = parseJsonStdout(sigkillRes);
+    assert.equal(sigkillData.ok, false);
+    assert.equal(sigkillData.commandExitCode, 137);
+
+    const sigtermChildRes = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      externalLogs,
+      "--parser",
+      "none",
+      "--min-tests",
+      "0",
+      "--cmd",
+      `"${process.execPath}" -e "process.kill(process.pid, 'SIGTERM')"`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(sigtermChildRes.status, 1);
+    const sigtermChildData = parseJsonStdout(sigtermChildRes);
+    assert.equal(sigtermChildData.ok, false);
+    assert.equal(sigtermChildData.commandExitCode, 143);
+
+    // (b) Child catching SIGTERM and exiting 0 with fake pass output during parent fatal signal
+    // MUST NOT produce ok: true or write a pass stamp
+    initGitRepo(dir);
+    const readyFile = join(dir, "ready");
+    const trapChild = join(dir, "trap-child.mjs");
+    writeFileSync(
+      trapChild,
+      `import { writeFileSync } from "node:fs";
+process.on("SIGTERM", () => {
+  process.stdout.write("\\u2139 tests 1\\n\\u2139 pass 1\\n\\u2139 fail 0\\n");
+  process.exit(0);
+});
+writeFileSync(process.argv[2], "ready", "utf8");
+setTimeout(() => {}, 30_000);
+`,
+      "utf8",
+    );
+    git(dir, "add", "trap-child.mjs");
+    git(dir, "commit", "-m", "add trap child");
+    const stampDir = join(dir, ".stamps");
+    mkdirSync(stampDir, { recursive: true });
+
+    const gateProc = spawn(
+      process.execPath,
+      [
+        HARNESS_GATE,
+        "--repo",
+        dir,
+        "--log-dir",
+        externalLogs,
+        "--stamp-dir",
+        stampDir,
+        "--drain-ms",
+        "200",
+        "--cmd",
+        `"${process.execPath}" "${trapChild}" "${readyFile}"`,
+        "--format",
+        "json",
+      ],
+      { cwd: dir, stdio: ["ignore", "pipe", "pipe"] },
+    );
+    const stdoutChunks = [];
+    gateProc.stdout.on("data", (c) => stdoutChunks.push(c));
+    const exitP = new Promise((r, rej) => {
+      gateProc.on("error", rej);
+      gateProc.on("close", (code, sig) => r({ code, sig }));
+    });
+    await waitForFile(readyFile, 5000);
+    // Remove readyFile so working tree would be clean if a stamp were erroneously attempted
+    rmSync(readyFile, { force: true });
+    gateProc.kill("SIGTERM");
+    const exitInfo = await exitP;
+    assert.equal(exitInfo.code, 143, `Expected 143 on SIGTERM, got code=${exitInfo.code}, sig=${exitInfo.sig}`);
+    const outText = Buffer.concat(stdoutChunks).toString("utf8");
+    assert.ok(!/"ok"\s*:\s*true/.test(outText), `Must not emit ok:true on fatal signal: ${outText}`);
+    assert.deepEqual(readdirSync(stampDir), [], "Must not write pass stamp when fatally signaled");
+
+    // (c) Non---heavy-slot SIGINT exits 130 and SIGTERM exits 143
+    for (const [sig, expectedCode] of [
+      ["SIGINT", 130],
+      ["SIGTERM", 143],
+    ]) {
+      const rf = join(dir, `ready-${sig}`);
+      const proc = spawn(
+        process.execPath,
+        [
+          HARNESS_GATE,
+          "--repo",
+          dir,
+          "--log-dir",
+          externalLogs,
+          "--drain-ms",
+          "200",
+          "--parser",
+          "none",
+          "--min-tests",
+          "0",
+          "--cmd",
+          `"${process.execPath}" "${trapChild}" "${rf}"`,
+          "--format",
+          "json",
+        ],
+        { cwd: dir, stdio: ["ignore", "pipe", "pipe"] },
+      );
+      const pExit = new Promise((r, rej) => {
+        proc.on("error", rej);
+        proc.on("close", (code, s) => r({ code, s }));
+      });
+      await waitForFile(rf, 5000);
+      proc.kill(sig);
+      const info = await pExit;
+      assert.equal(info.code, expectedCode, `Non---heavy-slot ${sig} must exit ${expectedCode}`);
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(externalLogs, { recursive: true, force: true });
+  }
+});
+
+test("parseGoTests handles mixed multi-package [no test files], go test -json terminal leaf events, parent-only subtest guard, and Go Stage 1 RE2/space/slash escaping (P0-04)", async () => {
+  const { parseGoTests, parseExecutedTests, buildStage1Plan } = await import(HARNESS_GATE);
+
+  // 1. Mixed multi-package verbose run: pkgA has [no test files], pkgB runs 2 tests -> MUST return 2 (not 0)
+  const mixedVerbose = [
+    "?   \texample.com/pkg/empty\t[no test files]",
+    "=== RUN   TestAdd",
+    "--- PASS: TestAdd (0.00s)",
+    "=== RUN   TestSub",
+    "--- PASS: TestSub (0.00s)",
+    "PASS",
+    "ok  \texample.com/pkg/math\t0.004s",
+  ].join("\n");
+  assert.deepEqual(parseGoTests(mixedVerbose), { parser: "go", executedTests: 2 });
+
+  // 2. Mixed multi-package go test -json: pkgA [no test files], pkgB has top-level + parent with 2 subtests -> 3 leaf tests
+  const mixedJson = [
+    JSON.stringify({ Action: "output", Package: "example.com/empty", Output: "?   \texample.com/empty\t[no test files]\n" }),
+    JSON.stringify({ Action: "skip", Package: "example.com/empty" }),
+    JSON.stringify({ Action: "run", Package: "example.com/math", Test: "TestAdd" }),
+    JSON.stringify({ Action: "pass", Package: "example.com/math", Test: "TestAdd" }),
+    JSON.stringify({ Action: "run", Package: "example.com/math", Test: "TestVat" }),
+    JSON.stringify({ Action: "run", Package: "example.com/math", Test: "TestVat/half_up" }),
+    JSON.stringify({ Action: "pass", Package: "example.com/math", Test: "TestVat/half_up" }),
+    JSON.stringify({ Action: "run", Package: "example.com/math", Test: "TestVat/zero" }),
+    JSON.stringify({ Action: "pass", Package: "example.com/math", Test: "TestVat/zero" }),
+    JSON.stringify({ Action: "pass", Package: "example.com/math", Test: "TestVat" }),
+    JSON.stringify({ Action: "pass", Package: "example.com/math" }),
+  ].join("\n");
+  assert.deepEqual(parseGoTests(mixedJson), { parser: "go", executedTests: 3 });
+
+  // 3. Parent-only pass when subtest -run filter is active MUST NOT prove subtest ran (executedTests === 0)
+  const parentOnlyJson = [
+    JSON.stringify({ Action: "run", Package: "example.com/math", Test: "TestVat" }),
+    JSON.stringify({ Action: "pass", Package: "example.com/math", Test: "TestVat" }),
+    JSON.stringify({ Action: "pass", Package: "example.com/math" }),
+  ].join("\n");
+  assert.deepEqual(
+    parseExecutedTests(parentOnlyJson, "go", {
+      cmd: "go test -json -count=1 ./pkg/math -run ^TestVat$/^nonexistent$",
+    }),
+    { parser: "go", executedTests: 0 },
+  );
+
+  // Same parent-only check end-to-end via CLI -> exits 7 (--min-tests 1) instead of false green 0!
+  withTempDir("hg-go-sub-", (dir) => {
+    const goRes = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      join(dir, "logs"),
+      "--parser",
+      "go",
+      "--min-tests",
+      "1",
+      "--cmd",
+      `"${process.execPath}" -e "console.log(JSON.stringify({Action:'pass',Package:'example/p',Test:'TestVat'}))" -- -run "^TestVat$/^missing$"`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(goRes.status, 7, `Parent-only pass for subtest filter must exit 7: ${goRes.stdout}`);
+    assert.equal(parseJsonStdout(goRes).executedTests, 0);
+  });
+
+  // 4. All packages genuinely [no test files] -> still returns 0
+  assert.deepEqual(parseGoTests("?   \texample.com/empty\t[no test files]\n"), {
+    parser: "go",
+    executedTests: 0,
+  });
+
+  // 5. Go Stage 1 -run escapes RE2 metacharacters, spaces -> _, and cleans stray slashes
+  const goEscPlan = buildStage1Plan({
+    failedTests: [
+      {
+        runner: "go",
+        packageName: "./pkg/price",
+        name: "TestFormat/price (USD) [a|b] +$1.00",
+        testId: "./pkg/price::TestFormat/price (USD) [a|b] +$1.00",
+      },
+      {
+        runner: "go",
+        packageName: "./pkg/price",
+        name: "TestSlash//nested/",
+        testId: "./pkg/price::TestSlash//nested/",
+      },
+    ],
+  });
+  assert.deepEqual(goEscPlan.plans[0].commands, [
+    [
+      "go",
+      "test",
+      "-count=1",
+      "-failfast",
+      "./pkg/price",
+      "-run",
+      "^TestFormat$/^price_\\(USD\\)_\\[a\\|b\\]_\\+\\$1\\.00$",
+    ],
+    ["go", "test", "-count=1", "-failfast", "./pkg/price", "-run", "^TestSlash$/^nested$"],
+  ]);
+});
+
+test("harness-gate auto-mode parses Playwright list/line, JSON, JUnit, and zero-test outputs (P0-04)", () => {
+  withTempDir("hg-pw-parse-", (dir) => {
+    const cases = [
+      {
+        label: "list summary",
+        output: "Running 4 tests using 2 workers\n\n  4 passed (2.3s)\n",
+        expected: 4,
+        exitCode: 0,
+      },
+      {
+        label: "line summary with flaky",
+        output: "  1 flaky\n  3 passed (15.4s)\n",
+        expected: 4,
+        exitCode: 0,
+      },
+      {
+        label: "json reporter",
+        output: JSON.stringify({
+          config: { rootDir: "/tmp" },
+          suites: [],
+          stats: { expected: 5, unexpected: 0, flaky: 1, skipped: 2 },
+        }),
+        expected: 6,
+        exitCode: 0,
+      },
+      {
+        label: "junit reporter stdout",
+        output: `<testsuites tests="3"><testsuite name="e2e"><testcase classname="e2e/login.spec.ts" name="logs in" time="0.5"/><testcase classname="e2e/login.spec.ts" name="logs out" time="0.3"/><testcase classname="e2e/login.spec.ts" name="skipped" time="0"><skipped/></testcase></testsuite></testsuites>\n`,
+        expected: 2,
+        exitCode: 0,
+      },
+      {
+        label: "all skipped fails closed exit 7",
+        output: "  3 skipped (0.5s)\n",
+        expected: 0,
+        exitCode: 7,
+      },
+      {
+        label: "no tests found fails closed exit 7",
+        output: "Error: No tests found.\n",
+        expected: 0,
+        exitCode: 7,
+      },
+    ];
+
+    for (const c of cases) {
+      const b64 = Buffer.from(c.output, "utf8").toString("base64");
+      const res = runNodeScript(HARNESS_GATE, [
+        "--repo",
+        dir,
+        "--log-dir",
+        join(dir, "logs"),
+        "--parser",
+        "auto",
+        "--min-tests",
+        "1",
+        "--cmd",
+        `"${process.execPath}" -e "process.stdout.write(Buffer.from('${b64}','base64').toString('utf8'))"`,
+        "--format",
+        "json",
+      ]);
+      assert.equal(res.status, c.exitCode, `${c.label}: ${res.stdout} ${res.stderr}`);
+      const data = parseJsonStdout(res);
+      assert.equal(data.parser, "playwright", c.label);
+      assert.equal(data.executedTests, c.expected, c.label);
+    }
+  });
+});
+
+test("pytest Stage 1 pre-checks non-empty .pytest_cache/v/cache/lastfailed and handles exit 5 (NO_TESTS_COLLECTED) by widening instead of exit 7 (P0-04)", async () => {
+  const { buildStage1Plan, isPytestLastFailedCacheNonEmpty, evaluateStage1Exit } = await import(GATE_RESUME);
+
+  withTempDir("hg-pytest-exit5-", (dir) => {
+    const cacheDir = join(dir, ".pytest_cache", "v", "cache");
+    mkdirSync(cacheDir, { recursive: true });
+    const lfPath = join(cacheDir, "lastfailed");
+
+    // 1. Empty {} cache MUST NOT trigger --lf --lfnf=none
+    writeFileSync(lfPath, "{}\n", "utf8");
+    assert.equal(isPytestLastFailedCacheNonEmpty(lfPath), false);
+    const emptyPlan = buildStage1Plan({
+      failedTests: [],
+      runner: "pytest",
+      pytestLastFailedFile: lfPath,
+    });
+    assert.equal(emptyPlan.hasFailedTests, false);
+    assert.equal(emptyPlan.widenToFullSuite, true);
+    assert.deepEqual(emptyPlan.plans, []);
+
+    // 2. Non-empty lastfailed cache -> triggers --lf --lfnf=none -x with widenOnExitCodes: [5]
+    writeFileSync(lfPath, JSON.stringify({ "tests/test_vat.py::test_round": true }), "utf8");
+    assert.equal(isPytestLastFailedCacheNonEmpty(lfPath), true);
+    const validPlan = buildStage1Plan({
+      failedTests: [],
+      runner: "pytest",
+      repoDir: dir,
+    });
+    assert.equal(validPlan.hasFailedTests, true);
+    assert.deepEqual(validPlan.plans[0].commands, [["pytest", "--lf", "--lfnf=none", "-x"]]);
+    assert.deepEqual(validPlan.plans[0].widenOnExitCodes, [5]);
+
+    // 3. evaluateStage1Exit explicitly maps pytest exit 5 to widen_to_full_suite (not pass, not exit 7)
+    const exit5Decision = evaluateStage1Exit({
+      runner: "pytest",
+      exitCode: 5,
+      executedTests: 0,
+      minExpectedTests: 1,
+    });
+    assert.equal(exit5Decision.ok, false);
+    assert.equal(exit5Decision.action, "widen");
+    assert.equal(exit5Decision.widenToFullSuite, true);
+    assert.equal(exit5Decision.exitCode, 5);
+
+    // 4. harness-gate CLI executing pytest command that exits 5 emits exit 5 + widenToFullSuite: true (NOT exit 7, NOT exit 0)
+    const cliRes = runNodeScript(HARNESS_GATE, [
+      "--repo",
+      dir,
+      "--log-dir",
+      join(dir, "logs"),
+      "--runner",
+      "pytest",
+      "--parser",
+      "pytest",
+      "--min-tests",
+      "1",
+      "--cmd",
+      `"${process.execPath}" -e "console.log('collected 0 items\\nno tests ran in 0.01s'); process.exit(5)"`,
+      "--format",
+      "json",
+    ]);
+    assert.equal(cliRes.status, 5, cliRes.stdout + cliRes.stderr);
+    const cliData = parseJsonStdout(cliRes);
+    assert.equal(cliData.ok, false);
+    assert.equal(cliData.exitCode, 5);
+    assert.equal(cliData.widenToFullSuite, true);
+    assert.equal(cliData.stage1Action, "widen");
+  });
+});
+
+test("withGateStateLock serializes concurrent .gate-state.json read-modify-write updates, recovers stale locks, and cleans up on throw", async () => {
+  const { withGateStateLock } = await import(GATE_RESUME);
+  const { withGateStateLock: reexportedLock } = await import(HARNESS_GATE);
+  assert.equal(withGateStateLock, reexportedLock);
+
+  const dir = mkdtempSync(join(tmpdir(), "hg-state-lock-"));
+  const externalLogs = mkdtempSync(join(tmpdir(), "hg-state-lock-logs-"));
+  try {
+    const stateFile = join(dir, ".gate-state.json");
+    const lockDir = `${stateFile}.lock`;
+
+    // 1. Stale dead-PID lockdir is atomically reclaimed
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(
+      join(lockDir, "owner.json"),
+      JSON.stringify({ pid: 999_999_999, hostname: hostname(), acquiredAtMs: Date.now() }),
+      "utf8",
+    );
+    let ranInside = false;
+    await withGateStateLock(stateFile, async () => {
+      ranInside = true;
+      assert.equal(existsSync(lockDir), true);
+    });
+    assert.equal(ranInside, true);
+    assert.equal(existsSync(lockDir), false, "Lock dir must be cleaned up after callback");
+
+    // 2. Stale age lockdir (different hostname, expired acquiredAtMs) is reclaimed
+    mkdirSync(lockDir, { recursive: true });
+    writeFileSync(
+      join(lockDir, "owner.json"),
+      JSON.stringify({ pid: 12345, hostname: "remote-stale-host.invalid", acquiredAtMs: Date.now() - 60_000 }),
+      "utf8",
+    );
+    await withGateStateLock(
+      stateFile,
+      async () => {
+        assert.equal(existsSync(lockDir), true);
+      },
+      { staleMs: 500 },
+    );
+    assert.equal(existsSync(lockDir), false);
+
+    // 3. Exception inside callback still releases lockdir cleanly
+    await assert.rejects(
+      () =>
+        withGateStateLock(stateFile, async () => {
+          throw new Error("boom");
+        }),
+      /boom/,
+    );
+    assert.equal(existsSync(lockDir), false, "Lock dir must be removed in finally on throw");
+
+    // 4. End-to-end: 8 concurrent harness-gate processes updating the same .gate-state.json lose 0 steps
+    const stepIds = Array.from({ length: 8 }, (_, idx) => `parallel-step-${idx + 1}`);
+    const results = await Promise.all(
+      stepIds.map((stepId) =>
+        runNodeScriptAsync(HARNESS_GATE, [
+          "--repo",
+          dir,
+          "--log-dir",
+          externalLogs,
+          "--state-file",
+          stateFile,
+          "--step-id",
+          stepId,
+          "--parser",
+          "none",
+          "--min-tests",
+          "0",
+          "--cmd",
+          `"${process.execPath}" -e "setTimeout(() => {}, 20)"`,
+          "--format",
+          "json",
+        ]),
+      ),
+    );
+    for (let i = 0; i < results.length; i += 1) {
+      assert.equal(results[i].status, 0, `${stepIds[i]} failed: ${results[i].stdout} ${results[i].stderr}`);
+    }
+    assert.equal(existsSync(lockDir), false, "No leftover lockdir after concurrent updates");
+    const persisted = JSON.parse(readFileSync(stateFile, "utf8"));
+    for (const stepId of stepIds) {
+      assert.ok(persisted.steps[stepId], `Lost concurrent update for ${stepId}`);
+      assert.equal(persisted.steps[stepId].status, "pass");
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+    rmSync(externalLogs, { recursive: true, force: true });
+  }
+});
+
+test("floor-guard JUnit strips comments/CDATA/system-out/system-err and preserves duplicate testcase multiplicity (P0-04)", () => {
+  withTempDir("fg-junit-harden-", (dir) => {
+    const baseXml = join(dir, "base.junit.xml");
+    const spoofedHeadXml = join(dir, "spoofed-head.junit.xml");
+    const dupBaseXml = join(dir, "dup-base.junit.xml");
+    const dupDroppedXml = join(dir, "dup-dropped.junit.xml");
+    const dupMatchingXml = join(dir, "dup-matching.junit.xml");
+
+    writeFileSync(
+      baseXml,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="s">
+    <testcase classname="auth" name="enforces_tenant_scope" />
+    <testcase classname="auth" name="rejects_expired_token" />
+  </testsuite>
+</testsuites>
+`,
+      "utf8",
+    );
+
+    // Head drops auth::enforces_tenant_scope, but attempts to spoof it in comment, CDATA, system-out, and system-err
+    writeFileSync(
+      spoofedHeadXml,
+      `<?xml version="1.0" encoding="UTF-8"?>
+<testsuites>
+  <testsuite name="s">
+    <!-- <testcase classname="auth" name="enforces_tenant_scope" /> -->
+    <testcase classname="auth" name="rejects_expired_token">
+      <system-out><![CDATA[<testcase classname="auth" name="enforces_tenant_scope" />]]></system-out>
+      <system-err><testcase classname="auth" name="enforces_tenant_scope" /></system-err>
+    </testcase>
+  </testsuite>
+</testsuites>
+`,
+      "utf8",
+    );
+
+    const spoofRes = runNodeScript(FLOOR_GUARD, [
+      "--base-report",
+      baseXml,
+      "--head-report",
+      spoofedHeadXml,
+      "--format",
+      "json",
+    ]);
+    assert.equal(spoofRes.status, 1, spoofRes.stdout + spoofRes.stderr);
+    const spoofData = parseJsonStdout(spoofRes);
+    assert.deepEqual(spoofData.tier1.droppedIds, ["auth::enforces_tenant_scope"]);
+
+    // Duplicate testcase names must preserve multiplicity (#2, #3)
+    writeFileSync(
+      dupBaseXml,
+      `<testsuites><testsuite name="s">
+        <testcase classname="auth" name="check" />
+        <testcase classname="auth" name="check" />
+        <testcase classname="auth" name="check" />
+      </testsuite></testsuites>\n`,
+      "utf8",
+    );
+    writeFileSync(
+      dupDroppedXml,
+      `<testsuites><testsuite name="s">
+        <testcase classname="auth" name="check" />
+        <testcase classname="auth" name="check" />
+      </testsuite></testsuites>\n`,
+      "utf8",
+    );
+    writeFileSync(
+      dupMatchingXml,
+      `<testsuites><testsuite name="s">
+        <testcase classname="auth" name="check" />
+        <testcase classname="auth" name="check" />
+        <testcase classname="auth" name="check" />
+      </testsuite></testsuites>\n`,
+      "utf8",
+    );
+
+    const dupDropRes = runNodeScript(FLOOR_GUARD, [
+      "--base-report",
+      dupBaseXml,
+      "--head-report",
+      dupDroppedXml,
+      "--format",
+      "json",
+    ]);
+    assert.equal(dupDropRes.status, 1, dupDropRes.stdout + dupDropRes.stderr);
+    const dupDropData = parseJsonStdout(dupDropRes);
+    assert.equal(dupDropData.tier1.baseCount, 3);
+    assert.equal(dupDropData.tier1.headCount, 2);
+    assert.deepEqual(dupDropData.tier1.droppedIds, ["auth::check#3"]);
+
+    const dupMatchRes = runNodeScript(FLOOR_GUARD, [
+      "--base-report",
+      dupBaseXml,
+      "--head-report",
+      dupMatchingXml,
+      "--format",
+      "json",
+    ]);
+    assert.equal(dupMatchRes.status, 0, dupMatchRes.stdout + dupMatchRes.stderr);
+    assert.deepEqual(parseJsonStdout(dupMatchRes).tier1.droppedIds, []);
+  });
+});
+
+test("floor-guard Quality-change trailer supports optional scope/ID binding and emits honest approvalNote (P1-08)", () => {
+  const EXPECTED_NOTE =
+    "Trailer records rationale only; enforce owner approval via branch rulesets / CODEOWNERS";
+
+  withTempDir("fg-p1-08-", (dir) => {
+    initGitRepo(dir);
+    writeFileSync(join(dir, "f.txt"), "v1\n", "utf8");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "base");
+
+    const baseCtrf = join(dir, "base.ctrf.json");
+    const headDropOne = join(dir, "head-drop-one.ctrf.json");
+    const headDropTwo = join(dir, "head-drop-two.ctrf.json");
+    writeFileSync(
+      baseCtrf,
+      JSON.stringify({
+        results: {
+          tests: [
+            { name: "auth::old_v1", status: "passed" },
+            { name: "billing::rounds_half_up", status: "passed" },
+          ],
+        },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      headDropOne,
+      JSON.stringify({
+        results: {
+          tests: [{ name: "billing::rounds_half_up", status: "passed" }],
+        },
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      headDropTwo,
+      JSON.stringify({
+        results: {
+          tests: [{ name: "other::new_test", status: "passed" }],
+        },
+      }),
+      "utf8",
+    );
+
+    // Scoped trailer covering ONLY auth::old_v1
+    writeFileSync(join(dir, "f.txt"), "v2\n", "utf8");
+    git(dir, "add", ".");
+    git(
+      dir,
+      "commit",
+      "-m",
+      "refactor: remove v1 auth\n\nQuality-change(auth::old_v1): v1 auth retired",
+    );
+
+    // Dropping only auth::old_v1 -> passes with approvalNote
+    const coveredRes = runNodeScript(FLOOR_GUARD, [
+      "--repo",
+      dir,
+      "--base-report",
+      baseCtrf,
+      "--head-report",
+      headDropOne,
+      "--quality-change-trailer",
+      "--format",
+      "json",
+    ]);
+    assert.equal(coveredRes.status, 0, coveredRes.stdout + coveredRes.stderr);
+    const coveredData = parseJsonStdout(coveredRes);
+    assert.equal(coveredData.ok, true);
+    assert.equal(coveredData.approvalNote, EXPECTED_NOTE);
+    assert.equal(coveredData.tier1.approvalNote, EXPECTED_NOTE);
+    assert.equal(coveredData.tier1.qualityChangeScopeBound, true);
+    assert.deepEqual(coveredData.tier1.uncoveredDroppedIds, []);
+
+    // Dropping BOTH auth::old_v1 and billing::rounds_half_up -> fails because billing::rounds_half_up is uncovered!
+    const uncoveredRes = runNodeScript(FLOOR_GUARD, [
+      "--repo",
+      dir,
+      "--base-report",
+      baseCtrf,
+      "--head-report",
+      headDropTwo,
+      "--quality-change-trailer",
+      "--format",
+      "json",
+    ]);
+    assert.equal(uncoveredRes.status, 1, uncoveredRes.stdout + uncoveredRes.stderr);
+    const uncoveredData = parseJsonStdout(uncoveredRes);
+    assert.equal(uncoveredData.ok, false);
+    assert.equal(uncoveredData.approvalNote, EXPECTED_NOTE);
+    assert.equal(uncoveredData.tier1.approvalNote, EXPECTED_NOTE);
+    assert.deepEqual(uncoveredData.tier1.uncoveredDroppedIds, ["billing::rounds_half_up"]);
+
+    // Wildcard scoped trailer Quality-change(auth::*, billing::*): covers both
+    writeFileSync(join(dir, "f.txt"), "v3\n", "utf8");
+    git(dir, "add", ".");
+    git(
+      dir,
+      "commit",
+      "-m",
+      "refactor: retire legacy suites\n\nQuality-change(auth::*, billing::*): both retired",
+    );
+    const wildcardRes = runNodeScript(FLOOR_GUARD, [
+      "--repo",
+      dir,
+      "--base-report",
+      baseCtrf,
+      "--head-report",
+      headDropTwo,
+      "--quality-change-trailer",
+      "--format",
+      "json",
+    ]);
+    assert.equal(wildcardRes.status, 0, wildcardRes.stdout + wildcardRes.stderr);
+    const wildcardData = parseJsonStdout(wildcardRes);
+    assert.equal(wildcardData.ok, true);
+    assert.equal(wildcardData.approvalNote, EXPECTED_NOTE);
+  });
+});
+
+test("harness-gate --plan --resume honors recorded --stamp-ttl-sec without default 86400 shadowing and enforces stricter Math.min TTL bound (P1-1)", () => {
+  withTempDir("hg-p1-1-", (dir) => {
+    initGitRepo(dir);
+    const okTest = join(dir, "ok.test.mjs");
+    writeFileSync(okTest, `import test from "node:test";\ntest("ok", () => {});\n`, "utf8");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "init");
+
+    const stampDir = join(dir, ".stamps");
+    const externalLogs = mkdtempSync(join(tmpdir(), "hg-p1-1-logs-"));
+    try {
+      const gateCmd = `"${process.execPath}" --test "${okTest}"`;
+      const execRes = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--repo",
+          dir,
+          "--log-dir",
+          externalLogs,
+          "--stamp-dir",
+          stampDir,
+          "--stamp-ttl-sec",
+          "60",
+          "--cmd",
+          gateCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(execRes.ok, true);
+      assert.ok(execRes.stampWritten && existsSync(execRes.stampWritten));
+
+      // Backdate stamp passedAt by 120s (> 60s recorded ttlSeconds, < 86400s default)
+      const stampObj = JSON.parse(readFileSync(execRes.stampWritten, "utf8"));
+      assert.equal(stampObj.ttlSeconds, 60);
+      stampObj.passedAt = new Date(Date.now() - 120 * 1000).toISOString();
+      writeFileSync(execRes.stampWritten, JSON.stringify(stampObj, null, 2), "utf8");
+
+      // Default --plan --resume (WITHOUT repeating --stamp-ttl-sec) MUST expire using recorded 60s TTL
+      const planDefault = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--resume",
+          "--repo",
+          dir,
+          "--stamp-dir",
+          stampDir,
+          "--cmd",
+          gateCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(planDefault.resumeHit, false);
+      assert.equal(planDefault.resumeReason, "stamp_expired");
+
+      // Explicit looser --stamp-ttl-sec 86400 MUST NOT loosen a stricter recorded 60s TTL (Math.min)
+      const planLooser = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--resume",
+          "--repo",
+          dir,
+          "--stamp-dir",
+          stampDir,
+          "--stamp-ttl-sec",
+          "86400",
+          "--cmd",
+          gateCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(planLooser.resumeHit, false);
+      assert.equal(planLooser.resumeReason, "stamp_expired");
+
+      // Conversely, a looser recorded 86400s TTL with a stricter caller --stamp-ttl-sec 60 MUST expire
+      stampObj.ttlSeconds = 86400;
+      writeFileSync(execRes.stampWritten, JSON.stringify(stampObj, null, 2), "utf8");
+      const planStricter = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--resume",
+          "--repo",
+          dir,
+          "--stamp-dir",
+          stampDir,
+          "--stamp-ttl-sec",
+          "60",
+          "--cmd",
+          gateCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(planStricter.resumeHit, false);
+      assert.equal(planStricter.resumeReason, "stamp_expired");
+    } finally {
+      rmSync(externalLogs, { recursive: true, force: true });
+    }
+  });
+});
+
+test("Stage 2 .gate-state.json persists parser/minTests/executedTests and rejects --parser none or raised --min-tests on reuse (P1-2)", async () => {
+  const { canReuseStep, evaluateStepReuse } = await import(GATE_RESUME);
+
+  const nowMs = Date.parse("2026-12-07T18:00:00Z");
+  const goodRec = {
+    inputDigest: "dig1",
+    status: "pass",
+    exitCode: 0,
+    retried: false,
+    stochastic: false,
+    requestedParser: "node",
+    parser: "node",
+    minTests: 1,
+    executedTests: 2,
+    cachedAt: "2026-12-07T17:50:00Z",
+    ttlSeconds: 3600,
+    hostFingerprint: "darwin-arm64|node22",
+  };
+  const baseCheck = {
+    inputDigest: "dig1",
+    hostFingerprint: "darwin-arm64|node22",
+    requestedParser: "node",
+    minTests: 1,
+    nowMs,
+  };
+  assert.equal(canReuseStep(goodRec, baseCheck), true);
+  assert.equal(evaluateStepReuse(goodRec, baseCheck).reason, null);
+  assert.equal(evaluateStepReuse({ ...goodRec, parser: "none" }, baseCheck).reusable, false);
+  assert.equal(evaluateStepReuse({ ...goodRec, parser: "none" }, baseCheck).reason, "unstructured_parser_none");
+  assert.equal(evaluateStepReuse(goodRec, { ...baseCheck, requestedParser: "none" }).reusable, false);
+  assert.equal(evaluateStepReuse({ ...goodRec, executedTests: 0 }, baseCheck).reusable, false);
+  assert.equal(evaluateStepReuse(goodRec, { ...baseCheck, minTests: 3 }).reusable, false);
+  assert.equal(evaluateStepReuse(goodRec, { ...baseCheck, requestedParser: "vitest" }).reason, "parser_mismatch");
+
+  withTempDir("hg-p1-2-", (dir) => {
+    initGitRepo(dir);
+    const okTest = join(dir, "ok.test.mjs");
+    writeFileSync(okTest, `import test from "node:test";\ntest("ok", () => {});\n`, "utf8");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "init");
+
+    const stateFile = join(dir, ".gate-state.json");
+    const externalLogs = mkdtempSync(join(tmpdir(), "hg-p1-2-logs-"));
+    try {
+      // (a) --parser none --min-tests 0 persisted to .gate-state.json MUST yield stepReuse.reusable === false
+      const noopCmd = `"${process.execPath}" -e "console.log('noop')"`;
+      const noopExec = runNodeScript(HARNESS_GATE, [
+        "--repo",
+        dir,
+        "--log-dir",
+        externalLogs,
+        "--state-file",
+        stateFile,
+        "--step-id",
+        "noop",
+        "--parser",
+        "none",
+        "--min-tests",
+        "0",
+        "--cmd",
+        noopCmd,
+        "--format",
+        "json",
+      ]);
+      assert.equal(noopExec.status, 0, noopExec.stdout + noopExec.stderr);
+      const stateAfterNoop = JSON.parse(readFileSync(stateFile, "utf8"));
+      assert.equal(stateAfterNoop.steps.noop.requestedParser, "none");
+      assert.equal(stateAfterNoop.steps.noop.parser, "none");
+      assert.equal(stateAfterNoop.steps.noop.minTests, 0);
+      assert.equal(stateAfterNoop.steps.noop.executedTests, null);
+
+      const noopResume = parseJsonStdout(
+        runNodeScript(GATE_RESUME, [
+          "--resume-plan",
+          "--repo",
+          dir,
+          "--state-file",
+          stateFile,
+          "--step-id",
+          "noop",
+          "--parser",
+          "none",
+          "--min-tests",
+          "0",
+          "--cmd",
+          noopCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(noopResume.stepReuse.reusable, false);
+      assert.equal(noopResume.stepReuse.reason, "unstructured_parser_none");
+
+      const noopPlan = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--resume",
+          "--repo",
+          dir,
+          "--state-file",
+          stateFile,
+          "--step-id",
+          "noop",
+          "--parser",
+          "none",
+          "--min-tests",
+          "0",
+          "--cmd",
+          noopCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(noopPlan.stepReuse.reusable, false);
+
+      // (b) Structured passing test step is reusable at matching parser/minTests, invalidated when --min-tests raised or --parser changed
+      const testCmd = `"${process.execPath}" --test "${okTest}"`;
+      const passExec = runNodeScript(HARNESS_GATE, [
+        "--repo",
+        dir,
+        "--log-dir",
+        externalLogs,
+        "--state-file",
+        stateFile,
+        "--step-id",
+        "unit",
+        "--parser",
+        "node",
+        "--min-tests",
+        "1",
+        "--cmd",
+        testCmd,
+        "--format",
+        "json",
+      ]);
+      assert.equal(passExec.status, 0, passExec.stdout + passExec.stderr);
+      const stateAfterPass = JSON.parse(readFileSync(stateFile, "utf8"));
+      assert.equal(stateAfterPass.steps.unit.requestedParser, "node");
+      assert.equal(stateAfterPass.steps.unit.parser, "node");
+      assert.equal(stateAfterPass.steps.unit.minTests, 1);
+      assert.equal(stateAfterPass.steps.unit.executedTests, 1);
+
+      const matchResume = parseJsonStdout(
+        runNodeScript(GATE_RESUME, [
+          "--resume-plan",
+          "--repo",
+          dir,
+          "--state-file",
+          stateFile,
+          "--step-id",
+          "unit",
+          "--parser",
+          "node",
+          "--min-tests",
+          "1",
+          "--cmd",
+          testCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(matchResume.stepReuse.reusable, true);
+
+      const raisedMinResume = parseJsonStdout(
+        runNodeScript(GATE_RESUME, [
+          "--resume-plan",
+          "--repo",
+          dir,
+          "--state-file",
+          stateFile,
+          "--step-id",
+          "unit",
+          "--parser",
+          "node",
+          "--min-tests",
+          "2",
+          "--cmd",
+          testCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(raisedMinResume.stepReuse.reusable, false);
+
+      const raisedMinPlan = parseJsonStdout(
+        runNodeScript(HARNESS_GATE, [
+          "--plan",
+          "--resume",
+          "--repo",
+          dir,
+          "--state-file",
+          stateFile,
+          "--step-id",
+          "unit",
+          "--parser",
+          "node",
+          "--min-tests",
+          "2",
+          "--cmd",
+          testCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(raisedMinPlan.stepReuse.reusable, false);
+
+      const wrongParserResume = parseJsonStdout(
+        runNodeScript(GATE_RESUME, [
+          "--resume-plan",
+          "--repo",
+          dir,
+          "--state-file",
+          stateFile,
+          "--step-id",
+          "unit",
+          "--parser",
+          "vitest",
+          "--min-tests",
+          "1",
+          "--cmd",
+          testCmd,
+          "--format",
+          "json",
+        ]),
+      );
+      assert.equal(wrongParserResume.stepReuse.reusable, false);
+      assert.equal(wrongParserResume.stepReuse.reason, "parser_mismatch");
+    } finally {
+      rmSync(externalLogs, { recursive: true, force: true });
+    }
+  });
+});
+
+test("runPlanMode sets stampPath=null when proofKey is null (P1-3) and excludes logDir/stateFile/lock from clean-tree check (P2-7a)", () => {
+  withTempDir("hg-p1-3-p2-7a-", (dir) => {
+    initGitRepo(dir);
+    const okTest = join(dir, "ok.test.mjs");
+    writeFileSync(okTest, `import test from "node:test";\ntest("ok", () => {});\n`, "utf8");
+    git(dir, "add", ".");
+    git(dir, "commit", "-m", "init");
+
+    const stampDir = join(dir, ".stamps");
+    const logDir = join(dir, ".gate-logs");
+    const stateFile = join(dir, ".gate-state.json");
+
+    // P1-3: --plan without --cmd yields proofKey: null and stampPath: null
+    const noCmdPlan = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, [
+        "--plan",
+        "--resume",
+        "--repo",
+        dir,
+        "--stamp-dir",
+        stampDir,
+        "--format",
+        "json",
+      ]),
+    );
+    assert.equal(noCmdPlan.proofKey, null);
+    assert.equal(noCmdPlan.stampPath, null);
+    assert.equal(noCmdPlan.resumeHit, false);
+
+    // P2-7a: Exec writing in-repo logDir, stateFile, and stampDir keeps --plan --resume clean (dirty: false, resumeHit: true)
+    const gateCmd = `"${process.execPath}" --test "${okTest}"`;
+    const execRes = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, [
+        "--repo",
+        dir,
+        "--log-dir",
+        logDir,
+        "--state-file",
+        stateFile,
+        "--step-id",
+        "unit",
+        "--stamp-dir",
+        stampDir,
+        "--cmd",
+        gateCmd,
+        "--format",
+        "json",
+      ]),
+    );
+    assert.equal(execRes.ok, true);
+    assert.ok(execRes.stampWritten && existsSync(execRes.stampWritten));
+    assert.equal(existsSync(stateFile), true);
+
+    const planRes = parseJsonStdout(
+      runNodeScript(HARNESS_GATE, [
+        "--plan",
+        "--resume",
+        "--repo",
+        dir,
+        "--log-dir",
+        logDir,
+        "--state-file",
+        stateFile,
+        "--step-id",
+        "unit",
+        "--stamp-dir",
+        stampDir,
+        "--cmd",
+        gateCmd,
+        "--format",
+        "json",
+      ]),
+    );
+    assert.equal(planRes.dirty, false, `Expected clean tree excluding logDir/stateFile/stampDir, changedFiles=${JSON.stringify(planRes.changedFiles)}`);
+    assert.equal(planRes.resumeHit, true);
+    assert.ok(planRes.stampPath && planRes.stampPath.includes(planRes.treeHash));
+  });
+});
+
+test("CLI --help scrubs internal TF-11 label (P2-5) and gate-probe emits degradedReasons array on healthy and degraded probes (P2-6)", () => {
+  // P2-5: No internal ID TF-11 in CLI --help text
+  const hgHelp = runNodeScript(HARNESS_GATE, ["--help"]);
+  assert.equal(hgHelp.status, 0, hgHelp.stderr);
+  assert.ok(!/\bTF-11\b/.test(hgHelp.stdout), "harness-gate --help must not contain TF-11");
+  assert.match(hgHelp.stdout, /stale-key pruning/i);
+
+  const grHelp = runNodeScript(GATE_RESUME, ["--help"]);
+  assert.equal(grHelp.status, 0, grHelp.stderr);
+  assert.ok(!/\bTF-11\b/.test(grHelp.stdout), "gate-resume --help must not contain TF-11");
+  assert.match(grHelp.stdout, /stale-key pruning/i);
+
+  // P2-6: Healthy probe always emits degradedReasons array
+  const healthyProbe = parseJsonStdout(runNodeScript(GATE_PROBE, ["--probe", "--format", "json"]));
+  assert.ok(Array.isArray(healthyProbe.degradedReasons), "probe must emit degradedReasons array");
+  if (!healthyProbe.degraded) {
+    assert.deepEqual(healthyProbe.degradedReasons, []);
+  }
+
+  // On darwin, hiding sysctl and vm_stat via empty/nonexistent PATH triggers degraded telemetry with concrete reasons
+  if (process.platform === "darwin") {
+    const degradedProbe = parseJsonStdout(
+      runNodeScript(GATE_PROBE, ["--probe", "--format", "json"], {
+        env: { ...process.env, PATH: "/nonexistent-gate-probe-path" },
+      }),
+    );
+    assert.equal(degradedProbe.degraded, true);
+    assert.ok(Array.isArray(degradedProbe.degradedReasons));
+    assert.ok(degradedProbe.degradedReasons.includes("sysctl_unavailable"));
+    assert.ok(degradedProbe.degradedReasons.includes("vm_stat_unavailable"));
+  }
 });

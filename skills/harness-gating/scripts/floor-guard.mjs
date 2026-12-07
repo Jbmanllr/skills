@@ -73,14 +73,17 @@ function runGit(repoDir, args) {
 }
 
 function decodeXmlEntities(text) {
-  return text
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'")
-    .replace(/&lt;/g, "<")
-    .replace(/&gt;/g, ">")
-    .replace(/&#x([0-9a-fA-F]+);/g, (_, hex) => String.fromCodePoint(parseInt(hex, 16)))
-    .replace(/&#([0-9]+);/g, (_, dec) => String.fromCodePoint(parseInt(dec, 10)))
-    .replace(/&amp;/g, "&");
+  return String(text).replace(/&(?:quot|apos|lt|gt|amp|#x[0-9a-fA-F]+|#[0-9]+);/g, (entity) => {
+    if (entity === "&quot;") return '"';
+    if (entity === "&apos;") return "'";
+    if (entity === "&lt;") return "<";
+    if (entity === "&gt;") return ">";
+    if (entity === "&amp;") return "&";
+    const cp = entity.startsWith("&#x")
+      ? parseInt(entity.slice(3, -1), 16)
+      : parseInt(entity.slice(2, -1), 10);
+    return Number.isInteger(cp) && cp >= 0 && cp <= 0x10ffff ? String.fromCodePoint(cp) : entity;
+  });
 }
 
 function detectReportFormat(rawText) {
@@ -118,26 +121,231 @@ function detectReportFormat(rawText) {
   throw new Error("Unable to auto-detect report format (expected JUnit XML, CTRF JSON, or go test -json)");
 }
 
-function parseJunitIds(rawText) {
-  if (!/<(?:testsuites|testsuite|testcase)\b/i.test(rawText)) {
-    throw new Error("Invalid JUnit XML: missing <testsuites>, <testsuite>, or <testcase> element");
-  }
-  const ids = new Set();
-  const tagRe = /<testcase\b([^>]*?)\/?>/gi;
-  const attrRe = /([A-Za-z_][\w:.-]*)\s*=\s*(?:"([^"]*)"|'([^']*)')/g;
-  let tagMatch;
-  while ((tagMatch = tagRe.exec(rawText)) !== null) {
-    const attrsRaw = tagMatch[1] ?? "";
-    const attrs = {};
-    attrRe.lastIndex = 0;
-    let attrMatch;
-    while ((attrMatch = attrRe.exec(attrsRaw)) !== null) {
-      attrs[attrMatch[1]] = decodeXmlEntities(attrMatch[2] ?? attrMatch[3] ?? "");
+function parseXmlAttributesLinear(attrText) {
+  const attrs = {};
+  const len = attrText.length;
+  let i = 0;
+  while (i < len) {
+    while (i < len && attrText.charCodeAt(i) <= 32) i += 1;
+    if (i >= len) break;
+    const nameStart = i;
+    while (i < len) {
+      const c = attrText.charCodeAt(i);
+      if (c <= 32 || c === 61 || c === 47 || c === 62) break;
+      i += 1;
     }
-    const name = (attrs.name ?? "").trim();
-    if (!name) continue;
-    const classname = (attrs.classname ?? "").trim();
-    ids.add(classname ? `${classname}::${name}` : name);
+    const name = attrText.slice(nameStart, i);
+    while (i < len && attrText.charCodeAt(i) <= 32) i += 1;
+    if (!name || i >= len || attrText.charCodeAt(i) !== 61) {
+      while (i < len && attrText.charCodeAt(i) > 32) i += 1;
+      continue;
+    }
+    i += 1;
+    while (i < len && attrText.charCodeAt(i) <= 32) i += 1;
+    if (i >= len) break;
+    const quote = attrText[i];
+    if (quote === '"' || quote === "'") {
+      i += 1;
+      const valStart = i;
+      const endQuote = attrText.indexOf(quote, i);
+      if (endQuote === -1) {
+        attrs[name] = decodeXmlEntities(attrText.slice(valStart));
+        break;
+      }
+      attrs[name] = decodeXmlEntities(attrText.slice(valStart, endQuote));
+      i = endQuote + 1;
+    } else {
+      const valStart = i;
+      while (i < len && attrText.charCodeAt(i) > 32) i += 1;
+      attrs[name] = decodeXmlEntities(attrText.slice(valStart, i));
+    }
+  }
+  return attrs;
+}
+
+function parseJunitIds(rawText) {
+  const ids = new Set();
+  const baseCounts = new Map();
+  const len = rawText.length;
+  let pos = 0;
+  let hasRootMarker = false;
+  let skipElement = null;
+
+  while (pos < len) {
+    const lt = rawText.indexOf("<", pos);
+    if (lt === -1) break;
+
+    // 1. Strip XML comments <!-- ... -->
+    if (rawText.startsWith("<!--", lt)) {
+      const endComment = rawText.indexOf("-->", lt + 4);
+      if (endComment === -1) {
+        throw new Error("Invalid JUnit XML: unterminated XML comment");
+      }
+      pos = endComment + 3;
+      continue;
+    }
+
+    // 2. Strip CDATA sections <![CDATA[ ... ]]>
+    if (rawText.startsWith("<![CDATA[", lt)) {
+      const endCdata = rawText.indexOf("]]>", lt + 9);
+      if (endCdata === -1) {
+        throw new Error("Invalid JUnit XML: unterminated CDATA section");
+      }
+      pos = endCdata + 3;
+      continue;
+    }
+
+    // 3. Skip everything inside <system-out> or <system-err> until its closing tag
+    if (skipElement !== null) {
+      if (rawText[lt + 1] === "/") {
+        let nameEnd = lt + 2;
+        while (nameEnd < len) {
+          const c = rawText.charCodeAt(nameEnd);
+          if (c <= 32 || c === 62) break;
+          nameEnd += 1;
+        }
+        const closeName = rawText.slice(lt + 2, nameEnd).toLowerCase();
+        if (closeName === skipElement) {
+          const closeGt = rawText.indexOf(">", nameEnd);
+          if (closeGt === -1) {
+            throw new Error(`Invalid JUnit XML: unterminated </${skipElement}> tag`);
+          }
+          skipElement = null;
+          pos = closeGt + 1;
+          continue;
+        }
+      }
+      pos = lt + 1;
+      continue;
+    }
+
+    // 4. Processing instructions <? ... ?>
+    if (rawText.startsWith("<?", lt)) {
+      const endPi = rawText.indexOf("?>", lt + 2);
+      if (endPi === -1) {
+        throw new Error("Invalid JUnit XML: unterminated processing instruction");
+      }
+      pos = endPi + 2;
+      continue;
+    }
+
+    // 5. DOCTYPE / declarations <! ... >
+    if (rawText.startsWith("<!", lt)) {
+      let i = lt + 2;
+      let bracketDepth = 0;
+      let inQuote = null;
+      let declEnd = -1;
+      while (i < len) {
+        const ch = rawText[i];
+        if (inQuote !== null) {
+          if (ch === inQuote) inQuote = null;
+        } else if (ch === '"' || ch === "'") {
+          inQuote = ch;
+        } else if (ch === "[") {
+          bracketDepth += 1;
+        } else if (ch === "]" && bracketDepth > 0) {
+          bracketDepth -= 1;
+        } else if (ch === ">" && bracketDepth === 0) {
+          declEnd = i;
+          break;
+        }
+        i += 1;
+      }
+      if (declEnd === -1) {
+        throw new Error("Invalid JUnit XML: unterminated declaration");
+      }
+      pos = declEnd + 1;
+      continue;
+    }
+
+    // 6. Closing tags </name>
+    if (rawText[lt + 1] === "/") {
+      const closeGt = rawText.indexOf(">", lt + 2);
+      if (closeGt === -1) {
+        throw new Error("Invalid JUnit XML: unterminated closing tag");
+      }
+      pos = closeGt + 1;
+      continue;
+    }
+
+    // 7. Opening or self-closing tag
+    let nameEnd = lt + 1;
+    while (nameEnd < len) {
+      const c = rawText.charCodeAt(nameEnd);
+      if (c <= 32 || c === 47 || c === 62) break;
+      nameEnd += 1;
+    }
+    const tagName = rawText.slice(lt + 1, nameEnd);
+    if (!tagName) {
+      pos = lt + 1;
+      continue;
+    }
+    const lowerName = tagName.toLowerCase();
+
+    let tagEnd = -1;
+    let inQuote = null;
+    let lastNonSpaceOutsideQuote = "";
+    let lastNonSpaceIdx = -1;
+    for (let i = nameEnd; i < len; i += 1) {
+      const ch = rawText[i];
+      if (inQuote !== null) {
+        if (ch === inQuote) {
+          inQuote = null;
+          lastNonSpaceOutsideQuote = ch;
+          lastNonSpaceIdx = i;
+        }
+      } else if (ch === '"' || ch === "'") {
+        inQuote = ch;
+      } else if (ch === ">") {
+        tagEnd = i;
+        break;
+      } else if (rawText.charCodeAt(i) > 32) {
+        lastNonSpaceOutsideQuote = ch;
+        lastNonSpaceIdx = i;
+      }
+    }
+    if (tagEnd === -1) {
+      throw new Error(`Invalid JUnit XML: unterminated <${tagName}> tag`);
+    }
+
+    const selfClosing = lastNonSpaceOutsideQuote === "/";
+    const attrsEnd = selfClosing && lastNonSpaceIdx >= nameEnd ? lastNonSpaceIdx : tagEnd;
+    const attrsRaw = rawText.slice(nameEnd, attrsEnd);
+
+    if (lowerName === "testsuites" || lowerName === "testsuite" || lowerName === "testcase") {
+      hasRootMarker = true;
+    }
+
+    if (lowerName === "system-out" || lowerName === "system-err") {
+      if (!selfClosing) {
+        skipElement = lowerName;
+      }
+    } else if (lowerName === "testcase") {
+      const attrs = parseXmlAttributesLinear(attrsRaw);
+      const name = (attrs.name ?? "").trim();
+      if (name) {
+        const classname = (attrs.classname ?? "").trim();
+        const baseId = classname ? `${classname}::${name}` : name;
+        let occurrence = (baseCounts.get(baseId) ?? 0) + 1;
+        baseCounts.set(baseId, occurrence);
+        let resolvedId = occurrence === 1 ? baseId : `${baseId}#${occurrence}`;
+        while (ids.has(resolvedId)) {
+          occurrence += 1;
+          baseCounts.set(baseId, occurrence);
+          resolvedId = `${baseId}#${occurrence}`;
+        }
+        ids.add(resolvedId);
+      }
+    }
+
+    pos = tagEnd + 1;
+  }
+
+  if (skipElement !== null) {
+    throw new Error(`Invalid JUnit XML: unclosed <${skipElement}> element`);
+  }
+  if (!hasRootMarker) {
+    throw new Error("Invalid JUnit XML: missing <testsuites>, <testsuite>, or <testcase> element");
   }
   return ids;
 }
@@ -213,13 +421,110 @@ function parseReportFile(reportPath, requestedFormat) {
   return { format, ids };
 }
 
-function checkQualityChangeTrailer(repoDir, baseRef) {
+const QUALITY_CHANGE_APPROVAL_NOTE =
+  "Trailer records rationale only; enforce owner approval via branch rulesets / CODEOWNERS";
+
+function matchesQualityChangeScope(testId, scopePattern) {
+  const pat = String(scopePattern ?? "").trim();
+  if (!pat) return false;
+  if (pat === "*" || pat === testId) return true;
+  if (pat.endsWith("::") && testId.startsWith(pat)) return true;
+  if (pat.includes("*")) {
+    const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    return new RegExp(`^${escaped}$`).test(testId);
+  }
+  return false;
+}
+
+function parseQualityChangeTrailers(commitMessages) {
+  const trailers = [];
+  const lineRe = /^\s*Quality-change(?:\(([^)]+)\))?:\s*(.+)$/gim;
+  let m;
+  while ((m = lineRe.exec(commitMessages)) !== null) {
+    const parenScopeRaw = (m[1] ?? "").trim();
+    let rationale = (m[2] ?? "").trim();
+    if (!rationale) continue;
+
+    let scopes = null;
+    if (parenScopeRaw) {
+      const parts = parenScopeRaw
+        .split(",")
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 0) {
+        scopes = parts;
+      }
+    } else {
+      const bracketM = /^\[([^\]]+)\]\s+(\S.*)$/.exec(rationale);
+      const kvM = /^(?:ids|scope)=([^\s]+)\s+(\S.*)$/i.exec(rationale);
+      if (bracketM) {
+        const parts = bracketM[1]
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parts.length > 0) {
+          scopes = parts;
+          rationale = bracketM[2].trim();
+        }
+      } else if (kvM) {
+        const parts = kvM[1]
+          .split(",")
+          .map((s) => s.trim())
+          .filter(Boolean);
+        if (parts.length > 0) {
+          scopes = parts;
+          rationale = kvM[2].trim();
+        }
+      }
+    }
+    trailers.push({ scopes, rationale });
+  }
+  return trailers;
+}
+
+function checkQualityChangeTrailer(repoDir, baseRef, droppedIds = []) {
   const args = baseRef ? ["log", "--format=%B", `${baseRef}..HEAD`] : ["log", "-1", "--format=%B", "HEAD"];
   const res = runGit(repoDir, args);
   if (res.status !== 0) {
-    return false;
+    return {
+      found: false,
+      scopeBound: false,
+      scopes: [],
+      coveredAll: false,
+      uncoveredDroppedIds: [...droppedIds],
+    };
   }
-  return /^\s*Quality-change:\s*\S+/im.test(res.stdout);
+  const trailers = parseQualityChangeTrailers(res.stdout);
+  if (trailers.length === 0) {
+    return {
+      found: false,
+      scopeBound: false,
+      scopes: [],
+      coveredAll: false,
+      uncoveredDroppedIds: [...droppedIds],
+    };
+  }
+  const hasUnscoped = trailers.some((t) => t.scopes === null);
+  if (hasUnscoped) {
+    return {
+      found: true,
+      scopeBound: false,
+      scopes: [],
+      coveredAll: true,
+      uncoveredDroppedIds: [],
+    };
+  }
+  const declaredScopes = [...new Set(trailers.flatMap((t) => t.scopes ?? []))].sort();
+  const uncoveredDroppedIds = droppedIds.filter(
+    (id) => !declaredScopes.some((scope) => matchesQualityChangeScope(id, scope)),
+  );
+  return {
+    found: true,
+    scopeBound: true,
+    scopes: declaredScopes,
+    coveredAll: uncoveredDroppedIds.length === 0,
+    uncoveredDroppedIds,
+  };
 }
 
 // ============================================================================
@@ -1147,6 +1452,9 @@ function formatTextReport(result) {
     }
     if (result.tier1.qualityChangeTrailerChecked) {
       lines.push(`    - Quality-change trailer found: ${result.tier1.qualityChangeTrailerFound}`);
+      if (result.tier1.approvalNote) {
+        lines.push(`    - Note: ${result.tier1.approvalNote}`);
+      }
     }
   }
   if (result.tier2) {
@@ -1256,7 +1564,16 @@ function main() {
       const addedIds = [...headParsed.ids].filter((id) => !baseParsed.ids.has(id)).sort();
 
       const trailerChecked = Boolean(opts["quality-change-trailer"]);
-      const trailerFound = trailerChecked ? checkQualityChangeTrailer(repoDir, opts.base ?? null) : false;
+      const trailerInfo = trailerChecked
+        ? checkQualityChangeTrailer(repoDir, opts.base ?? null, droppedIds)
+        : {
+            found: false,
+            scopeBound: false,
+            scopes: [],
+            coveredAll: false,
+            uncoveredDroppedIds: [...droppedIds],
+          };
+      const trailerFound = trailerInfo.found;
 
       tier1 = {
         format: baseParsed.format,
@@ -1266,10 +1583,22 @@ function main() {
         addedIds,
         qualityChangeTrailerChecked: trailerChecked,
         qualityChangeTrailerFound: trailerFound,
+        ...(trailerChecked
+          ? {
+              qualityChangeScopeBound: trailerInfo.scopeBound,
+              qualityChangeScopes: trailerInfo.scopes,
+              uncoveredDroppedIds: trailerInfo.uncoveredDroppedIds,
+              approvalNote: QUALITY_CHANGE_APPROVAL_NOTE,
+            }
+          : {}),
       };
 
-      if (droppedIds.length > 0 && !(trailerChecked && trailerFound)) {
-        errors.push(`Dropped ${droppedIds.length} test ID(s): ${droppedIds.join(", ")}`);
+      if (droppedIds.length > 0 && !(trailerChecked && trailerFound && trailerInfo.coveredAll)) {
+        const missingIds =
+          trailerChecked && trailerFound && trailerInfo.scopeBound
+            ? trailerInfo.uncoveredDroppedIds
+            : droppedIds;
+        errors.push(`Dropped ${missingIds.length} test ID(s): ${missingIds.join(", ")}`);
       }
     }
 
@@ -1303,6 +1632,7 @@ function main() {
       tier1Reports: hasTier1,
       tier2DiffOrFiles: hasFiles || hasBaseRef,
     },
+    ...(tier1?.qualityChangeTrailerChecked ? { approvalNote: QUALITY_CHANGE_APPROVAL_NOTE } : {}),
     tier1,
     tier2,
     errors,

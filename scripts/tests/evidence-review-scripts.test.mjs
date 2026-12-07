@@ -6,6 +6,7 @@ import {
   mkdirSync,
   readFileSync,
   rmSync,
+  symlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -448,12 +449,9 @@ test("diff-intake-and-route: disposable clone hook purge requires confirmation a
     ]);
     assert.equal(parentOfRepo.status, 2);
 
-    // Separate disposable clone -> purges .mcp.json and .claude/ AFTER saving diff (exits 10 due to policy alerts)
-    writeTree(cloneDir, {
-      "src/index.mjs": "export const a = 2;\n",
-      ".mcp.json": '{"mcpServers":{}}\n',
-      ".claude/settings.json": '{"hooks":{}}\n',
-    });
+    // Separate real disposable git clone inside tmpdir with explicit marker -> purges .mcp.json and .claude/ AFTER saving diff (exits 10 due to policy alerts)
+    git(dir, ["clone", "--quiet", repoDir, cloneDir]);
+    writeFileSync(join(cloneDir, ".evidence-review-disposable-clone"), "disposable\n", "utf8");
     const safePurge = runScript(DIFF_INTAKE_SCRIPT, [
       "--repo",
       repoDir,
@@ -471,6 +469,218 @@ test("diff-intake-and-route: disposable clone hook purge requires confirmation a
     assert.equal(existsSync(join(cloneDir, "src", "index.mjs")), true);
     // Primary repo untouched
     assert.equal(existsSync(join(repoDir, ".mcp.json")), true);
+  });
+});
+
+test("diff-intake-and-route: P0.2 never classifies requirements.txt, CMakeLists.txt, executable MDX, or code->doc renames as docs_only/T0, and never emits T3 with docs_only=true", () => {
+  withTempDir("er-p02-docs-", (dir) => {
+    // 1. requirements.txt dependency change -> NOT docs_only, NOT T0
+    const reqRepo = join(dir, "req");
+    initPrRepo(reqRepo, {
+      baseFiles: { "requirements.txt": "requests==2.31.0\n" },
+      prFiles: { "requirements.txt": "requests==2.32.3\n" },
+    });
+    const reqRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", reqRepo, "--base", "origin/main", "--out-dir", join(dir, "out-req"),
+    ]);
+    assert.equal(reqRes.status, 0, reqRes.stderr);
+    const reqJson = JSON.parse(reqRes.stdout);
+    assert.equal(reqJson.docs_only, false);
+    assert.equal(reqJson.fast_exit_eligible, false);
+    assert.notEqual(reqJson.tier, "T0");
+
+    // 2. CMakeLists.txt build change -> NOT docs_only, NOT T0
+    const cmakeRepo = join(dir, "cmake");
+    initPrRepo(cmakeRepo, {
+      baseFiles: { "CMakeLists.txt": "set(CMAKE_CXX_STANDARD 17)\n" },
+      prFiles: { "CMakeLists.txt": "set(CMAKE_CXX_STANDARD 20)\n" },
+    });
+    const cmakeRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", cmakeRepo, "--base", "origin/main", "--out-dir", join(dir, "out-cmake"),
+    ]);
+    assert.equal(cmakeRes.status, 0, cmakeRes.stderr);
+    const cmakeJson = JSON.parse(cmakeRes.stdout);
+    assert.equal(cmakeJson.docs_only, false);
+    assert.equal(cmakeJson.fast_exit_eligible, false);
+    assert.notEqual(cmakeJson.tier, "T0");
+
+    // 3. Executable MDX (JSX prop + expression) -> NOT docs_only, NOT T0
+    const mdxRepo = join(dir, "mdx");
+    initPrRepo(mdxRepo, {
+      baseFiles: { "docs/guide.mdx": "# Guide\n\n<Banner tone=\"info\" count={1} />\n" },
+      prFiles: { "docs/guide.mdx": "# Guide\n\n<Banner tone=\"danger\" count={2 + 1} />\n" },
+    });
+    const mdxRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", mdxRepo, "--base", "origin/main", "--out-dir", join(dir, "out-mdx"),
+    ]);
+    assert.equal(mdxRes.status, 0, mdxRes.stderr);
+    const mdxJson = JSON.parse(mdxRes.stdout);
+    assert.equal(mdxJson.docs_only, false);
+    assert.equal(mdxJson.fast_exit_eligible, false);
+    assert.notEqual(mdxJson.tier, "T0");
+    assert.equal(mdxJson.files[0].executable_mdx, true);
+
+    // 4. README mentioning invoice triggers T3 -> docs_only MUST be false (never tier=T3 && docs_only=true)
+    const invReadmeRepo = join(dir, "inv-readme");
+    initPrRepo(invReadmeRepo, {
+      baseFiles: { "README.md": "# Service\n\nOverview.\n" },
+      prFiles: { "README.md": "# Service\n\nOverview.\nHandles invoice generation.\n" },
+    });
+    const invReadmeRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", invReadmeRepo, "--base", "origin/main", "--out-dir", join(dir, "out-inv-readme"),
+    ]);
+    assert.equal(invReadmeRes.status, 0, invReadmeRes.stderr);
+    const invReadmeJson = JSON.parse(invReadmeRes.stdout);
+    assert.equal(invReadmeJson.tier, "T3");
+    assert.equal(invReadmeJson.docs_only, false);
+    assert.equal(invReadmeJson.fast_exit_eligible, false);
+
+    // 5. Ordinary README editorial typo fix -> T0, docs_only=true, fast_exit_eligible=true
+    const cleanReadmeRepo = join(dir, "clean-readme");
+    initPrRepo(cleanReadmeRepo, {
+      baseFiles: { "README.md": "# Tool\n\nInstall the packge.\n" },
+      prFiles: { "README.md": "# Tool\n\nInstall the package.\n" },
+    });
+    const cleanReadmeRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", cleanReadmeRepo, "--base", "origin/main", "--out-dir", join(dir, "out-clean-readme"),
+    ]);
+    assert.equal(cleanReadmeRes.status, 0, cleanReadmeRes.stderr);
+    const cleanReadmeJson = JSON.parse(cleanReadmeRes.stdout);
+    assert.equal(cleanReadmeJson.tier, "T0");
+    assert.equal(cleanReadmeJson.docs_only, true);
+    assert.equal(cleanReadmeJson.fast_exit_eligible, true);
+
+    // 6. Rename code -> markdown (src/config.js -> docs/notes.md) -> NOT docs_only, NOT T0
+    const renameRepo = join(dir, "rename-code-doc");
+    mkdirSync(renameRepo, { recursive: true });
+    git(renameRepo, ["init", "-b", "main"]);
+    git(renameRepo, ["config", "user.name", "Test Author"]);
+    git(renameRepo, ["config", "user.email", "author@example.invalid"]);
+    git(renameRepo, ["config", "commit.gpgsign", "false"]);
+    writeTree(renameRepo, {
+      "src/config.js": "export const mode = 'prod';\nexport const retries = 3;\n",
+    });
+    git(renameRepo, ["add", "-A"]);
+    git(renameRepo, ["commit", "-m", "chore: base"], "2026-12-01T10:00:00Z");
+    const renBase = git(renameRepo, ["rev-parse", "HEAD"]);
+    git(renameRepo, ["update-ref", "refs/remotes/origin/main", renBase]);
+    git(renameRepo, ["checkout", "-b", "pr/rename"]);
+    mkdirSync(join(renameRepo, "docs"), { recursive: true });
+    git(renameRepo, ["mv", "src/config.js", "docs/notes.md"]);
+    git(renameRepo, ["commit", "-m", "refactor: move config"], "2026-12-01T10:05:00Z");
+    const renRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", renameRepo, "--base", "origin/main", "--out-dir", join(dir, "out-rename"),
+    ]);
+    assert.equal(renRes.status, 0, renRes.stderr);
+    const renJson = JSON.parse(renRes.stdout);
+    assert.equal(renJson.docs_only, false);
+    assert.equal(renJson.fast_exit_eligible, false);
+    assert.notEqual(renJson.tier, "T0");
+
+    // 7. Native C header / ABI edit -> T3 with systems_unsafe_ffi
+    const abiRepo = join(dir, "abi");
+    initPrRepo(abiRepo, {
+      baseFiles: { "include/widget.h": "extern \"C\" int widget_v1(int x);\n" },
+      prFiles: { "include/widget.h": "extern \"C\" int widget_v1(long x);\n" },
+    });
+    const abiRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", abiRepo, "--base", "origin/main", "--out-dir", join(dir, "out-abi"),
+    ]);
+    assert.equal(abiRes.status, 0, abiRes.stderr);
+    const abiJson = JSON.parse(abiRes.stdout);
+    assert.equal(abiJson.tier, "T3");
+    assert.equal(abiJson.docs_only, false);
+    assert.ok(abiJson.tier_reasons.includes("systems_unsafe_ffi"));
+  });
+});
+
+test("diff-intake-and-route: P0.5 fails closed on --purge-clone-hooks for unmarked sibling dir, wrong-HEAD clone, or dir outside OS temp root, and pins policy from origin/base", () => {
+  withTempDir("er-p05-purge-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const { baseSha } = initPrRepo(repoDir, {
+      baseFiles: {
+        "AGENTS.md": "# Policy v1\nRelease status: released\n",
+        "TESTING.md": "# Testing v1\nRun unit tests.\n",
+        "src/index.mjs": "export const a = 1;\n",
+      },
+      prFiles: {
+        "src/index.mjs": "export const a = 2;\n",
+        ".mcp.json": '{"mcpServers":{}}\n',
+      },
+    });
+
+    // Advance origin/main ahead of merge-base with updated trusted policy
+    const prBranchHead = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["checkout", "main"]);
+    writeTree(repoDir, {
+      "AGENTS.md": "# Policy v2 (trusted origin/main)\nRelease status: released\n",
+    });
+    git(repoDir, ["add", "AGENTS.md"]);
+    git(repoDir, ["commit", "-m", "chore: tighten trusted policy"], "2026-12-01T10:10:00Z");
+    const advancedBaseSha = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["update-ref", "refs/remotes/origin/main", advancedBaseSha]);
+    git(repoDir, ["checkout", prBranchHead]);
+
+    // 1. Unmarked ordinary sibling directory in tmpdir -> exit 2, untouched
+    const unmarkedDir = join(dir, "unrelated-sibling");
+    writeTree(unmarkedDir, {
+      ".mcp.json": '{"keep":true}\n',
+      ".claude/settings.json": '{"keep":true}\n',
+    });
+    const unmarkedRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", join(dir, "out1"),
+      "--purge-clone-hooks", unmarkedDir, "--confirm-disposable-clone",
+    ]);
+    assert.equal(unmarkedRes.status, 2);
+    assert.equal(existsSync(join(unmarkedDir, ".mcp.json")), true);
+    assert.equal(existsSync(join(unmarkedDir, ".claude", "settings.json")), true);
+
+    // 2. Non-git directory WITH marker -> exit 2, untouched
+    const nonGitMarked = join(dir, "nongit-marked");
+    writeTree(nonGitMarked, {
+      ".evidence-review-disposable-clone": "disposable\n",
+      ".mcp.json": '{"keep":true}\n',
+    });
+    const nonGitRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", join(dir, "out2"),
+      "--purge-clone-hooks", nonGitMarked, "--confirm-disposable-clone",
+    ]);
+    assert.equal(nonGitRes.status, 2);
+    assert.equal(existsSync(join(nonGitMarked, ".mcp.json")), true);
+
+    // 3. Git clone at WRONG HEAD commit WITH marker -> exit 2, untouched
+    const wrongHeadClone = join(dir, "wrong-head-clone");
+    git(dir, ["clone", "--quiet", repoDir, wrongHeadClone]);
+    git(wrongHeadClone, ["checkout", "--quiet", baseSha]);
+    writeFileSync(join(wrongHeadClone, ".evidence-review-disposable-clone"), "disposable\n", "utf8");
+    writeFileSync(join(wrongHeadClone, ".mcp.json"), '{"keep":true}\n', "utf8");
+    const wrongHeadRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", join(dir, "out3"),
+      "--purge-clone-hooks", wrongHeadClone, "--confirm-disposable-clone",
+    ]);
+    assert.equal(wrongHeadRes.status, 2);
+    assert.equal(existsSync(join(wrongHeadClone, ".mcp.json")), true);
+
+    // 4. Existing directory OUTSIDE OS temp root -> exit 2
+    const outsideTmpRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", join(dir, "out4"),
+      "--purge-clone-hooks", SCRIPTS_DIR, "--confirm-disposable-clone",
+    ]);
+    assert.equal(outsideTmpRes.status, 2);
+
+    // 5. Policy pinned from trusted origin/main tip (v2, NOT stale merge-base v1) and TESTING.md auto-pinned
+    const normalRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", join(dir, "out5"),
+    ]);
+    assert.equal(normalRes.status, 10, normalRes.stderr);
+    const route = JSON.parse(normalRes.stdout);
+    assert.equal(route.policy_source.sha, advancedBaseSha);
+    assert.equal(route.policy_source.merge_base_sha, baseSha);
+    assert.equal(
+      readFileSync(join(dir, "out5", "pinned-base-policy", "AGENTS.md"), "utf8"),
+      "# Policy v2 (trusted origin/main)\nRelease status: released\n",
+    );
+    assert.equal(existsSync(join(dir, "out5", "pinned-base-policy", "TESTING.md")), true);
   });
 });
 
@@ -674,6 +884,150 @@ test("pass0-ledger: --require-clean exits 4 on dirty working tree and respects e
       "--require-clean",
     ]);
     assert.equal(dirtyRes.status, 4);
+  });
+});
+
+test("pass0-ledger: P0.3 reads strictly from pinned Git commit tree (immune to uncommitted edits, staged files, or working-tree deletes) and classifies symlinks by Git mode", () => {
+  withTempDir("er-p0-pinned-tree-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const { headSha, headTreeOid } = initPrRepo(repoDir, {
+      baseFiles: {
+        "AGENTS.md": "## Release status\n\npre-release\n",
+        "src/a.mjs": "export const a = 1;\nexport const b = 2;\n",
+        "src/b.mjs": "export function helper() { return 42; }\n",
+      },
+      prFiles: {
+        "src/a.mjs": "export const a = 10;\nexport const b = 20;\n",
+      },
+    });
+    // Commit a symlink tracked in Git
+    symlinkSync("src/b.mjs", join(repoDir, "src/b-link.mjs"));
+    git(repoDir, ["add", "src/b-link.mjs"]);
+    git(repoDir, ["commit", "-m", "chore: add tracked symlink"], "2026-12-01T10:08:00Z");
+    const pinnedSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const pinnedTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    // Baseline clean run
+    const cleanOut = join(dir, "out-clean");
+    const cleanRes = runScript(PASS0_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", cleanOut, "--format", "json",
+    ]);
+    assert.equal(cleanRes.status, 0, cleanRes.stderr);
+    const cleanInv = JSON.parse(readFileSync(join(cleanOut, "pass0-inventory.json"), "utf8"));
+    const cleanLedger = JSON.parse(readFileSync(join(cleanOut, "coverage-ledger.json"), "utf8"));
+
+    // Verify bare-paragraph "## Release status\n\npre-release" parsed cleanly (Run 1 #10 / P1.11)
+    assert.equal(cleanInv.release_status, "pre-release");
+    assert.equal(cleanInv.policy_source.ref, "origin/main");
+    assert.equal(cleanInv.policy_source.path, "AGENTS.md");
+    assert.equal(cleanLedger.policy_source.ref, "origin/main");
+    assert.equal(cleanLedger.policy_source.sha, cleanInv.base_sha);
+    assert.equal(cleanInv.head_sha, pinnedSha);
+    assert.equal(cleanInv.head_tree_oid, pinnedTree);
+
+    // Symlink must be explicitly classified as SYMLINK in OUT_OF_SCOPE
+    const symUnit = cleanLedger.units.find((u) => u.unit_id === "file:src/b-link.mjs");
+    assert.ok(symUnit, "Expected symlink unit in coverage-ledger.json");
+    assert.equal(symUnit.status, "OUT_OF_SCOPE");
+    assert.equal(symUnit.reason, "SYMLINK");
+
+    // Now contaminate the working tree and index WITHOUT committing:
+    // 1) Append 50 blank lines to src/a.mjs
+    writeFileSync(join(repoDir, "src/a.mjs"), `${"export const a = 10;\n"}${"\n".repeat(50)}`, "utf8");
+    // 2) Stage an uncommitted new file
+    writeFileSync(join(repoDir, "src/staged-only.mjs"), "export const staged = true;\n", "utf8");
+    git(repoDir, ["add", "src/staged-only.mjs"]);
+    // 3) Delete src/b.mjs from working tree
+    rmSync(join(repoDir, "src/b.mjs"));
+
+    const dirtyOut = join(dir, "out-dirty");
+    const dirtyRes = runScript(PASS0_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", dirtyOut, "--format", "json",
+    ]);
+    assert.equal(dirtyRes.status, 0, dirtyRes.stderr);
+    const dirtyInv = JSON.parse(readFileSync(join(dirtyOut, "pass0-inventory.json"), "utf8"));
+    const dirtyLedger = JSON.parse(readFileSync(join(dirtyOut, "coverage-ledger.json"), "utf8"));
+
+    // Inventory & LOC MUST be identical to the clean run!
+    assert.equal(dirtyInv.head_sha, pinnedSha);
+    assert.equal(dirtyInv.head_tree_oid, pinnedTree);
+    assert.equal(dirtyInv.repo_stats.tracked_files, cleanInv.repo_stats.tracked_files);
+    assert.equal(dirtyInv.repo_stats.in_scope_files, cleanInv.repo_stats.in_scope_files);
+    assert.equal(dirtyInv.repo_stats.total_in_scope_loc, cleanInv.repo_stats.total_in_scope_loc);
+    assert.ok(
+      !dirtyLedger.units.some((u) => u.unit_id === "file:src/staged-only.mjs"),
+      "Staged-only uncommitted file must NOT enter pinned tree inventory",
+    );
+    const bUnit = dirtyLedger.units.find((u) => u.unit_id === "file:src/b.mjs");
+    assert.ok(bUnit && bUnit.status !== "OUT_OF_SCOPE", "Working-tree-deleted committed file must remain in scope");
+
+    // Also verify --head-sha pins an earlier commit (before symlink was added)
+    const olderOut = join(dir, "out-older");
+    const olderRes = runScript(PASS0_SCRIPT, [
+      "--repo", repoDir, "--head-sha", headSha, "--out-dir", olderOut, "--format", "json",
+    ]);
+    assert.equal(olderRes.status, 0, olderRes.stderr);
+    const olderInv = JSON.parse(readFileSync(join(olderOut, "pass0-inventory.json"), "utf8"));
+    assert.equal(olderInv.head_sha, headSha);
+    assert.equal(olderInv.head_tree_oid, headTreeOid);
+    assert.equal(olderInv.repo_stats.tracked_files, cleanInv.repo_stats.tracked_files - 1);
+  });
+});
+
+test("pass0-ledger: W3 emits dedicated ABI/FFI specialist review unit when native headers/FFI files are present and marks unsupported-language S7 import edges as unknown", () => {
+  withTempDir("er-p0-abi-s7-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const outDir = join(dir, "out");
+    mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Test Author"]);
+    git(repoDir, ["config", "user.email", "author@example.invalid"]);
+    git(repoDir, ["config", "commit.gpgsign", "false"]);
+
+    writeTree(repoDir, {
+      "include/widget.h": "extern \"C\" int widget_calc(int x);\n",
+      "src/ffi_bridge.rs": "#[no_mangle]\npub extern \"C\" fn widget_calc(x: i32) -> i32 { x + 1 }\n",
+      "pkg/alpha.go": "package pkg\nfunc Alpha() int { return 1 }\n",
+      "pkg/beta.go": "package pkg\nfunc Beta() int { return Alpha() }\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: init native + go"], "2026-12-01T10:00:00Z");
+
+    for (let i = 1; i <= 5; i += 1) {
+      writeTree(repoDir, {
+        "pkg/alpha.go": `package pkg\nfunc Alpha() int { return ${i} }\n`,
+        "pkg/beta.go": `package pkg\nfunc Beta() int { return Alpha() + ${i} }\n`,
+      });
+      git(repoDir, ["add", "-A"]);
+      git(repoDir, ["commit", "-m", `feat: go sync ${i}`], `2026-12-0${i + 1}T10:00:00Z`);
+    }
+
+    const res = runScript(PASS0_SCRIPT, [
+      "--repo", repoDir, "--out-dir", outDir, "--cochange-min-commits", "5", "--format", "json",
+    ]);
+    assert.equal(res.status, 0, res.stderr);
+    const inv = JSON.parse(readFileSync(join(outDir, "pass0-inventory.json"), "utf8"));
+    const ledger = JSON.parse(readFileSync(join(outDir, "coverage-ledger.json"), "utf8"));
+
+    // W3: Dedicated ABI/FFI boundary in seam_manifest AND mandatory specialist unit in coverage-ledger
+    assert.ok(
+      Array.isArray(inv.seam_manifest.ABI_FFI_native_boundary) &&
+        inv.seam_manifest.ABI_FFI_native_boundary.length === 1,
+      `Expected ABI_FFI_native_boundary entry in ${JSON.stringify(inv.seam_manifest)}`,
+    );
+    const abiUnit = ledger.units.find((u) => u.unit_id === "specialist:ABI-FFI-01");
+    assert.ok(abiUnit, `Expected specialist:ABI-FFI-01 in ${JSON.stringify(ledger.units)}`);
+    assert.equal(abiUnit.unit_kind, "specialist");
+    assert.equal(abiUnit.tier, "SPECIALIST_MANDATORY");
+    assert.equal(abiUnit.specialist_domain, "abi_ffi");
+    assert.equal(ledger.gate_summary.specialists_total, 1);
+
+    // ER10: Go files lack built-in import extractor -> static_import_edge must be "unknown" (NOT false)
+    const goS7 = inv.seam_manifest.S7_invisible_cochange.find(
+      (p) => [p.file_a, p.file_b].sort().join("<->") === "pkg/alpha.go<->pkg/beta.go",
+    );
+    assert.ok(goS7, `Expected Go co-change pair in ${JSON.stringify(inv.seam_manifest.S7_invisible_cochange)}`);
+    assert.equal(goS7.static_import_edge, "unknown");
   });
 });
 
@@ -1449,5 +1803,711 @@ test("pass3-verify-gate: --require-clean-tree respects --format text vs --format
     const parsed = JSON.parse(jsonRes.stdout);
     assert.equal(parsed.status, "STALE_REVIEW");
     assert.equal(parsed.exit_code, 3);
+  });
+});
+
+test("pass3-verify-gate: CRITICAL ER01 blocks zero-coverage T3 PR (exit 6), requires intake in PR mode (exit 2), and passes clean T3 only with complete receipts + persisted report", () => {
+  withTempDir("er-p3-er01-t3-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const runDir = join(dir, "run");
+    const { headSha, headTreeOid } = initPrRepo(repoDir, {
+      baseFiles: {
+        "AGENTS.md": "# Policy\nRelease status: released\n",
+        "src/auth.mjs": "export function check(req) {\n  if (!req.user) throw new Error('deny');\n  return true;\n}\n",
+      },
+      prFiles: {
+        "AGENTS.md": "# Policy\nRelease status: released\n# Note\n",
+        "src/auth.mjs": "export function check(req) {\n  if (!req.user?.id) throw new Error('deny');\n  return true;\n}\n",
+      },
+    });
+
+    // Run intake first -> T3 with exit 10
+    const intakeRes = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", repoDir, "--base", "origin/main", "--out-dir", runDir, "--format", "json",
+    ]);
+    assert.equal(intakeRes.status, 10, intakeRes.stderr);
+
+    // Case A: Empty shards/ on T3 PR -> MUST block with exit 6 (NEVER PASS!)
+    mkdirSync(join(runDir, "shards"), { recursive: true });
+    const emptyRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "pr", "--merge-shards", "--format", "json",
+    ]);
+    assert.equal(emptyRes.status, 6, `Expected exit 6 on zero-coverage T3 PR, got ${emptyRes.status}`);
+    const emptyOut = JSON.parse(emptyRes.stdout);
+    assert.equal(emptyOut.status, "BLOCKED_LEDGER_OR_RECEIPT");
+
+    // Case B: Missing intake-route.json in --mode pr -> exit 2
+    const noIntakeDir = join(dir, "no-intake");
+    mkdirSync(join(noIntakeDir, "shards"), { recursive: true });
+    const noIntakeRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", noIntakeDir, "--repo", repoDir, "--mode", "pr", "--merge-shards", "--format", "json",
+    ]);
+    assert.equal(noIntakeRes.status, 2, `Expected exit 2 when intake-route.json missing in PR mode, got ${noIntakeRes.status}`);
+
+    // Case C: Zero-defect T3 PR WITH explicit valid spot-audited clean receipts for both changed files -> PASS (exit 0)
+    writeFileSync(
+      join(runDir, "shards", "w-sec.json"),
+      JSON.stringify(
+        {
+          schema_version: "1.0",
+          run_id: "t3-clean-run",
+          head_sha: headSha,
+          head_tree_oid: headTreeOid,
+          premise_checks: [],
+          findings: [],
+          clean_receipts: [
+            {
+              receipt_id: "CR-AUTH",
+              unit_id: "file:src/auth.mjs",
+              tier: "T1_HOTSPOT",
+              security_or_concurrency: true,
+              invariant_id: "S2-AUTH-USER-ID",
+              guard_anchor: {
+                path: "src/auth.mjs",
+                start_line: 2,
+                end_line: 2,
+                verbatim_lines: ["  if (!req.user?.id) throw new Error('deny');"],
+              },
+              adversarial_scenario_checked: "Request with empty user object lacking verified id property",
+              why_guard_holds: "Optional chaining strictly requires truthy req.user.id before returning true.",
+              runtime_assumptions: ["req.user populated by verified auth middleware"],
+              spot_audit_status: "VALID",
+            },
+            {
+              receipt_id: "CR-POLICY",
+              unit_id: "file:AGENTS.md",
+              tier: "T1_HOTSPOT",
+              security_or_concurrency: true,
+              invariant_id: "POLICY-BASE-PINNED",
+              guard_anchor: {
+                path: "AGENTS.md",
+                start_line: 1,
+                end_line: 3,
+                verbatim_lines: ["# Policy", "Release status: released", "# Note"],
+              },
+              adversarial_scenario_checked: "Policy tampering attempting to weaken review constraints or inject directives",
+              why_guard_holds: "PR adds only an inert comment heading while preserving Release status: released and base policy.",
+              runtime_assumptions: ["Base policy pinned from origin/main during intake"],
+              spot_audit_status: "VALID",
+            },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+
+    const cleanPassRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "pr", "--merge-shards", "--format", "json",
+    ]);
+    assert.equal(cleanPassRes.status, 0, `Expected exit 0 on complete clean T3 PR: ${cleanPassRes.stderr}`);
+    const cleanOut = JSON.parse(cleanPassRes.stdout);
+    assert.equal(cleanOut.status, "PASS");
+    assert.equal(cleanOut.blocking_findings_count, 0);
+    assert.equal(cleanOut.preservation_passed, true);
+    assert.equal(existsSync(join(runDir, "pass3-gate-receipt.json")), true);
+    assert.equal(existsSync(join(runDir, "refutation-report.json")), true);
+  });
+});
+
+test("pass3-verify-gate: ER02 enforces 1-to-1 unit/path binding and trusted ledger spot-audit strata (blocks cross-file receipt reuse and spoofed tier)", () => {
+  withTempDir("er-p3-er02-binding-", (dir) => {
+    // Case A: File B tries to reuse File A's clean receipt CR-001 -> exit 6
+    const dirReuse = join(dir, "reuse");
+    const { repoDir: repoA, runDir: runA } = buildValidPass3Fixture(dirReuse);
+    const ledgerA = JSON.parse(readFileSync(join(runA, "coverage-ledger.json"), "utf8"));
+    ledgerA.units[0].status = "INSPECTED_CLEAN";
+    ledgerA.units[0].finding_ids = [];
+    ledgerA.units[0].clean_receipt_ids = ["CR-001"]; // Belongs to src/auth.mjs, NOT src/job-handler.mjs!
+    writeFileSync(join(runA, "coverage-ledger.json"), JSON.stringify(ledgerA, null, 2), "utf8");
+
+    const resReuse = runScript(PASS3_SCRIPT, [
+      "--run-dir", runA, "--repo", repoA, "--mode", "codebase", "--merge-shards", "--format", "json",
+    ]);
+    assert.equal(resReuse.status, 6, `Expected exit 6 on cross-file receipt reuse, got ${resReuse.status}`);
+
+    // Case B: Worker spoofs tier="T3_COLD" and security_or_concurrency=false on T1 security unit with PENDING spot_audit -> MUST still block exit 6
+    const dirSpoof = join(dir, "spoof");
+    const { repoDir: repoB, runDir: runB } = buildValidPass3Fixture(dirSpoof);
+    const shard2 = JSON.parse(readFileSync(join(runB, "shards", "w-02.json"), "utf8"));
+    shard2.clean_receipts[0].tier = "T3_COLD";
+    shard2.clean_receipts[0].security_or_concurrency = false;
+    shard2.clean_receipts[0].spot_audit_status = "PENDING";
+    writeFileSync(join(runB, "shards", "w-02.json"), JSON.stringify(shard2, null, 2), "utf8");
+
+    const resSpoof = runScript(PASS3_SCRIPT, [
+      "--run-dir", runB, "--repo", repoB, "--mode", "codebase", "--merge-shards", "--format", "json",
+    ]);
+    assert.equal(resSpoof.status, 6, `Expected exit 6 when worker spoofs tier/security on T1 unit, got ${resSpoof.status}`);
+
+    // Case C: coverage-ledger.json missing units[] array in codebase mode -> exit 2
+    const dirBadSchema = join(dir, "bad-schema");
+    const { repoDir: repoC, runDir: runC } = buildValidPass3Fixture(dirBadSchema);
+    const ledgerC = JSON.parse(readFileSync(join(runC, "coverage-ledger.json"), "utf8"));
+    delete ledgerC.units;
+    writeFileSync(join(runC, "coverage-ledger.json"), JSON.stringify(ledgerC, null, 2), "utf8");
+
+    const resBadSchema = runScript(PASS3_SCRIPT, [
+      "--run-dir", runC, "--repo", repoC, "--mode", "codebase", "--merge-shards", "--format", "json",
+    ]);
+    assert.equal(resBadSchema.status, 2, `Expected exit 2 on missing ledger.units[], got ${resBadSchema.status}`);
+  });
+});
+
+test("pass3-verify-gate: ER08 rejects colliding local finding_ids across workers (exit 5), preserves both with --namespace-shard-ids, and unions multi-lens ledger_updates", () => {
+  withTempDir("er-p3-er08-collision-", (dir) => {
+    const dirColl = join(dir, "collision");
+    const { repoDir, runDir } = buildValidPass3Fixture(dirColl);
+
+    // Give w-02 the SAME local finding_id "F-001" as w-01 (different finding!)
+    const shard2Path = join(runDir, "shards", "w-02.json");
+    const shard2 = JSON.parse(readFileSync(shard2Path, "utf8"));
+    shard2.findings[0].finding_id = "F-001";
+    writeFileSync(shard2Path, JSON.stringify(shard2, null, 2), "utf8");
+
+    // Default merge MUST reject collision with exit 5 (never silently drop w-02's F-001!)
+    const collRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "codebase", "--merge-shards", "--format", "json",
+    ]);
+    assert.equal(collRes.status, 5, `Expected exit 5 on colliding shard finding_id, got ${collRes.status}`);
+    const collOut = JSON.parse(collRes.stdout);
+    assert.ok(
+      collOut.anchor_and_verdict_errors.some((e) => /collision/i.test(e) && e.includes("F-001")),
+      `Expected collision error in ${JSON.stringify(collOut.anchor_and_verdict_errors)}`,
+    );
+
+    // With --namespace-shard-ids, both findings survive as w-01:F-001 and w-02:F-001
+    const dirNs = join(dir, "namespaced");
+    const { repoDir: repoNs, runDir: runNs } = buildValidPass3Fixture(dirNs);
+    const s2NsPath = join(runNs, "shards", "w-02.json");
+    const s2Ns = JSON.parse(readFileSync(s2NsPath, "utf8"));
+    s2Ns.findings[0].finding_id = "F-001";
+    writeFileSync(s2NsPath, JSON.stringify(s2Ns, null, 2), "utf8");
+
+    const nsRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runNs, "--repo", repoNs, "--mode", "codebase", "--merge-shards", "--namespace-shard-ids", "--format", "json",
+    ]);
+    // Verdicts still have un-namespaced F-001/F-002 so exit 5, BUT merged findings-and-receipts.json MUST keep both!
+    assert.equal(nsRes.status, 5);
+    const mergedNs = JSON.parse(readFileSync(join(runNs, "findings-and-receipts.json"), "utf8"));
+    const mergedIds = mergedNs.findings.map((f) => f.finding_id).sort();
+    assert.deepEqual(mergedIds, ["w-01:F-001", "w-02:F-001"]);
+  });
+});
+
+test("pass3-verify-gate: ER04 enforces contiguous indentation-preserving verbatim quotes and allows valid filenames containing double dots", () => {
+  withTempDir("er-p3-er04-contiguous-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const { headSha, headTreeOid } = initPrRepo(repoDir, {
+      baseFiles: {
+        "src/guard.py": "def check(user):\n    if not user.is_admin:\n        return False\n    return True\n",
+        "src/v1..v2.mjs": "export const migrated = true;\n",
+      },
+      prFiles: {
+        "src/guard.py": "def check(user):\n    if not user.is_admin:\n        return False\n    return True\n",
+        "src/v1..v2.mjs": "export const migrated = false;\n",
+      },
+    });
+
+    function runAnchorCase(subName, verbatimLines, targetPath = "src/guard.py", startLine = 1, endLine = 3) {
+      const runDir = join(dir, subName);
+      mkdirSync(runDir, { recursive: true });
+      writeFileSync(
+        join(runDir, "findings-and-receipts.json"),
+        JSON.stringify({
+          schema_version: "1.0",
+          run_id: "er04",
+          head_sha: headSha,
+          head_tree_oid: headTreeOid,
+          premise_checks: [],
+          findings: [],
+          clean_receipts: [
+            {
+              receipt_id: "CR-1",
+              unit_id: `file:${targetPath}`,
+              tier: "T2_ACTIVE",
+              security_or_concurrency: false,
+              invariant_id: "INV-1",
+              guard_anchor: {
+                path: targetPath,
+                start_line: startLine,
+                end_line: endLine,
+                verbatim_lines: verbatimLines,
+              },
+              adversarial_scenario_checked: "Non-admin user invoking privileged guard endpoint directly",
+              why_guard_holds: "Function checks user.is_admin and returns False before reaching privileged branch.",
+              runtime_assumptions: [],
+              spot_audit_status: "VALID",
+            },
+          ],
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        join(runDir, "coverage-ledger.json"),
+        JSON.stringify({
+          schema_version: "1.0",
+          run_id: "er04",
+          head_sha: headSha,
+          head_tree_oid: headTreeOid,
+          units: [
+            {
+              unit_id: `file:${targetPath}`,
+              unit_kind: "file",
+              tier: "T2_ACTIVE",
+              status: "INSPECTED_CLEAN",
+              finding_ids: [],
+              clean_receipt_ids: ["CR-1"],
+            },
+          ],
+        }),
+        "utf8",
+      );
+      return runScript(PASS3_SCRIPT, ["--run-dir", runDir, "--repo", repoDir, "--mode", "codebase", "--format", "json"]);
+    }
+
+    // 1. Stitched non-contiguous lines (omits middle guard line 2) -> exit 5!
+    const stitched = runAnchorCase("stitched", ["def check(user):", "        return False"]);
+    assert.equal(stitched.status, 5, `Expected exit 5 on stitched non-contiguous quote, got ${stitched.status}`);
+
+    // 2. Stripped indentation on Python line 3 -> exit 5!
+    const deindented = runAnchorCase("deindented", [
+      "def check(user):",
+      "    if not user.is_admin:",
+      "return False",
+    ]);
+    assert.equal(deindented.status, 5, `Expected exit 5 on altered indentation, got ${deindented.status}`);
+
+    // 3. Exact contiguous quote preserving indentation -> exit 0!
+    const exact = runAnchorCase("exact", [
+      "def check(user):",
+      "    if not user.is_admin:",
+      "        return False",
+    ]);
+    assert.equal(exact.status, 0, exact.stderr);
+
+    // 4. Valid filename containing ".." inside basename (src/v1..v2.mjs) -> exit 0!
+    const doubleDotFile = runAnchorCase(
+      "double-dot",
+      ["export const migrated = false;"],
+      "src/v1..v2.mjs",
+      1,
+      1,
+    );
+    assert.equal(doubleDotFile.status, 0, doubleDotFile.stderr);
+  });
+});
+
+test("pass3-verify-gate: P0.3/P0.4 reconciles undeclared git deletions (exit 6), validates untangle expected-delete-sha, and emits structured handoff fields", () => {
+  withTempDir("er-p3-deletions-handoff-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const runDir = join(dir, "run");
+    mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Test Author"]);
+    git(repoDir, ["config", "user.email", "author@example.invalid"]);
+    git(repoDir, ["config", "commit.gpgsign", "false"]);
+
+    writeTree(repoDir, {
+      "src/app.mjs": "export function run() { return 1; }\n",
+      "src/legacy-guard.mjs": "export function enforceLimit(n) { return n <= 10; }\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: base"], "2026-12-01T10:00:00Z");
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["update-ref", "refs/remotes/origin/main", baseSha]);
+
+    git(repoDir, ["checkout", "-b", "refactor/remove-legacy"]);
+    rmSync(join(repoDir, "src/legacy-guard.mjs"));
+    writeTree(repoDir, {
+      "src/app.mjs": "export function run(n) { return n <= 10 ? 1 : 0; }\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: inline legacy guard"], "2026-12-01T10:05:00Z");
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const headTreeOid = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, "pass0-inventory.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "untangle-1",
+        head_sha: headSha,
+        head_tree_oid: headTreeOid,
+        base_sha: baseSha,
+        merge_base_sha: baseSha,
+        v0_tool_runs: [{ tool: "npm test", exit_code: 0, executed_tests: 4 }],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(runDir, "coverage-ledger.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "untangle-1",
+        head_sha: headSha,
+        head_tree_oid: headTreeOid,
+        units: [
+          {
+            unit_id: "file:src/app.mjs",
+            unit_kind: "file",
+            tier: "T1_HOTSPOT",
+            status: "INSPECTED_CLEAN",
+            finding_ids: [],
+            clean_receipt_ids: ["CR-APP"],
+          },
+        ],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(runDir, "findings-and-receipts.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "untangle-1",
+        head_sha: headSha,
+        head_tree_oid: headTreeOid,
+        premise_checks: [],
+        findings: [],
+        clean_receipts: [
+          {
+            receipt_id: "CR-APP",
+            unit_id: "file:src/app.mjs",
+            tier: "T1_HOTSPOT",
+            security_or_concurrency: false,
+            invariant_id: "LIMIT-PRESERVED",
+            guard_anchor: {
+              path: "src/app.mjs",
+              start_line: 1,
+              end_line: 1,
+              verbatim_lines: ["export function run(n) { return n <= 10 ? 1 : 0; }"],
+            },
+            adversarial_scenario_checked: "Caller passing n=11 after removing legacy-guard.mjs",
+            why_guard_holds: "run(n) enforces n <= 10 inline before returning 1.",
+            runtime_assumptions: [],
+            spot_audit_status: "VALID",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(runDir, "refutation-report.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "untangle-1",
+        head_sha: headSha,
+        head_tree_oid: headTreeOid,
+        verdicts: [],
+        dismissal_audit_trail: [],
+        deletion_preservation_audit: [],
+      }),
+      "utf8",
+    );
+
+    // 1. Undeclared deleted file src/legacy-guard.mjs -> MUST block with exit 6!
+    const undeclRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "untangle",
+      "--expected-delete-sha", headSha, "--format", "json",
+    ]);
+    assert.equal(undeclRes.status, 6, `Expected exit 6 on undeclared deleted file, got ${undeclRes.status}`);
+    const undeclOut = JSON.parse(undeclRes.stdout);
+    assert.equal(undeclOut.preservation_passed, false);
+    assert.ok(undeclOut.undeclared_deletions.includes("src/legacy-guard.mjs"));
+
+    // 2. Wrong --expected-delete-sha -> exit 3 (STALE_REVIEW)!
+    const wrongShaRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "untangle",
+      "--expected-delete-sha", baseSha, "--format", "json",
+    ]);
+    assert.equal(wrongShaRes.status, 3, `Expected exit 3 on expected-delete-sha mismatch, got ${wrongShaRes.status}`);
+
+    // 3. Declared SAFE_DELETE with substantive evidence -> exit 0 + complete handoff fields!
+    writeFileSync(
+      join(runDir, "refutation-report.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "untangle-1",
+        head_sha: headSha,
+        head_tree_oid: headTreeOid,
+        verdicts: [],
+        dismissal_audit_trail: [],
+        deletion_preservation_audit: [
+          {
+            deleted_item: "src/legacy-guard.mjs",
+            path: "src/legacy-guard.mjs",
+            kind: "file",
+            contract_preserved: true,
+            preservation_evidence: "Limit check n <= 10 migrated verbatim into src/app.mjs:1 and covered by unit test.",
+            verdict: "SAFE_DELETE",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const passRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "untangle",
+      "--expected-delete-sha", headSha, "--format", "json",
+    ]);
+    assert.equal(passRes.status, 0, passRes.stderr);
+    const passOut = JSON.parse(passRes.stdout);
+    assert.equal(passOut.status, "PASS");
+    assert.equal(passOut.head_sha, headSha);
+    assert.equal(passOut.head_tree_oid, headTreeOid);
+    assert.equal(passOut.reviewed_sha, headSha);
+    assert.equal(passOut.preservation_passed, true);
+    assert.equal(passOut.blocking_findings_count, 0);
+    assert.deepEqual(passOut.unverified_runtime_probes, []);
+    assert.equal(passOut.non_functional_gates_status, "PASSED");
+    assert.equal(passOut.non_functional_gates_passed, true);
+    assert.equal(passOut.summary.blocking_findings, 0);
+    assert.equal(passOut.summary.undeclared_deletions, 0);
+  });
+});
+
+test("pass3-verify-gate: unions multi-lens ledger_updates, blocks ER09 ungrounded PR findings, catches undeclared removed test symbols & shallow SAFE_DELETE, and emits UNVERIFIED_RUNTIME probes", () => {
+  withTempDir("er-p3-union-er09-probes-", (dir) => {
+    // Part A: Multi-lens ledger_updates union preserves both finding_ids & clean_receipt_ids and keeps INSPECTED_FINDING
+    const dirUnion = join(dir, "union");
+    const { repoDir: repoU, runDir: runU } = buildValidPass3Fixture(dirUnion);
+    const ledgerU = JSON.parse(readFileSync(join(runU, "coverage-ledger.json"), "utf8"));
+    ledgerU.units[0].status = "UNASSIGNED";
+    ledgerU.units[0].finding_ids = [];
+    writeFileSync(join(runU, "coverage-ledger.json"), JSON.stringify(ledgerU, null, 2), "utf8");
+
+    const s1 = JSON.parse(readFileSync(join(runU, "shards", "w-01.json"), "utf8"));
+    s1.ledger_updates = [
+      {
+        unit_id: "file:src/job-handler.mjs",
+        status: "INSPECTED_FINDING",
+        assigned_lens: "L1-L2-systems",
+        finding_ids: ["F-001"],
+      },
+    ];
+    writeFileSync(join(runU, "shards", "w-01.json"), JSON.stringify(s1, null, 2), "utf8");
+
+    const s2 = JSON.parse(readFileSync(join(runU, "shards", "w-02.json"), "utf8"));
+    s2.clean_receipts.push({
+      receipt_id: "CR-JH-SEC",
+      unit_id: "file:src/job-handler.mjs",
+      tier: "T1_HOTSPOT",
+      security_or_concurrency: true,
+      invariant_id: "S2-NO-INJECTION",
+      guard_anchor: {
+        path: "src/job-handler.mjs",
+        start_line: 1,
+        end_line: 2,
+        verbatim_lines: [
+          "export async function handleJob(evt, deps) {",
+          "  const r = await deps.ledger.charge(evt.id, evt.amount);",
+        ],
+      },
+      adversarial_scenario_checked: "Malformed event payload attempting shell or SQL injection in handleJob",
+      why_guard_holds: "handleJob passes structured evt.id and evt.amount strictly to typed adapter calls.",
+      runtime_assumptions: ["deps adapters validate types"],
+      spot_audit_status: "VALID",
+    });
+    s2.ledger_updates = [
+      {
+        unit_id: "file:src/job-handler.mjs",
+        status: "INSPECTED_CLEAN",
+        assigned_lens: "security-diff",
+        clean_receipt_ids: ["CR-JH-SEC"],
+      },
+    ];
+    writeFileSync(join(runU, "shards", "w-02.json"), JSON.stringify(s2, null, 2), "utf8");
+
+    // Also make F-001 UNVERIFIED_RUNTIME so we verify unverified_runtime_probes + NOT_RECORDED V0 handoff
+    const refuteU = JSON.parse(readFileSync(join(runU, "refutation-report.json"), "utf8"));
+    refuteU.verdicts[0].verdict = "UNVERIFIED_RUNTIME";
+    refuteU.verdicts[0].final_severity = null;
+    refuteU.verdicts[0].unverified_runtime_reason = "External payment provider idempotency contract not in repo";
+    refuteU.verdicts[0].recommended_dynamic_probe = "Replay duplicate evt.id against sandbox payment API";
+    writeFileSync(join(runU, "refutation-report.json"), JSON.stringify(refuteU, null, 2), "utf8");
+
+    const unionRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runU, "--repo", repoU, "--mode", "codebase", "--merge-shards", "--format", "json",
+    ]);
+    assert.equal(unionRes.status, 0, unionRes.stderr);
+    const unionOut = JSON.parse(unionRes.stdout);
+    assert.equal(unionOut.non_functional_gates_status, "NOT_RECORDED");
+    assert.equal(unionOut.non_functional_gates_passed, null);
+    assert.equal(unionOut.unverified_runtime_probes.length, 1);
+    assert.equal(unionOut.unverified_runtime_probes[0].finding_id, "F-001");
+    assert.equal(unionOut.unverified_runtime_probes[0].owner_required, "H1");
+
+    const updatedLedgerU = JSON.parse(readFileSync(join(runU, "coverage-ledger.json"), "utf8"));
+    const jhUnit = updatedLedgerU.units.find((u) => u.unit_id === "file:src/job-handler.mjs");
+    assert.equal(jhUnit.status, "INSPECTED_FINDING");
+    assert.deepEqual(jhUnit.finding_ids, ["F-001"]);
+    assert.deepEqual(jhUnit.clean_receipt_ids, ["CR-JH-SEC"]);
+
+    // Part B: Undeclared removed test symbol in modified file + shallow SAFE_DELETE -> exit 6
+    const repoDel = join(dir, "repo-sym-del");
+    const runDel = join(dir, "run-sym-del");
+    const { headSha: delHead, headTreeOid: delTree } = initPrRepo(repoDel, {
+      baseFiles: {
+        "tests/currency.test.mjs": [
+          "test('rounds USD two-decimal', () => {});",
+          "test('rounds JPY zero-decimal', () => {});",
+          "",
+        ].join("\n"),
+      },
+      prFiles: {
+        "tests/currency.test.mjs": "test('rounds USD two-decimal', () => {});\n",
+      },
+    });
+    const intakeDel = runScript(DIFF_INTAKE_SCRIPT, [
+      "--repo", repoDel, "--base", "origin/main", "--out-dir", runDel, "--format", "json",
+    ]);
+    assert.equal(intakeDel.status, 0, intakeDel.stderr);
+    writeFileSync(
+      join(runDel, "findings-and-receipts.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "sym-del",
+        head_sha: delHead,
+        head_tree_oid: delTree,
+        premise_checks: [],
+        findings: [],
+        clean_receipts: [
+          {
+            receipt_id: "CR-CUR",
+            unit_id: "file:tests/currency.test.mjs",
+            tier: "T2_ACTIVE",
+            security_or_concurrency: false,
+            invariant_id: "TEST-SUITE-CHECK",
+            guard_anchor: {
+              path: "tests/currency.test.mjs",
+              start_line: 1,
+              end_line: 1,
+              verbatim_lines: ["test('rounds USD two-decimal', () => {});"],
+            },
+            adversarial_scenario_checked: "Checking whether remaining USD rounding test covers currency bounds",
+            why_guard_holds: "USD rounding assertion remains active at line 1.",
+            runtime_assumptions: [],
+            spot_audit_status: "VALID",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    // Undeclared removed test 'rounds JPY zero-decimal' -> exit 6
+    const symUndeclRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDel, "--repo", repoDel, "--mode", "pr", "--format", "json",
+    ]);
+    assert.equal(symUndeclRes.status, 6, `Expected exit 6 on undeclared removed test case, got ${symUndeclRes.status}`);
+    const symUndeclOut = JSON.parse(symUndeclRes.stdout);
+    assert.ok(
+      symUndeclOut.undeclared_deletions.some((d) => d.includes("rounds JPY zero-decimal")),
+      `Expected undeclared removed test in ${JSON.stringify(symUndeclOut.undeclared_deletions)}`,
+    );
+
+    // Shallow SAFE_DELETE evidence ("ok") -> still exit 6!
+    writeFileSync(
+      join(runDel, "refutation-report.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "sym-del",
+        head_sha: delHead,
+        head_tree_oid: delTree,
+        verdicts: [],
+        dismissal_audit_trail: [],
+        deletion_preservation_audit: [
+          {
+            deleted_item: "tests/currency.test.mjs::rounds JPY zero-decimal",
+            path: "tests/currency.test.mjs",
+            verdict: "SAFE_DELETE",
+            preservation_evidence: "ok",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    const shallowSafeRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDel, "--repo", repoDel, "--mode", "pr", "--format", "json",
+    ]);
+    assert.equal(shallowSafeRes.status, 6, `Expected exit 6 on shallow SAFE_DELETE evidence, got ${shallowSafeRes.status}`);
+
+    // Part C: ER09 ungrounded PR finding in unchanged file lacking causal_link_to_diff -> exit 5
+    const repoEr09 = join(dir, "repo-er09");
+    const runEr09 = join(dir, "run-er09");
+    const { headSha: er09Head, headTreeOid: er09Tree } = initPrRepo(repoEr09, {
+      baseFiles: {
+        "src/changed.py": "def greet():\n    return 'hi'\n",
+        "src/unchanged.py": "def old_fn():\n    return 1\n",
+      },
+      prFiles: {
+        "src/changed.py": "def greet():\n    return 'hello'\n",
+      },
+    });
+    assert.equal(
+      runScript(DIFF_INTAKE_SCRIPT, [
+        "--repo", repoEr09, "--base", "origin/main", "--out-dir", runEr09, "--format", "json",
+      ]).status,
+      0,
+    );
+    writeFileSync(
+      join(runEr09, "findings-and-receipts.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "er09",
+        head_sha: er09Head,
+        head_tree_oid: er09Tree,
+        premise_checks: [],
+        findings: [
+          {
+            finding_id: "F-OLD",
+            unit_id: "file:src/unchanged.py",
+            invariant_id: "INV-OLD",
+            claim_only_summary: "Pre-existing behavior in untouched src/unchanged.py line 1-2.",
+            trigger_trace: { precondition: "Direct call", observable_failure: "Returns 1" },
+            anchors: [
+              {
+                path: "src/unchanged.py",
+                start_line: 1,
+                end_line: 2,
+                verbatim_lines: ["def old_fn():", "    return 1"],
+              },
+            ],
+          },
+        ],
+        clean_receipts: [],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(runEr09, "refutation-report.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "er09",
+        head_sha: er09Head,
+        head_tree_oid: er09Tree,
+        verdicts: [
+          {
+            finding_id: "F-OLD",
+            verdict: "CONFIRMED_EVIDENCE",
+            final_severity: "P1",
+            verifier_anchors: [
+              {
+                path: "src/unchanged.py",
+                start_line: 1,
+                end_line: 2,
+                verbatim_lines: ["def old_fn():", "    return 1"],
+              },
+            ],
+          },
+        ],
+        dismissal_audit_trail: [],
+        deletion_preservation_audit: [],
+      }),
+      "utf8",
+    );
+    const er09Res = runScript(PASS3_SCRIPT, [
+      "--run-dir", runEr09, "--repo", repoEr09, "--mode", "pr", "--format", "json",
+    ]);
+    assert.equal(er09Res.status, 5, `Expected exit 5 on unlinked unchanged-file PR finding, got ${er09Res.status}`);
   });
 });

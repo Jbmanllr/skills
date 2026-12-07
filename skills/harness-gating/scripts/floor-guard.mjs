@@ -4,7 +4,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { extname, isAbsolute, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
-const HELP_TEXT = `Usage: node skills/harness-gating/scripts/floor-guard.mjs [options]
+const HELP_TEXT = `Usage: node <skill-dir>/scripts/floor-guard.mjs [options]
 
 Two-tier test floor guard:
   Tier 1 (Structured Test-ID Diff): detects dropped test IDs (BaseIDs \\ HeadIDs)
@@ -15,6 +15,7 @@ Two-tier test floor guard:
 Options:
   --repo <dir>                    Repository directory (default: cwd)
   --base <ref>                    Git base ref for diff scanning (git diff -U0 <base>...HEAD)
+  --working-tree                  Also scan staged, unstaged, and untracked working-tree additions
   --files <csv>                   Comma-separated file paths to scan directly
   --base-report <path>            Baseline structured test report (Tier 1)
   --head-report <path>            Head structured test report (Tier 1)
@@ -53,6 +54,12 @@ const EXTENSION_LANGUAGE = new Map([
   [".rs", "rs"],
   [".swift", "swift"],
   [".go", "go"],
+  [".c", "cpp"],
+  [".cc", "cpp"],
+  [".cpp", "cpp"],
+  [".cxx", "cpp"],
+  [".h", "cpp"],
+  [".hpp", "cpp"],
 ]);
 
 function sanitizedEnv() {
@@ -163,6 +170,18 @@ function parseXmlAttributesLinear(attrText) {
   return attrs;
 }
 
+function addWithMultiplicity(ids, baseCounts, baseId) {
+  let occurrence = (baseCounts.get(baseId) ?? 0) + 1;
+  baseCounts.set(baseId, occurrence);
+  let resolvedId = occurrence === 1 ? baseId : `${baseId}#${occurrence}`;
+  while (ids.has(resolvedId)) {
+    occurrence += 1;
+    baseCounts.set(baseId, occurrence);
+    resolvedId = `${baseId}#${occurrence}`;
+  }
+  ids.add(resolvedId);
+}
+
 function parseJunitIds(rawText) {
   const ids = new Set();
   const baseCounts = new Map();
@@ -170,6 +189,17 @@ function parseJunitIds(rawText) {
   let pos = 0;
   let hasRootMarker = false;
   let skipElement = null;
+  const openSuiteStack = [];
+  let currentCase = null;
+  let activeFailureTag = null;
+
+  const recordExecutedTestcase = (attrs) => {
+    const name = (attrs.name ?? "").trim();
+    if (!name) return;
+    const classname = (attrs.classname ?? "").trim();
+    const baseId = classname ? `${classname}::${name}` : name;
+    addWithMultiplicity(ids, baseCounts, baseId);
+  };
 
   while (pos < len) {
     const lt = rawText.indexOf("<", pos);
@@ -260,9 +290,40 @@ function parseJunitIds(rawText) {
 
     // 6. Closing tags </name>
     if (rawText[lt + 1] === "/") {
-      const closeGt = rawText.indexOf(">", lt + 2);
+      let nameEnd = lt + 2;
+      while (nameEnd < len) {
+        const c = rawText.charCodeAt(nameEnd);
+        if (c <= 32 || c === 62) break;
+        nameEnd += 1;
+      }
+      const closeName = rawText.slice(lt + 2, nameEnd).toLowerCase();
+      const closeGt = rawText.indexOf(">", nameEnd);
       if (closeGt === -1) {
         throw new Error("Invalid JUnit XML: unterminated closing tag");
+      }
+      if (activeFailureTag !== null && closeName === activeFailureTag) {
+        activeFailureTag = null;
+      } else if (closeName === "testcase") {
+        if (currentCase !== null) {
+          if (!currentCase.skipped) {
+            recordExecutedTestcase(currentCase.attrs);
+          }
+          currentCase = null;
+          activeFailureTag = null;
+        }
+      } else if (closeName === "testsuite" || closeName === "testsuites") {
+        if (currentCase !== null) {
+          throw new Error("Invalid JUnit XML: unclosed <testcase> element");
+        }
+        if (openSuiteStack.length === 0 || openSuiteStack[openSuiteStack.length - 1] !== closeName) {
+          const expected = openSuiteStack[openSuiteStack.length - 1];
+          throw new Error(
+            expected
+              ? `Invalid JUnit XML: unclosed <${expected}> element`
+              : `Invalid JUnit XML: unexpected </${closeName}> closing tag`,
+          );
+        }
+        openSuiteStack.pop();
       }
       pos = closeGt + 1;
       continue;
@@ -320,21 +381,27 @@ function parseJunitIds(rawText) {
       if (!selfClosing) {
         skipElement = lowerName;
       }
+    } else if (lowerName === "testsuites" || lowerName === "testsuite") {
+      if (!selfClosing) {
+        openSuiteStack.push(lowerName);
+      }
     } else if (lowerName === "testcase") {
+      if (currentCase !== null) {
+        throw new Error("Invalid JUnit XML: unclosed <testcase> element");
+      }
       const attrs = parseXmlAttributesLinear(attrsRaw);
-      const name = (attrs.name ?? "").trim();
-      if (name) {
-        const classname = (attrs.classname ?? "").trim();
-        const baseId = classname ? `${classname}::${name}` : name;
-        let occurrence = (baseCounts.get(baseId) ?? 0) + 1;
-        baseCounts.set(baseId, occurrence);
-        let resolvedId = occurrence === 1 ? baseId : `${baseId}#${occurrence}`;
-        while (ids.has(resolvedId)) {
-          occurrence += 1;
-          baseCounts.set(baseId, occurrence);
-          resolvedId = `${baseId}#${occurrence}`;
+      if (selfClosing) {
+        recordExecutedTestcase(attrs);
+      } else {
+        currentCase = { attrs, skipped: false };
+      }
+    } else if (currentCase !== null && activeFailureTag === null) {
+      if (lowerName === "failure" || lowerName === "error") {
+        if (!selfClosing) {
+          activeFailureTag = lowerName;
         }
-        ids.add(resolvedId);
+      } else if (lowerName === "skipped") {
+        currentCase.skipped = true;
       }
     }
 
@@ -344,10 +411,33 @@ function parseJunitIds(rawText) {
   if (skipElement !== null) {
     throw new Error(`Invalid JUnit XML: unclosed <${skipElement}> element`);
   }
+  if (currentCase !== null) {
+    throw new Error("Invalid JUnit XML: unclosed <testcase> element");
+  }
+  if (openSuiteStack.length > 0) {
+    throw new Error(`Invalid JUnit XML: unclosed <${openSuiteStack[openSuiteStack.length - 1]}> element`);
+  }
   if (!hasRootMarker) {
     throw new Error("Invalid JUnit XML: missing <testsuites>, <testsuite>, or <testcase> element");
   }
   return ids;
+}
+
+function resolveCtrfQualifier(item) {
+  if (typeof item.filePath === "string" && item.filePath.trim()) {
+    return item.filePath.trim();
+  }
+  if (typeof item.suite === "string" && item.suite.trim()) {
+    return item.suite.trim();
+  }
+  if (Array.isArray(item.suite)) {
+    const joined = item.suite
+      .map((part) => (typeof part === "string" ? part.trim() : ""))
+      .filter(Boolean)
+      .join(" > ");
+    if (joined) return joined;
+  }
+  return "";
 }
 
 function parseCtrfIds(rawText) {
@@ -361,11 +451,24 @@ function parseCtrfIds(rawText) {
     throw new Error("Invalid CTRF JSON: missing results.tests array");
   }
   const ids = new Set();
+  const baseCounts = new Map();
   for (const item of parsed.results.tests) {
     if (!item || typeof item !== "object" || typeof item.name !== "string" || !item.name.trim()) {
       throw new Error("Invalid CTRF JSON: every results.tests entry must have a non-empty string name");
     }
-    ids.add(item.name.trim());
+    if (item.status !== "passed" && item.status !== "failed") {
+      continue;
+    }
+    let baseId;
+    if (typeof item.testId === "string" && item.testId.trim()) {
+      baseId = item.testId.trim();
+    } else if (typeof item.id === "string" && item.id.trim()) {
+      baseId = item.id.trim();
+    } else {
+      const qualifier = resolveCtrfQualifier(item);
+      baseId = qualifier ? `${qualifier}::${item.name.trim()}` : item.name.trim();
+    }
+    addWithMultiplicity(ids, baseCounts, baseId);
   }
   return ids;
 }
@@ -388,7 +491,7 @@ function parseGoJsonIds(rawText) {
     }
     sawValidEvent = true;
     if (
-      (event.Action === "pass" || event.Action === "fail" || event.Action === "skip") &&
+      (event.Action === "pass" || event.Action === "fail") &&
       typeof event.Test === "string" &&
       event.Test.trim().length > 0
     ) {
@@ -430,60 +533,123 @@ function matchesQualityChangeScope(testId, scopePattern) {
   if (pat === "*" || pat === testId) return true;
   if (pat.endsWith("::") && testId.startsWith(pat)) return true;
   if (pat.includes("*")) {
-    const escaped = pat.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
+    const collapsed = pat.replace(/\*+/g, "*");
+    if (collapsed === "*") return true;
+    const escaped = collapsed.replace(/[.+?^${}()|[\]\\]/g, "\\$&").replace(/\*/g, ".*");
     return new RegExp(`^${escaped}$`).test(testId);
   }
   return false;
 }
 
-function parseQualityChangeTrailers(commitMessages) {
-  const trailers = [];
-  const lineRe = /^\s*Quality-change(?:\(([^)]+)\))?:\s*(.+)$/gim;
-  let m;
-  while ((m = lineRe.exec(commitMessages)) !== null) {
-    const parenScopeRaw = (m[1] ?? "").trim();
-    let rationale = (m[2] ?? "").trim();
-    if (!rationale) continue;
+function isGitTrailerHeaderLine(line) {
+  if (/^[ \t]/.test(line)) return false;
+  if (/^Quality-change(?:\([^)]+\))?:\s*\S/i.test(line)) return true;
+  if (/^[A-Za-z][A-Za-z0-9-]*:\s*\S/.test(line)) return true;
+  if (/^(?:\(cherry picked from commit [0-9a-f]+\)|(?:Fixes|Closes|Resolves|Refs|See)\s+#\S+)/i.test(line)) {
+    return true;
+  }
+  return false;
+}
 
-    let scopes = null;
-    if (parenScopeRaw) {
-      const parts = parenScopeRaw
-        .split(",")
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (parts.length > 0) {
-        scopes = parts;
+function extractTrailingTrailerHeaders(singleCommitMessage) {
+  const normalized = String(singleCommitMessage ?? "").replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const lines = normalized.split("\n");
+  while (lines.length > 0 && lines[lines.length - 1].trim() === "") {
+    lines.pop();
+  }
+  const paragraphs = [];
+  let current = [];
+  for (const line of lines) {
+    if (line.trim() === "") {
+      if (current.length > 0) {
+        paragraphs.push(current);
+        current = [];
       }
     } else {
-      const bracketM = /^\[([^\]]+)\]\s+(\S.*)$/.exec(rationale);
-      const kvM = /^(?:ids|scope)=([^\s]+)\s+(\S.*)$/i.exec(rationale);
-      if (bracketM) {
-        const parts = bracketM[1]
+      current.push(line);
+    }
+  }
+  if (current.length > 0) {
+    paragraphs.push(current);
+  }
+  // A git trailer block must follow at least a subject paragraph separated by a blank line.
+  if (paragraphs.length < 2) {
+    return [];
+  }
+  const lastParagraph = paragraphs[paragraphs.length - 1];
+  const headers = [];
+  let sawHeader = false;
+  for (const line of lastParagraph) {
+    if (isGitTrailerHeaderLine(line)) {
+      sawHeader = true;
+      headers.push(line);
+    } else if (sawHeader && /^[ \t]+\S/.test(line)) {
+      // Folded continuation line of the preceding trailer value (not a new trailer key)
+      continue;
+    } else {
+      return [];
+    }
+  }
+  return sawHeader ? headers : [];
+}
+
+function parseQualityChangeTrailers(commitMessages) {
+  const trailers = [];
+  const messages = String(commitMessages ?? "").split("\0");
+  const lineRe = /^Quality-change(?:\(([^)]+)\))?:\s*(.+)$/i;
+
+  for (const msg of messages) {
+    if (!msg.trim()) continue;
+    const trailerLines = extractTrailingTrailerHeaders(msg);
+    for (const line of trailerLines) {
+      const m = lineRe.exec(line);
+      if (!m) continue;
+      const parenScopeRaw = (m[1] ?? "").trim();
+      let rationale = (m[2] ?? "").trim();
+      if (!rationale) continue;
+
+      let scopes = null;
+      if (parenScopeRaw) {
+        const parts = parenScopeRaw
           .split(",")
           .map((s) => s.trim())
           .filter(Boolean);
         if (parts.length > 0) {
           scopes = parts;
-          rationale = bracketM[2].trim();
         }
-      } else if (kvM) {
-        const parts = kvM[1]
-          .split(",")
-          .map((s) => s.trim())
-          .filter(Boolean);
-        if (parts.length > 0) {
-          scopes = parts;
-          rationale = kvM[2].trim();
+      } else {
+        const bracketM = /^\[([^\]]+)\]\s+(\S.*)$/.exec(rationale);
+        const kvM = /^(?:ids|scope)=([^\s]+)\s+(\S.*)$/i.exec(rationale);
+        if (bracketM) {
+          const parts = bracketM[1]
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (parts.length > 0) {
+            scopes = parts;
+            rationale = bracketM[2].trim();
+          }
+        } else if (kvM) {
+          const parts = kvM[1]
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean);
+          if (parts.length > 0) {
+            scopes = parts;
+            rationale = kvM[2].trim();
+          }
         }
       }
+      trailers.push({ scopes, rationale });
     }
-    trailers.push({ scopes, rationale });
   }
   return trailers;
 }
 
 function checkQualityChangeTrailer(repoDir, baseRef, droppedIds = []) {
-  const args = baseRef ? ["log", "--format=%B", `${baseRef}..HEAD`] : ["log", "-1", "--format=%B", "HEAD"];
+  const args = baseRef
+    ? ["log", "--format=%B%x00", `${baseRef}..HEAD`]
+    : ["log", "-1", "--format=%B%x00", "HEAD"];
   const res = runGit(repoDir, args);
   if (res.status !== 0) {
     return {
@@ -530,6 +696,73 @@ function checkQualityChangeTrailer(repoDir, baseRef, droppedIds = []) {
 // ============================================================================
 // Tier 2: Comment/String-Aware Lexer (preserves exact line & column offsets)
 // ============================================================================
+
+const JS_REGEX_PREFIX_KEYWORDS = new Set([
+  "return",
+  "case",
+  "throw",
+  "else",
+  "do",
+  "in",
+  "of",
+  "instanceof",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "yield",
+  "await",
+  "export",
+  "default",
+  "extends",
+  "as",
+  "satisfies",
+]);
+
+const JS_CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+
+function scanJsRegexLiteral(text, slashIdx) {
+  const len = text.length;
+  let p = slashIdx + 1;
+  let inCharClass = false;
+  while (p < len) {
+    const c = text[p];
+    if (c === "\n") return null;
+    if (c === "\\") {
+      if (p + 1 < len && text[p + 1] !== "\n") {
+        p += 2;
+        continue;
+      }
+      return null;
+    }
+    if (inCharClass) {
+      if (c === "]") {
+        inCharClass = false;
+      }
+      p += 1;
+      continue;
+    }
+    if (c === "[") {
+      inCharClass = true;
+      p += 1;
+      continue;
+    }
+    if (c === "/") {
+      const closeSlashIdx = p;
+      let endIdx = p + 1;
+      while (endIdx < len && /[A-Za-z0-9_$]/.test(text[endIdx])) {
+        endIdx += 1;
+      }
+      const flags = text.slice(closeSlashIdx + 1, endIdx);
+      if (!/^[dgimsuvy]*$/.test(flags)) {
+        return null;
+      }
+      return { closeSlashIdx, endIdx };
+    }
+    p += 1;
+  }
+  return null;
+}
 
 function lexSource(rawText, lang) {
   const text = rawText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
@@ -838,9 +1071,7 @@ function lexSource(rawText, lang) {
       emitCode(i);
       i += 1;
     }
-  } else {
-    // JS / TS family
-    const templateBraceStack = [];
+  } else if (lang === "cpp") {
     while (i < len) {
       const ch = text[i];
       const next = text[i + 1];
@@ -867,6 +1098,141 @@ function lexSource(rawText, lang) {
         }
         continue;
       }
+      // C++ raw string literal: R"delim(...)delim"
+      if (ch === "R" && next === '"' && (i === 0 || !/[\w$]/.test(text[i - 1]))) {
+        let p = i + 2;
+        while (p < len && p - (i + 2) <= 16 && text[p] !== "(" && text[p] !== "\n" && !/[\s)\\]/.test(text[p])) {
+          p += 1;
+        }
+        if (p < len && text[p] === "(") {
+          const delim = text.slice(i + 2, p);
+          const closeSeq = `)${delim}"`;
+          for (let k = i; k <= p; k += 1) emitCode(k);
+          const closeIdx = text.indexOf(closeSeq, p + 1);
+          if (closeIdx === -1) {
+            i = len;
+          } else {
+            for (let k = closeIdx; k < closeIdx + closeSeq.length; k += 1) emitCode(k);
+            i = closeIdx + closeSeq.length;
+          }
+          continue;
+        }
+      }
+      if (ch === '"') {
+        emitCode(i);
+        i += 1;
+        while (i < len && text[i] !== "\n") {
+          if (text[i] === "\\" && i + 1 < len) {
+            i += 2;
+            continue;
+          }
+          if (text[i] === '"') {
+            emitCode(i);
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "'") {
+        // C++14 numeric digit separator (e.g. 1'000'000)
+        const isDigitSep =
+          i > 0 &&
+          /[0-9a-fA-F]/.test(text[i - 1]) &&
+          i + 1 < len &&
+          /[0-9a-fA-F]/.test(text[i + 1]);
+        if (!isDigitSep) {
+          emitCode(i);
+          i += 1;
+          while (i < len && text[i] !== "\n") {
+            if (text[i] === "\\" && i + 1 < len) {
+              i += 2;
+              continue;
+            }
+            if (text[i] === "'") {
+              emitCode(i);
+              i += 1;
+              break;
+            }
+            i += 1;
+          }
+          continue;
+        }
+      }
+      emitCode(i);
+      i += 1;
+    }
+  } else {
+    // JS / TS family (with regex-literal disambiguation)
+    const templateBraceStack = [];
+    const parenStack = [];
+    let prevToken = { kind: "start", text: "" };
+    let prevWasDot = false;
+
+    const scanTemplateChunk = () => {
+      while (i < len) {
+        if (text[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        if (text[i] === "`") {
+          emitCode(i);
+          i += 1;
+          prevToken = { kind: "value", text: "" };
+          prevWasDot = false;
+          return;
+        }
+        if (text[i] === "$" && text[i + 1] === "{") {
+          emitCode(i);
+          emitCode(i + 1);
+          i += 2;
+          templateBraceStack.push(0);
+          prevToken = { kind: "expr-prefix", text: "${" };
+          prevWasDot = false;
+          return;
+        }
+        i += 1;
+      }
+    };
+
+    while (i < len) {
+      const ch = text[i];
+      const next = text[i + 1];
+
+      // Whitespace does not alter previous token state
+      if (ch === " " || ch === "\t" || ch === "\n" || ch === "\f" || ch === "\v") {
+        emitCode(i);
+        i += 1;
+        continue;
+      }
+
+      // Comments do not alter previous token state
+      if (ch === "/" && next === "/") {
+        while (i < len && text[i] !== "\n") {
+          emitComment(i);
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        emitComment(i);
+        emitComment(i + 1);
+        i += 2;
+        while (i < len) {
+          if (text[i] === "*" && text[i + 1] === "/") {
+            emitComment(i);
+            emitComment(i + 1);
+            i += 2;
+            break;
+          }
+          emitComment(i);
+          i += 1;
+        }
+        continue;
+      }
+
+      // Strings
       if (ch === "'" || ch === '"') {
         const q = ch;
         emitCode(i);
@@ -883,72 +1249,187 @@ function lexSource(rawText, lang) {
           }
           i += 1;
         }
+        prevToken = { kind: "value", text: "" };
+        prevWasDot = false;
         continue;
       }
+
+      // Template literals
       if (ch === "`") {
         emitCode(i);
         i += 1;
-        while (i < len) {
-          if (text[i] === "\\" && i + 1 < len) {
-            i += 2;
-            continue;
-          }
-          if (text[i] === "`") {
-            emitCode(i);
-            i += 1;
-            break;
-          }
-          if (text[i] === "$" && text[i + 1] === "{") {
-            emitCode(i);
-            emitCode(i + 1);
-            i += 2;
-            templateBraceStack.push(0);
-            break;
-          }
-          i += 1;
-        }
+        scanTemplateChunk();
         continue;
       }
-      if (templateBraceStack.length > 0) {
-        if (ch === "{") {
-          templateBraceStack[templateBraceStack.length - 1] += 1;
-          emitCode(i);
-          i += 1;
-          continue;
+
+      // Regex literal vs division operator
+      if (ch === "/") {
+        const canStartRegex =
+          (prevToken.kind === "start" ||
+            prevToken.kind === "expr-prefix" ||
+            prevToken.kind === "keyword" ||
+            prevToken.kind === "close-brace") &&
+          text[i - 1] !== "<" &&
+          !(prevToken.kind === "close-brace" && next === ">");
+        if (canStartRegex) {
+          const regexHit = scanJsRegexLiteral(text, i);
+          if (regexHit !== null) {
+            emitCode(i);
+            for (let k = regexHit.closeSlashIdx; k < regexHit.endIdx; k += 1) {
+              emitCode(k);
+            }
+            i = regexHit.endIdx;
+            prevToken = { kind: "value", text: "" };
+            prevWasDot = false;
+            continue;
+          }
         }
-        if (ch === "}") {
+        emitCode(i);
+        i += 1;
+        prevToken = { kind: "expr-prefix", text: "/" };
+        prevWasDot = false;
+        continue;
+      }
+
+      // Template interpolation braces and normal braces
+      if (ch === "{") {
+        if (templateBraceStack.length > 0) {
+          templateBraceStack[templateBraceStack.length - 1] += 1;
+        }
+        emitCode(i);
+        i += 1;
+        prevToken = { kind: "expr-prefix", text: "{" };
+        prevWasDot = false;
+        continue;
+      }
+      if (ch === "}") {
+        if (templateBraceStack.length > 0) {
           const depth = templateBraceStack[templateBraceStack.length - 1];
           if (depth === 0) {
             templateBraceStack.pop();
             emitCode(i);
             i += 1;
-            // Resume scanning enclosing template literal
-            while (i < len) {
-              if (text[i] === "\\" && i + 1 < len) {
-                i += 2;
-                continue;
-              }
-              if (text[i] === "`") {
-                emitCode(i);
-                i += 1;
-                break;
-              }
-              if (text[i] === "$" && text[i + 1] === "{") {
-                emitCode(i);
-                emitCode(i + 1);
-                i += 2;
-                templateBraceStack.push(0);
-                break;
-              }
-              i += 1;
-            }
+            scanTemplateChunk();
             continue;
           }
           templateBraceStack[templateBraceStack.length - 1] -= 1;
         }
+        emitCode(i);
+        i += 1;
+        prevToken = { kind: "close-brace", text: "}" };
+        prevWasDot = false;
+        continue;
       }
+
+      // Parentheses (track control-header parens for `if (...) /re/`)
+      if (ch === "(") {
+        parenStack.push(prevToken.kind === "control-keyword");
+        emitCode(i);
+        i += 1;
+        prevToken = { kind: "expr-prefix", text: "(" };
+        prevWasDot = false;
+        continue;
+      }
+      if (ch === ")") {
+        const wasControl = parenStack.length > 0 ? parenStack.pop() : false;
+        emitCode(i);
+        i += 1;
+        prevToken = { kind: wasControl ? "expr-prefix" : "value", text: ")" };
+        prevWasDot = false;
+        continue;
+      }
+
+      if (ch === "[") {
+        emitCode(i);
+        i += 1;
+        prevToken = { kind: "expr-prefix", text: "[" };
+        prevWasDot = false;
+        continue;
+      }
+      if (ch === "]") {
+        emitCode(i);
+        i += 1;
+        prevToken = { kind: "value", text: "]" };
+        prevWasDot = false;
+        continue;
+      }
+
+      // Identifiers & keywords
+      if (/[A-Za-z_$]/.test(ch)) {
+        const start = i;
+        while (i < len && /[\w$]/.test(text[i])) {
+          emitCode(i);
+          i += 1;
+        }
+        const word = text.slice(start, i);
+        if (!prevWasDot && JS_CONTROL_PAREN_KEYWORDS.has(word)) {
+          prevToken = { kind: "control-keyword", text: word };
+        } else if (!prevWasDot && JS_REGEX_PREFIX_KEYWORDS.has(word)) {
+          prevToken = { kind: "keyword", text: word };
+        } else {
+          prevToken = { kind: "ident", text: word };
+        }
+        prevWasDot = false;
+        continue;
+      }
+
+      // Numeric literals
+      if (/[0-9]/.test(ch)) {
+        while (i < len && /[\w.]/.test(text[i])) {
+          emitCode(i);
+          i += 1;
+        }
+        prevToken = { kind: "value", text: "" };
+        prevWasDot = false;
+        continue;
+      }
+
+      // Multi-character operators & member access
+      if (ch === "." && next === "." && text[i + 2] === ".") {
+        emitCode(i);
+        emitCode(i + 1);
+        emitCode(i + 2);
+        i += 3;
+        prevToken = { kind: "expr-prefix", text: "..." };
+        prevWasDot = false;
+        continue;
+      }
+      if (ch === ".") {
+        emitCode(i);
+        i += 1;
+        prevToken = { kind: "dot", text: "." };
+        prevWasDot = true;
+        continue;
+      }
+      if (ch === "?" && next === "." && !/[0-9]/.test(text[i + 2] ?? "")) {
+        emitCode(i);
+        emitCode(i + 1);
+        i += 2;
+        prevToken = { kind: "dot", text: "?." };
+        prevWasDot = true;
+        continue;
+      }
+      if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+        emitCode(i);
+        emitCode(i + 1);
+        i += 2;
+        prevToken = { kind: "value", text: ch + next };
+        prevWasDot = false;
+        continue;
+      }
+      if (ch === "=" && next === ">") {
+        emitCode(i);
+        emitCode(i + 1);
+        i += 2;
+        prevToken = { kind: "expr-prefix", text: "=>" };
+        prevWasDot = false;
+        continue;
+      }
+
       emitCode(i);
       i += 1;
+      prevToken = { kind: "expr-prefix", text: ch };
+      prevWasDot = false;
     }
   }
 
@@ -983,13 +1464,38 @@ function lineNumberAt(lineStarts, index) {
   return hi + 1;
 }
 
-const JS_OPTION_SKIP_RULES = [
-  { kind: "option-skip", token: "{ skip:", regex: /\{\s*skip\s*:(?!\s*false(?:\s*[,}]|$))\s*[^},\s]/g },
-];
-
 const JS_COMMENT_RULES = [
   { kind: "type-suppression", token: "@ts-expect-error", regex: /(?:^|[\s*/])@ts-expect-error\b/g },
   { kind: "type-suppression", token: "@ts-ignore", regex: /(?:^|[\s*/])@ts-ignore\b/g },
+  { kind: "type-suppression", token: "@ts-nocheck", regex: /(?:^|[\s*/])@ts-nocheck\b/g },
+];
+
+const JS_DIRECT_SKIP_RULES = [
+  {
+    kind: "unconditional-skip",
+    token: "xit(",
+    regex: /(?<![.\w$])(?<!\bfunction\s+)xit\s*(?:\(|\.\s*(?:each|for)\s*(?:\(|`))/g,
+  },
+  {
+    kind: "unconditional-skip",
+    token: "xtest(",
+    regex: /(?<![.\w$])(?<!\bfunction\s+)xtest\s*(?:\(|\.\s*(?:each|for)\s*(?:\(|`))/g,
+  },
+  {
+    kind: "unconditional-skip",
+    token: "xdescribe(",
+    regex: /(?<![.\w$])(?<!\bfunction\s+)xdescribe\s*(?:\(|\.\s*(?:each|for)\s*(?:\(|`))/g,
+  },
+  {
+    kind: "focused-test",
+    token: "fit(",
+    regex: /(?<![.\w$])(?<!\bfunction\s+)fit\s*(?:\(|\.\s*(?:each|for)\s*(?:\(|`))/g,
+  },
+  {
+    kind: "focused-test",
+    token: "fdescribe(",
+    regex: /(?<![.\w$])(?<!\bfunction\s+)fdescribe\s*(?:\(|\.\s*(?:each|for)\s*(?:\(|`))/g,
+  },
 ];
 
 const JS_ANCHORED_SKIP_METHODS = new Map([
@@ -997,6 +1503,7 @@ const JS_ANCHORED_SKIP_METHODS = new Map([
   ["skip", { kind: "unconditional-skip", token: ".skip(" }],
   ["skipIf", { kind: "conditional-skip", token: ".skipIf(" }],
   ["runIf", { kind: "conditional-skip", token: ".runIf(" }],
+  ["todo", { kind: "todo-skip", token: ".todo(" }],
 ]);
 
 const JS_ANCHORED_FIX_FAIL_METHODS = new Map([
@@ -1167,9 +1674,170 @@ function findJsAnchoredSkipMatches(codeText) {
   return matches;
 }
 
+const JS_SUBTEST_RUNNER_METHODS = new Set(["test", "describe", "suite"]);
+
+function findMatchingDelimiterInCode(codeText, openIdx, openCh, closeCh) {
+  let depth = 1;
+  let pos = openIdx + 1;
+  while (pos < codeText.length && depth > 0) {
+    const ch = codeText[pos];
+    if (ch === "`") {
+      const nextPos = skipTemplateLiteralInCode(codeText, pos);
+      if (nextPos < 0) return -1;
+      pos = nextPos;
+      continue;
+    }
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) depth -= 1;
+    if (depth === 0) return pos;
+    pos += 1;
+  }
+  return -1;
+}
+
+function splitTopLevelDelimitedRanges(codeText, openIdx, closeIdx) {
+  const ranges = [];
+  let segStart = openIdx + 1;
+  let parenDepth = 0;
+  let braceDepth = 0;
+  let bracketDepth = 0;
+  let pos = openIdx + 1;
+  while (pos < closeIdx) {
+    const ch = codeText[pos];
+    if (ch === "`") {
+      const nextPos = skipTemplateLiteralInCode(codeText, pos);
+      if (nextPos < 0 || nextPos > closeIdx) break;
+      pos = nextPos;
+      continue;
+    }
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+    else if (ch === "{") braceDepth += 1;
+    else if (ch === "}" && braceDepth > 0) braceDepth -= 1;
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1;
+    else if (ch === "," && parenDepth === 0 && braceDepth === 0 && bracketDepth === 0) {
+      ranges.push({ start: segStart, end: pos });
+      segStart = pos + 1;
+    }
+    pos += 1;
+  }
+  if (segStart <= closeIdx) {
+    ranges.push({ start: segStart, end: closeIdx });
+  }
+  return ranges;
+}
+
+function findJsAnchoredOptionSkipMatches(codeText) {
+  const matches = [];
+  const rootRe = /(?<![.\w$])(test|it|describe|suite|context|specify|t)\b/g;
+  let m;
+  while ((m = rootRe.exec(codeText)) !== null) {
+    const rootName = m[1];
+    let pos = skipWhitespace(codeText, m.index + m[0].length);
+    let validRunnerHead = rootName !== "t";
+
+    while (pos < codeText.length && codeText[pos] === ".") {
+      pos = skipWhitespace(codeText, pos + 1);
+      const ident = readIdentAt(codeText, pos);
+      if (!ident) {
+        validRunnerHead = false;
+        break;
+      }
+      const afterIdent = skipWhitespace(codeText, ident.end);
+
+      if (!validRunnerHead) {
+        if (JS_SUBTEST_RUNNER_METHODS.has(ident.name)) {
+          validRunnerHead = true;
+          pos = afterIdent;
+          continue;
+        }
+        break;
+      }
+
+      if (JS_CHAIN_MODIFIERS.has(ident.name)) {
+        pos = afterIdent;
+        continue;
+      }
+
+      if (JS_PARAM_CHAIN_MODIFIERS.has(ident.name)) {
+        if (codeText[afterIdent] === "(") {
+          const closed = skipBalancedParensInCode(codeText, afterIdent);
+          if (closed < 0) {
+            validRunnerHead = false;
+            break;
+          }
+          pos = skipWhitespace(codeText, closed);
+          continue;
+        }
+        if (codeText[afterIdent] === "`") {
+          const closed = skipTemplateLiteralInCode(codeText, afterIdent);
+          if (closed < 0) {
+            validRunnerHead = false;
+            break;
+          }
+          pos = skipWhitespace(codeText, closed);
+          continue;
+        }
+      }
+
+      validRunnerHead = false;
+      break;
+    }
+
+    if (!validRunnerHead || codeText[pos] !== "(") continue;
+    const callCloseIdx = findMatchingDelimiterInCode(codeText, pos, "(", ")");
+    if (callCloseIdx < 0) continue;
+
+    const argRanges = splitTopLevelDelimitedRanges(codeText, pos, callCloseIdx);
+    for (const arg of argRanges) {
+      const argStart = skipWhitespace(codeText, arg.start);
+      if (argStart >= arg.end || codeText[argStart] !== "{") continue;
+      const objCloseIdx = findMatchingDelimiterInCode(codeText, argStart, "{", "}");
+      if (objCloseIdx < 0 || objCloseIdx >= arg.end) continue;
+      const trailing = codeText.slice(objCloseIdx + 1, arg.end).trim();
+      if (trailing && !/^(?:as|satisfies)\b/.test(trailing)) continue;
+
+      const entries = splitTopLevelDelimitedRanges(codeText, argStart, objCloseIdx);
+      for (const entry of entries) {
+        const propStart = skipWhitespace(codeText, entry.start);
+        if (propStart >= entry.end) continue;
+        const propText = codeText.slice(propStart, entry.end).trim();
+        if (!propText) continue;
+
+        const colonMatch = /^skip\s*:(.*)$/s.exec(propText);
+        if (colonMatch) {
+          const valueText = colonMatch[1].trim();
+          if (valueText && !/^false$/.test(valueText)) {
+            const propEnd = entry.end - 1;
+            matches.push({
+              startIndex: propStart,
+              endIndex: Math.max(propStart, propEnd),
+              kind: "option-skip",
+              token: "{ skip:",
+            });
+          }
+        } else if (propText === "skip") {
+          matches.push({
+            startIndex: propStart,
+            endIndex: propStart + 3,
+            kind: "option-skip",
+            token: "{ skip:",
+          });
+        }
+      }
+    }
+  }
+  return matches;
+}
+
 const PY_CODE_RULES = [
   { kind: "conditional-skip", token: "pytest.skip(", regex: /\bpytest\.skip\s*\(/g },
   { kind: "decorator-skip", token: "@pytest.mark.skip", regex: /@pytest\.mark\.skip(?:if)?\b/g },
+  { kind: "module-skip", token: "pytest.mark.skip", regex: /(?<!@)\bpytest\.mark\.skip(?:if)?\b/g },
+  { kind: "expected-fail", token: "@pytest.mark.xfail", regex: /(?:@|\b)pytest\.mark\.xfail\b/g },
+  { kind: "decorator-skip", token: "@unittest.skip", regex: /@\s*unittest\.skip(?:If|Unless)?\b/g },
+  { kind: "runtime-skip", token: "self.skipTest(", regex: /\b(?:self|cls)\.skipTest\s*\(/g },
 ];
 
 const RS_CODE_RULES = [
@@ -1199,13 +1867,26 @@ function findSwiftAnchoredDisabledMatches(codeText) {
       pos += 1;
     }
     const attrSlice = codeText.slice(openIdx, pos);
-    const disabledRe = /\.disabled\s*\(/g;
+    const disabledRe = /(?<![\w)\]])\.disabled\b/g;
     let dm;
     while ((dm = disabledRe.exec(attrSlice)) !== null) {
       matches.push({
         startIndex: m.index,
         endIndex: openIdx + dm.index + dm[0].length - 1,
         disabledIndex: openIdx + dm.index,
+        kind: "anchored-disabled",
+        token: "@Test/@Suite(.disabled)",
+      });
+    }
+    const enabledIfRe = /(?<![\w)\]])\.enabled\s*\(\s*if\s*:/g;
+    let em;
+    while ((em = enabledIfRe.exec(attrSlice)) !== null) {
+      matches.push({
+        startIndex: m.index,
+        endIndex: openIdx + em.index + em[0].length - 1,
+        disabledIndex: openIdx + em.index,
+        kind: "conditional-skip",
+        token: "@Test/@Suite(.enabled(if:))",
       });
     }
   }
@@ -1213,7 +1894,13 @@ function findSwiftAnchoredDisabledMatches(codeText) {
 }
 
 const GO_TEST_CODE_RULES = [
-  { kind: "runtime-skip", token: "t.Skip(", regex: /\b[A-Za-z_][\w]*\.Skip(?:f|Now)?\s*\(/g },
+  { kind: "runtime-skip", token: "t.Skip(", regex: /(?<![.\w])(?:t|b|f|tb)\.Skip(?:f|Now)?\s*\(/g },
+];
+
+const CPP_CODE_RULES = [
+  { kind: "disabled-test", token: "DISABLED_", regex: /\bDISABLED_/g },
+  { kind: "runtime-skip", token: "GTEST_SKIP(", regex: /\bGTEST_SKIP\s*\(/g },
+  { kind: "runtime-skip", token: "SKIP(", regex: /(?<![.\w>])SKIP\s*\(/g },
 ];
 
 function scanSingleFile(fileLabel, rawText, lang, allowedLines, scopePath = fileLabel) {
@@ -1285,7 +1972,33 @@ function scanSingleFile(fileLabel, rawText, lang, allowedLines, scopePath = file
           excerpt: (rawLines[matchedLine - 1] ?? "").trim().slice(0, 140),
         });
       }
-      recordMatches(codeText, JS_OPTION_SKIP_RULES);
+      for (const hit of findJsAnchoredOptionSkipMatches(codeText)) {
+        const startLine = lineNumberAt(lineStarts, hit.startIndex);
+        const endLine = lineNumberAt(lineStarts, hit.endIndex);
+        let matchedLine = null;
+        if (allowedLines === null) {
+          matchedLine = startLine;
+        } else {
+          for (let ln = startLine; ln <= endLine; ln += 1) {
+            if (allowedLines.has(ln)) {
+              matchedLine = ln;
+              break;
+            }
+          }
+        }
+        if (matchedLine === null) continue;
+        const key = `${matchedLine}:${hit.token}:${hit.startIndex}`;
+        if (seen.has(key)) continue;
+        seen.add(key);
+        findings.push({
+          file: fileLabel,
+          line: matchedLine,
+          kind: hit.kind,
+          token: hit.token,
+          excerpt: (rawLines[matchedLine - 1] ?? "").trim().slice(0, 140),
+        });
+      }
+      recordMatches(codeText, JS_DIRECT_SKIP_RULES);
     }
     recordMatches(commentText, JS_COMMENT_RULES);
   } else if (lang === "py") {
@@ -1309,22 +2022,54 @@ function scanSingleFile(fileLabel, rawText, lang, allowedLines, scopePath = file
         }
       }
       if (matchedLine === null) continue;
-      const key = `${matchedLine}:swift-disabled:${hit.disabledIndex}`;
+      const key = `${matchedLine}:${hit.token}:${hit.disabledIndex}`;
       if (seen.has(key)) continue;
       seen.add(key);
       findings.push({
         file: fileLabel,
         line: matchedLine,
-        kind: "anchored-disabled",
-        token: "@Test/@Suite(.disabled(",
+        kind: hit.kind,
+        token: hit.token,
         excerpt: (rawLines[matchedLine - 1] ?? "").trim().slice(0, 140),
       });
     }
   } else if (lang === "go" && /_test\.go$/i.test(scopePath)) {
     recordMatches(codeText, GO_TEST_CODE_RULES);
+  } else if (lang === "cpp") {
+    recordMatches(codeText, CPP_CODE_RULES);
   }
 
   return findings;
+}
+
+function unquoteGitDiffPath(rawTarget) {
+  let target = rawTarget.replace(/\r$/, "").replace(/\t$/, "");
+  if (target.startsWith('"') && target.endsWith('"') && target.length >= 2) {
+    const inner = target.slice(1, -1);
+    const bytes = [];
+    for (let i = 0; i < inner.length; i += 1) {
+      const ch = inner[i];
+      if (ch === "\\" && i + 1 < inner.length) {
+        const next = inner[i + 1];
+        if (next >= "0" && next <= "7" && i + 3 < inner.length && /^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) {
+          bytes.push(parseInt(inner.slice(i + 1, i + 4), 8));
+          i += 3;
+          continue;
+        }
+        const escMap = { '"': 34, "\\": 92, n: 10, r: 13, t: 9, b: 8, f: 12, a: 7, v: 11 };
+        if (Object.hasOwn(escMap, next)) {
+          bytes.push(escMap[next]);
+          i += 1;
+          continue;
+        }
+      }
+      for (const byte of Buffer.from(ch, "utf8")) {
+        bytes.push(byte);
+      }
+    }
+    target = Buffer.from(bytes).toString("utf8");
+  }
+  return target;
 }
 
 function parseAddedLinesByFile(diffText) {
@@ -1335,14 +2080,12 @@ function parseAddedLinesByFile(diffText) {
 
   for (const line of lines) {
     if (line.startsWith("+++ ")) {
-      const target = line.slice(4).trim();
-      if (target === "/dev/null") {
+      const rawTarget = line.slice(4).trim();
+      if (rawTarget === "/dev/null") {
         currentFile = null;
       } else {
-        currentFile = target.startsWith("b/") ? target.slice(2) : target;
-        if (currentFile.startsWith('"') && currentFile.endsWith('"')) {
-          currentFile = currentFile.slice(1, -1);
-        }
+        const unquoted = unquoteGitDiffPath(line.slice(4));
+        currentFile = unquoted.startsWith("b/") ? unquoted.slice(2) : unquoted;
       }
       continue;
     }
@@ -1367,16 +2110,47 @@ function parseAddedLinesByFile(diffText) {
   return addedByFile;
 }
 
-function runTier2GitDiff(repoDir, baseRef) {
-  let diffRes = runGit(repoDir, ["diff", "-U0", "--no-color", `${baseRef}...HEAD`]);
-  if (diffRes.status !== 0) {
-    diffRes = runGit(repoDir, ["diff", "-U0", "--no-color", `${baseRef}..HEAD`]);
+function runTier2GitDiff(repoDir, baseRef, { workingTree = false } = {}) {
+  let diffRes;
+  if (workingTree) {
+    let targetBase = "HEAD";
+    if (baseRef) {
+      const mbRes = runGit(repoDir, ["merge-base", baseRef, "HEAD"]);
+      targetBase = mbRes.status === 0 && mbRes.stdout.trim() ? mbRes.stdout.trim() : baseRef;
+    }
+    diffRes = runGit(repoDir, ["-c", "core.quotepath=false", "diff", "-U0", "--no-color", targetBase]);
     if (diffRes.status !== 0) {
-      throw new Error(`git diff failed for base ref "${baseRef}": ${diffRes.stderr.trim()}`);
+      throw new Error(`git diff failed for base ref "${baseRef ?? "HEAD"}": ${diffRes.stderr.trim()}`);
+    }
+  } else {
+    diffRes = runGit(repoDir, ["-c", "core.quotepath=false", "diff", "-U0", "--no-color", `${baseRef}...HEAD`]);
+    if (diffRes.status !== 0) {
+      diffRes = runGit(repoDir, ["-c", "core.quotepath=false", "diff", "-U0", "--no-color", `${baseRef}..HEAD`]);
+      if (diffRes.status !== 0) {
+        throw new Error(`git diff failed for base ref "${baseRef}": ${diffRes.stderr.trim()}`);
+      }
     }
   }
 
   const addedByFile = parseAddedLinesByFile(diffRes.stdout);
+  if (workingTree) {
+    const untrackedRes = runGit(repoDir, [
+      "-c",
+      "core.quotepath=false",
+      "ls-files",
+      "--others",
+      "--exclude-standard",
+      "-z",
+    ]);
+    if (untrackedRes.status === 0 && untrackedRes.stdout) {
+      for (const relPath of untrackedRes.stdout.split("\0")) {
+        if (relPath && !addedByFile.has(relPath)) {
+          addedByFile.set(relPath, null);
+        }
+      }
+    }
+  }
+
   const scannedFiles = [];
   const unsupportedFiles = [];
   const findings = [];
@@ -1389,13 +2163,20 @@ function runTier2GitDiff(repoDir, baseRef) {
       continue;
     }
     let content = null;
-    const showRes = runGit(repoDir, ["show", `HEAD:${relPath}`]);
-    if (showRes.status === 0) {
-      content = showRes.stdout;
-    } else {
+    if (workingTree) {
       const absPath = resolve(repoDir, relPath);
       if (existsSync(absPath)) {
         content = readFileSync(absPath, "utf8");
+      }
+    } else {
+      const showRes = runGit(repoDir, ["show", `HEAD:${relPath}`]);
+      if (showRes.status === 0) {
+        content = showRes.stdout;
+      } else {
+        const absPath = resolve(repoDir, relPath);
+        if (existsSync(absPath)) {
+          content = readFileSync(absPath, "utf8");
+        }
       }
     }
     if (content === null) continue;
@@ -1474,6 +2255,36 @@ function formatTextReport(result) {
   return `${lines.join("\n")}\n`;
 }
 
+function flushAndExit(text, code, stream = process.stdout) {
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    stream.removeListener("error", onError);
+    process.exit(code);
+  };
+  const onError = () => {
+    finish();
+  };
+  stream.once("error", onError);
+  let writeDone = false;
+  let needsDrain = false;
+  const ok = stream.write(text, "utf8", () => {
+    writeDone = true;
+    if (!needsDrain) {
+      finish();
+    }
+  });
+  if (!ok) {
+    needsDrain = true;
+    if (writeDone) {
+      finish();
+    } else {
+      stream.once("drain", finish);
+    }
+  }
+}
+
 function main() {
   let parsed;
   try {
@@ -1483,6 +2294,7 @@ function main() {
       options: {
         repo: { type: "string" },
         base: { type: "string" },
+        "working-tree": { type: "boolean", default: false },
         files: { type: "string" },
         "base-report": { type: "string" },
         "head-report": { type: "string" },
@@ -1494,53 +2306,57 @@ function main() {
       },
     });
   } catch (err) {
-    process.stderr.write(`Usage error: ${err.message}\n`);
-    process.exit(2);
+    return flushAndExit(`Usage error: ${err.message}\n`, 2, process.stderr);
   }
 
   const opts = parsed.values;
   if (opts.help) {
-    process.stdout.write(HELP_TEXT);
-    process.exit(0);
+    return flushAndExit(HELP_TEXT, 0, process.stdout);
   }
 
   const format = opts.format;
   if (format !== "json" && format !== "text") {
-    process.stderr.write(`Usage error: --format must be "json" or "text" (got "${format}")\n`);
-    process.exit(2);
+    return flushAndExit(`Usage error: --format must be "json" or "text" (got "${format}")\n`, 2, process.stderr);
   }
 
   const reportFormat = opts["report-format"];
   if (!["auto", "junit", "ctrf", "go-json"].includes(reportFormat)) {
-    process.stderr.write(
+    return flushAndExit(
       `Usage error: --report-format must be auto, junit, ctrf, or go-json (got "${reportFormat}")\n`,
+      2,
+      process.stderr,
     );
-    process.exit(2);
   }
 
   const allowNewSkips = Number(opts["allow-new-skips"]);
   if (!Number.isInteger(allowNewSkips) || allowNewSkips < 0) {
-    process.stderr.write(
+    return flushAndExit(
       `Usage error: --allow-new-skips must be a non-negative integer (got "${opts["allow-new-skips"]}")\n`,
+      2,
+      process.stderr,
     );
-    process.exit(2);
   }
 
   const hasBaseReport = typeof opts["base-report"] === "string";
   const hasHeadReport = typeof opts["head-report"] === "string";
   if (hasBaseReport !== hasHeadReport) {
-    process.stderr.write("Usage error: --base-report and --head-report must be provided together\n");
-    process.exit(2);
+    return flushAndExit(
+      "Usage error: --base-report and --head-report must be provided together\n",
+      2,
+      process.stderr,
+    );
   }
 
   const hasTier1 = hasBaseReport && hasHeadReport;
   const hasFiles = typeof opts.files === "string";
   const hasBaseRef = typeof opts.base === "string";
-  if (!hasTier1 && !hasFiles && !hasBaseRef) {
-    process.stderr.write(
-      "Usage error: provide --base <ref>, --files <csv>, or --base-report <path> --head-report <path>\n",
+  const workingTree = Boolean(opts["working-tree"]);
+  if (!hasTier1 && !hasFiles && !hasBaseRef && !workingTree) {
+    return flushAndExit(
+      "Usage error: provide --base <ref>, --working-tree, --files <csv>, or --base-report <path> --head-report <path>\n",
+      2,
+      process.stderr,
     );
-    process.exit(2);
   }
 
   const repoDir = resolve(opts.repo ?? process.cwd());
@@ -1602,11 +2418,14 @@ function main() {
       }
     }
 
-    if (hasFiles || hasBaseRef) {
-      const scan = hasFiles ? runTier2Files(repoDir, opts.files) : runTier2GitDiff(repoDir, opts.base);
+    if (hasFiles || hasBaseRef || workingTree) {
+      const scan = hasFiles
+        ? runTier2Files(repoDir, opts.files)
+        : runTier2GitDiff(repoDir, opts.base ?? null, { workingTree });
       tier2 = {
-        source: hasFiles ? "files" : "git-diff",
-        baseRef: hasFiles ? null : opts.base,
+        source: hasFiles ? "files" : workingTree ? "git-working-tree" : "git-diff",
+        baseRef: hasFiles ? null : (opts.base ?? "HEAD"),
+        ...(workingTree && !hasFiles ? { workingTree: true } : {}),
         allowNewSkips,
         scannedFiles: scan.scannedFiles,
         unsupportedFiles: scan.unsupportedFiles,
@@ -1619,8 +2438,7 @@ function main() {
       }
     }
   } catch (err) {
-    process.stderr.write(`Error: ${err.message}\n`);
-    process.exit(2);
+    return flushAndExit(`Error: ${err.message}\n`, 2, process.stderr);
   }
 
   const ok = errors.length === 0;
@@ -1630,7 +2448,7 @@ function main() {
     exitCode,
     mode: {
       tier1Reports: hasTier1,
-      tier2DiffOrFiles: hasFiles || hasBaseRef,
+      tier2DiffOrFiles: hasFiles || hasBaseRef || workingTree,
     },
     ...(tier1?.qualityChangeTrailerChecked ? { approvalNote: QUALITY_CHANGE_APPROVAL_NOTE } : {}),
     tier1,
@@ -1638,12 +2456,8 @@ function main() {
     errors,
   };
 
-  if (format === "json") {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  } else {
-    process.stdout.write(formatTextReport(result));
-  }
-  process.exit(exitCode);
+  const output = format === "json" ? `${JSON.stringify(result, null, 2)}\n` : formatTextReport(result);
+  return flushAndExit(output, exitCode, process.stdout);
 }
 
 main();

@@ -719,6 +719,24 @@ function isHiddenMdRefDestination(dest) {
   return false;
 }
 
+function findInlineCodeSpanEnd(line, openIdx) {
+  let backslashes = 0;
+  for (let k = openIdx - 1; k >= 0 && line[k] === "\\"; k -= 1) backslashes += 1;
+  if (backslashes % 2 === 1) return -1;
+
+  let tickLen = 1;
+  while (openIdx + tickLen < line.length && line[openIdx + tickLen] === "`") tickLen += 1;
+  const delim = "`".repeat(tickLen);
+  let closeIdx = line.indexOf(delim, openIdx + tickLen);
+  while (
+    closeIdx !== -1 &&
+    ((closeIdx > 0 && line[closeIdx - 1] === "`") || line[closeIdx + tickLen] === "`")
+  ) {
+    closeIdx = line.indexOf(delim, closeIdx + 1);
+  }
+  return closeIdx === -1 ? -1 : closeIdx + tickLen;
+}
+
 function computeHtmlCommentLineStates(fullFileText, sourcePath = null) {
   // Returns Map<1-based lineNo, { startsInComment: boolean, fullLineComment: boolean }>
   const states = new Map();
@@ -775,6 +793,20 @@ function computeHtmlCommentLineStates(fullFileText, sourcePath = null) {
         cursor = end + 3;
       } else {
         const start = raw.indexOf("<!--", cursor);
+        const tick = trackFences ? raw.indexOf("`", cursor) : -1;
+        if (tick !== -1 && (start === -1 || tick < start)) {
+          sawVisibleOutside = true;
+          const spanEnd = findInlineCodeSpanEnd(raw, tick);
+          if (spanEnd !== -1) {
+            cursor = spanEnd;
+          } else {
+            // Unbalanced or backslash-escaped backtick run: consume only the run so any following `<!--` is still scanned.
+            let runEnd = tick + 1;
+            while (runEnd < raw.length && raw[runEnd] === "`") runEnd += 1;
+            cursor = runEnd;
+          }
+          continue;
+        }
         if (start === -1) {
           if (raw.slice(cursor).trim().length > 0) sawVisibleOutside = true;
           cursor = raw.length;

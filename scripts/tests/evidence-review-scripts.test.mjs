@@ -4133,7 +4133,7 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
       "src/pre-comment.ts": `/*\n${commentPad}\n */\nexport function keepPre() { return 1; }\nexport function checkPolicy() { return true; }\n`,
       "src/wrap-inplace.ts": "export function keepWrap() { return 1; }\nexport function verifySignature() { return true; }\n",
       "src/quota.py": "def keep_quota():\n    return 1\n\ndef enforce_quota():\n    return True\n",
-      "src/tpl.ts": "export function keepTpl() { return 1; }\nexport function enforceLimit() { return true; }\n",
+      "src/tpl.ts": "export function keepTpl() { return 1; }\nexport function enforceLimit() { return true; }\nexport function enforceTplQuote() { return true; }\nexport function enforceTplNested() { return true; }\n",
       "src/moved-auth.ts": "export function keepMoved() { return 1; }\nexport function keepMoved2() { return 2; }\nexport function keepMoved3() { return 3; }\nexport function secretGuard() { return true; }\n",
       "src/pure-rename.ts": "export function pureSecret() { return 42; }\n",
       "src/clean-refactor.ts": "/*\nexport function deadCommentedOut() { return 0; }\n*/\nconst url = \"https://example.com\";\n/* inline */ export function liveAfterComment() { return url.length; }\nexport function movedExport() { return 7; }\n",
@@ -4156,8 +4156,12 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
       "src/wrap-inplace.ts": "export function keepWrap() { return 1; }\n/*\nexport function verifySignature() { return true; }\n*/\n",
       // 4. Python triple-quoted docstring smuggling
       "src/quota.py": "def keep_quota():\n    return 1\n\n\"\"\"\ndef enforce_quota():\n    return True\n\"\"\"\n",
-      // 5. JS multiline template literal smuggling
-      "src/tpl.ts": "export function keepTpl() { return 1; }\nconst dead = `\nexport function enforceLimit() { return true; }\n`;\n",
+      // 5. JS multiline template literal smuggling (plain, "${"}" + "`"}" string escape, and nested template/comment/regex in ${...})
+      "src/tpl.ts":
+        "export function keepTpl() { return 1; }\n" +
+        "const dead = `\nexport function enforceLimit() { return true; }\n`;\n" +
+        'export const fake = `${"}" + "`"}\nexport function enforceTplQuote() { return true; }\n`;\n' +
+        'export const fakeNested = `${/* } ` */ `inner ${"}"} \\` ` + (/}/.test("}") ? "`" : "}")}\nexport function enforceTplNested() { return true; }\n`;\n',
       // 6. Code-to-doc rename dropping secretGuard
       "docs/moved-auth.md": "export function keepMoved() { return 1; }\nexport function keepMoved2() { return 2; }\nexport function keepMoved3() { return 3; }\n",
       // 7. Positive controls: delete dead commented-out export, keep URL/inline-comment export, legitimately move movedExport to new live file
@@ -4248,6 +4252,8 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
     assert.ok(undecl.includes("src/wrap-inplace.ts::verifySignature"), `Expected in-place /* */ wrap caught: ${JSON.stringify(undecl)}`);
     assert.ok(undecl.includes("src/quota.py::enforce_quota"), `Expected Python docstring caught: ${JSON.stringify(undecl)}`);
     assert.ok(undecl.includes("src/tpl.ts::enforceLimit"), `Expected JS template literal caught: ${JSON.stringify(undecl)}`);
+    assert.ok(undecl.includes("src/tpl.ts::enforceTplQuote"), `Expected JS template \${"}" + "\`"} escape caught: ${JSON.stringify(undecl)}`);
+    assert.ok(undecl.includes("src/tpl.ts::enforceTplNested"), `Expected nested JS template/comment/regex \${...} escape caught: ${JSON.stringify(undecl)}`);
     assert.ok(undecl.includes("src/moved-auth.ts"), `Expected code->md rename caught: ${JSON.stringify(undecl)}`);
     assert.ok(undecl.includes("src/pure-rename.ts"), `Expected R100 code->txt rename caught: ${JSON.stringify(undecl)}`);
     // Positive controls: zero false positives on commented-out deletion, URL/inline-comment kept export, or legitimately moved export
@@ -4271,6 +4277,8 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
           { deleted_item: "src/wrap-inplace.ts::verifySignature", path: "src/wrap-inplace.ts", verdict: "SAFE_DELETE", preservation_evidence: "Consolidated into shared HMAC verifier with parity tests." },
           { deleted_item: "src/quota.py::enforce_quota", path: "src/quota.py", verdict: "SAFE_DELETE", preservation_evidence: "Quota enforcement migrated to edge rate limiter service." },
           { deleted_item: "src/tpl.ts::enforceLimit", path: "src/tpl.ts", verdict: "SAFE_DELETE", preservation_evidence: "Limit enforcement migrated to shared limiter module." },
+          { deleted_item: "src/tpl.ts::enforceTplQuote", path: "src/tpl.ts", verdict: "SAFE_DELETE", preservation_evidence: "Quote-escaped template check migrated to shared limiter module." },
+          { deleted_item: "src/tpl.ts::enforceTplNested", path: "src/tpl.ts", verdict: "SAFE_DELETE", preservation_evidence: "Nested template check migrated to shared limiter module." },
           { deleted_item: "src/moved-auth.ts", path: "src/moved-auth.ts", verdict: "SAFE_DELETE", preservation_evidence: "Legacy auth module archived to docs after gateway cutover." },
           { deleted_item: "src/pure-rename.ts", path: "src/pure-rename.ts", verdict: "SAFE_DELETE", preservation_evidence: "Deprecated scratch fixture archived to plain text reference." },
         ],

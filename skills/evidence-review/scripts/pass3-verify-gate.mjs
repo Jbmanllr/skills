@@ -1042,10 +1042,58 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
     return out.join("");
   }
 
-  // JS/TS and generic C-like files
+  // JS/TS and generic C-like files (explicit templateStack handles nested ${...}, quotes, comments, and regexes)
   let lastSigChar = "";
   let lastWord = "";
   const regexAllowedWords = new Set(["return", "throw", "case", "typeof", "void", "delete", "in", "of", "yield", "await"]);
+  const templateStack = [];
+  const isBlanked = () => templateStack.some((f) => f.multiline);
+  const markTemplatesMultiline = () => {
+    for (const f of templateStack) f.multiline = true;
+  };
+  const pushMaybeBlank = (str, blank) => {
+    out.push(blank ? str.replace(/[^\n]/g, " ") : str);
+  };
+  const scanTemplateText = (frame) => {
+    while (i < len) {
+      if (text[i] === "\\" && i + 1 < len) {
+        if (text[i + 1] === "\n") {
+          frame.multiline = true;
+          markTemplatesMultiline();
+          out.push(" \n");
+        } else {
+          out.push(frame.multiline ? "  " : `${text[i]}${text[i + 1]}`);
+        }
+        i += 2;
+        continue;
+      }
+      if (text[i] === "$" && text[i + 1] === "{") {
+        out.push(frame.multiline ? "  " : "${");
+        i += 2;
+        templateStack.push(frame);
+        lastSigChar = "{";
+        lastWord = "";
+        return;
+      }
+      if (text[i] === "`") {
+        out.push(frame.multiline ? " " : "`");
+        i += 1;
+        lastSigChar = "`";
+        lastWord = "";
+        return;
+      }
+      if (text[i] === "\n") {
+        frame.multiline = true;
+        markTemplatesMultiline();
+        out.push("\n");
+        i += 1;
+        continue;
+      }
+      out.push(frame.multiline ? " " : text[i]);
+      i += 1;
+    }
+  };
+
   while (i < len) {
     const ch = text[i];
     const next = text[i + 1];
@@ -1065,12 +1113,17 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
           i += 2;
           break;
         }
-        out.push(text[i] === "\n" ? "\n" : " ");
+        if (text[i] === "\n") {
+          markTemplatesMultiline();
+          out.push("\n");
+        } else {
+          out.push(" ");
+        }
         i += 1;
       }
       continue;
     }
-    // Single-line JS/TS regex literal guard (prevents /[/*]/ from opening a fake block comment)
+    // Single-line JS/TS regex literal guard (prevents /[/*]/ or /}/ from breaking comments or template ${...})
     if (
       ch === "/" &&
       next &&
@@ -1100,7 +1153,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
         j += 1;
       }
       if (foundClose) {
-        out.push(text.slice(i, j));
+        pushMaybeBlank(text.slice(i, j), isBlanked());
         i = j;
         lastSigChar = "/";
         lastWord = "";
@@ -1109,31 +1162,34 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
     }
     if (ch === '"' || ch === "'") {
       const quote = ch;
-      out.push(quote);
+      const baseBlank = isBlanked();
+      out.push(baseBlank ? " " : quote);
       i += 1;
       let multiline = false;
       while (i < len) {
         if (text[i] === "\\" && i + 1 < len) {
           if (text[i + 1] === "\n") {
             multiline = true;
+            markTemplatesMultiline();
             out.push(" \n");
           } else {
-            out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
+            out.push(multiline || baseBlank ? "  " : `${text[i]}${text[i + 1]}`);
           }
           i += 2;
           continue;
         }
         if (text[i] === "\n") {
+          markTemplatesMultiline();
           out.push("\n");
           i += 1;
           break;
         }
         if (text[i] === quote) {
-          out.push(multiline ? " " : quote);
+          out.push(multiline || baseBlank ? " " : quote);
           i += 1;
           break;
         }
-        out.push(multiline ? " " : text[i]);
+        out.push(multiline || baseBlank ? " " : text[i]);
         i += 1;
       }
       lastSigChar = quote;
@@ -1142,62 +1198,47 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
     }
     if (ch === "`") {
       // Keep single-line template literal intact (e.g. test(`name`, ...)); blank lines 2+ of multiline templates
-      out.push("`");
+      const frame = { braceDepth: 0, multiline: isBlanked() };
+      out.push(frame.multiline ? " " : "`");
       i += 1;
-      let multiline = false;
-      let exprBraceDepth = 0;
-      while (i < len) {
-        if (text[i] === "\\" && i + 1 < len) {
-          if (text[i + 1] === "\n") {
-            multiline = true;
-            out.push(" \n");
-          } else {
-            out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
-          }
-          i += 2;
-          continue;
-        }
-        if (text[i] === "$" && text[i + 1] === "{") {
-          exprBraceDepth += 1;
-          out.push(multiline ? "  " : "${");
-          i += 2;
-          continue;
-        }
-        if (exprBraceDepth > 0 && text[i] === "{") {
-          exprBraceDepth += 1;
-          out.push(multiline ? " " : "{");
-          i += 1;
-          continue;
-        }
-        if (exprBraceDepth > 0 && text[i] === "}") {
-          exprBraceDepth -= 1;
-          out.push(multiline ? " " : "}");
-          i += 1;
-          continue;
-        }
-        if (exprBraceDepth === 0 && text[i] === "`") {
-          out.push(multiline ? " " : "`");
-          i += 1;
-          break;
-        }
-        if (text[i] === "\n") {
-          multiline = true;
-          out.push("\n");
-          i += 1;
-          continue;
-        }
-        out.push(multiline ? " " : text[i]);
-        i += 1;
-      }
-      lastSigChar = "`";
+      scanTemplateText(frame);
+      continue;
+    }
+    if (ch === "{" && templateStack.length > 0) {
+      templateStack[templateStack.length - 1].braceDepth += 1;
+      out.push(isBlanked() ? " " : "{");
+      lastSigChar = "{";
       lastWord = "";
+      i += 1;
+      continue;
+    }
+    if (ch === "}" && templateStack.length > 0) {
+      const top = templateStack[templateStack.length - 1];
+      if (top.braceDepth > 0) {
+        top.braceDepth -= 1;
+        out.push(isBlanked() ? " " : "}");
+        lastSigChar = "}";
+        lastWord = "";
+        i += 1;
+        continue;
+      }
+      const frame = templateStack.pop();
+      out.push(frame.multiline || isBlanked() ? " " : "}");
+      i += 1;
+      scanTemplateText(frame);
+      continue;
+    }
+    if (ch === "\n") {
+      markTemplatesMultiline();
+      out.push("\n");
+      i += 1;
       continue;
     }
     if (/[a-zA-Z0-9_$]/.test(ch)) {
       let j = i;
       while (j < len && /[a-zA-Z0-9_$]/.test(text[j])) j += 1;
       const word = text.slice(i, j);
-      out.push(word);
+      pushMaybeBlank(word, isBlanked());
       lastWord = word;
       lastSigChar = word[word.length - 1];
       i = j;
@@ -1207,7 +1248,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
       lastSigChar = ch;
       lastWord = "";
     }
-    out.push(ch);
+    out.push(isBlanked() ? " " : ch);
     i += 1;
   }
 

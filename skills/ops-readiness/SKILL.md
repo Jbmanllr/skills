@@ -11,46 +11,44 @@ metadata:
 
 # Production Readiness & Safe Operations
 
-Prepare operational artifacts and run independent launch, reliability, rollback, and incident readiness reviews grounded in repo files, digest-bound CI receipts, and telemetry. (`V0` denotes the repository's deterministic static/CI checks; `H1` denotes named human decision owners.)
+Prepare operational artifacts and run independent launch, reliability, rollback, and incident reviews grounded in repo files, digest-bound CI receipts, and telemetry. (`V0` = repo deterministic checks; `H1` = named human owners.)
 
 ## Top-Third Invariants
 
-1. **Dual-Mode Isolation:** Keep **Author Mode** (SLOs, alerts, rollout/rollback plans, GameDay cards, postmortems) separate from **Fresh-Context Evaluation Mode** (PRR/ORR, IaC/rollback audit, incident RCA). Never self-approve in the authoring thread: evaluate in a **fresh context window** or via **clean-reset fallback** (persist artifacts, reset context, evaluate cold). Without isolation, emit the artifact or read-only audit marked `PENDING_INDEPENDENT_EVALUATION`.
-2. **Priority-Ordered Max-Risk Verdicts:** Rate each applicable domain independently (`Low`, `Standard`, `High`, `Blocking`), prune inapplicable domains explicitly, never average ordinal scores, and resolve verdicts strictly in order (`No-Go` > `Defer` > `Exception` > `Go`).
-3. **`UNVERIFIED_RUNTIME` Boundary:** Static audits never prove live saturation, failover timing, restore fidelity, or assistive-tech accessibility. Tag unproven runtime claims `UNVERIFIED_RUNTIME` with an executable probe, and reconcile open `evidence-review` probes (with owners and deployed digest) before recommending `Go`.
-4. **`release_status`-Aware Rollback & Restore:** Read owner-set `release_status` (default `released`) and explicit promises first. Confirmed disposable `pre-release` or greenfield first launches verify owner-confirmed cutover/reset/recovery without phantom `N-1` checks; `released` / live fleets verify bidirectional `N`/`N-1` compatibility and real app-level restore drills failing closed (`No-Go`) on RTO/RPO breach (`checksum != restore`).
-5. **Incident Command & Telemetry-Grounded RCA:** Name an Incident Commander (with explicit shift handoff) during live incidents. Enforce `EXIT A-D` stops on causal attribution (*missing metric never equals healthy*, never blocking authorized emergency mitigation or ignoring independent deterministic proof) plus a mandatory `Counterevidence` section.
-6. **`H1` Authority:** Humans own launch `Go`/`No-Go`, policy-permitted time-bounded `Exception` waivers (named approver distinct from author; **never overriding non-waivable legal/statutory obligations**), Error Budget Policy, live Chaos/GameDay blast radius, assistive-tech `WCAG-EM`, and representative real-user usability testing.
+1. **Dual-Mode Isolation:** Keep **Author Mode** separate from **Fresh-Context Evaluation Mode** (1 domain per fresh worker or clean-reset pass). Never self-approve: without fresh context or clean reset, emit work marked `PENDING_INDEPENDENT_EVALUATION`.
+2. **Total Max-Risk Verdicts:** Rate applicable domains (`Low`, `Standard`, `High`, `Blocking`, non-waivable mandatory/legal breach), prune inapplicable domains with rationales, never average ordinals, and resolve in total order: **`No-Go` > `Defer` > `Exception` > `Go`**.
+3. **`UNVERIFIED_RUNTIME` & Pinned Receipts:** Static audits never prove saturation, failover, restore fidelity, or AT conformance — tag unproven claims `UNVERIFIED_RUNTIME` with a probe. Before `Go`, reconcile `evidence-review` (`pass3-gate-receipt.json`: `head_sha`, `head_tree_oid`, `preservation_passed: true`, mapped `P0–P3`, probes) and `system-architect` (`APPROVED` or `APPROVED_LOCAL_TWO_WAY`, `artifact_revision`, QAW IDs).
+4. **`release_status` Rollback & Restore:** Read owner-set `release_status` (default `released`) and explicit promises first. Disposable `pre-release` or `v1.0` first launches verify owner-agreed cutover/reset/current-consumer recovery without phantom `N-1` checks; `released`/live fleets verify bidirectional `N`/`N-1` compatibility and end-to-end app restore drills failing closed (`No-Go`) on RTO/RPO breach (`Replication != Backup`, `checksum != restore`).
+5. **Incident Command & Scoped RCA:** Separate Incident Commander, Operations Lead (sole mutator), and Comms Lead with read-back handoff. Apply `EXIT A-D` to causal claims (*missing metric != healthy*, never blocking authorized emergency mitigation or deterministic proof) plus `Counterevidence`.
+6. **`H1` Authority:** Humans own `Go`/`No-Go`, policy-permitted time-bounded `Exception` waivers (approver != author; **never overriding law or failed mandatory objectives**), Error Budget Policy, live GameDay blast radius, `WCAG-EM 2.0` AT checks, and real-user testing.
 
-## Step 1 — Policy Baseline, Untrusted-PR Safety & Applicable `V0` Checks
+## Step 1 — Policy Pinning & Untrusted-PR Safety
 
-1. **Trusted policy vs candidate SHA:** Read `AGENTS.md`, `release_status`, and local PRR/runbook templates first; yield to local conventions. On untrusted PRs, pin the **trusted target-branch policy SHA** (`origin/<base>`) and record the **candidate SHA** separately (use `merge-base` for diff comparison only — never read policy from PR `HEAD`).
-2. **Safe isolated execution (untrusted PRs):** Run ONLY `V0` checks applicable to the repo's stack (CI, IaC plan JSON, alerts, supply-chain, schemas). **Never execute untrusted PR code, build scripts, or IaC providers locally with reviewer credentials.** Consume vetted isolated CI receipts or run inside an authorized throwaway, unprivileged, no-secret sandbox without write access to the primary repo; otherwise run static read-only inspection and log missing checks and impact. Never run live load, failover, or Chaos without `H1` approval.
-3. **One mode per context:** Use **Author Mode** to write grounded artifacts; switch to **Fresh-Context Evaluation Mode** (one domain per fresh worker or clean-reset pass) to audit primary receipts.
+1. **`policy_source` vs candidate SHA:** Read `AGENTS.md`, `release_status`, and local templates first; yield to local conventions. On PRs, pin **`policy_source` strictly to `origin/<base>` tip** (or explicit local base ref when no remote exists — NEVER `merge-base` for policy and NEVER PR `HEAD`); use `merge-base` for diffs only and record `candidate_sha` separately.
+2. **Isolated untrusted-PR execution:** Run ONLY stack-applicable `V0` checks. **Never run untrusted PR code, build scripts, or IaC providers locally with reviewer credentials.** Use vetted CI receipts or an unprivileged, no-secret throwaway sandbox without primary-repo write access; else inspect read-only and log gaps. Never run live load, failover, or Chaos without `H1` approval.
 
 ## Step 2 — Load One Reference per Domain
 
 | Domain / Trigger | Reference |
 | :--- | :--- |
-| PRR/ORR, verdict precedence, on-call acceptance, FTA cut sets, digest-bound SLSA/SBOM/VEX/SPDX, a11y | [references/prr-orr-max-risk.md](references/prr-orr-max-risk.md) |
-| Metastability prompts, retry/deadline budgets, bounded queues, disjoint open-loop load reconciliation | [references/overload-and-metastability.md](references/overload-and-metastability.md) |
-| User-visible SLIs (incl. valid `429`), multi-burn alerts, OTel trust/links, observer isolation, FinOps caps | [references/slo-telemetry-and-finops.md](references/slo-telemetry-and-finops.md) |
-| Canary exposure, `preStop`-before-`SIGTERM`, LKG expiry, structured IaC plans, `N-1`, RTO/RPO restore fail-closed | [references/iac-rollback-and-restore.md](references/iac-rollback-and-restore.md) |
-| Blast-radius GameDays, real-incident IC handoff, scoped `EXIT A-D`, `Counterevidence`, postmortem follow-through | [references/gameday-and-postmortems.md](references/gameday-and-postmortems.md) |
+| PRR/ORR total verdicts, on-call, FTA cut sets, SLSA/OCI/VEX/SPDX, a11y | [references/prr-orr-max-risk.md](references/prr-orr-max-risk.md) |
+| Metastability loops, retry/throttling, dual-clock open-loop reconciliation | [references/overload-and-metastability.md](references/overload-and-metastability.md) |
+| Logical SLIs, feasible burn-rate alerts, OTel, alerting independence, FinOps | [references/slo-telemetry-and-finops.md](references/slo-telemetry-and-finops.md) |
+| Canary hold, graceful drain, LKG/secrets, IaC `after_unknown`, `N-1`, RTO/RPO | [references/iac-rollback-and-restore.md](references/iac-rollback-and-restore.md) |
+| GameDay TTL/closure, IC/OL/CL, failback fencing, `EXIT A-D`, postmortems | [references/gameday-and-postmortems.md](references/gameday-and-postmortems.md) |
 
 ## Step 3 — Delegate Peer & Stack Lifecycles (One Slot per Slice)
 
-Check installed skills and first-party docs first; load <= **1** matching `stack-*` slot per fresh slice and return receipts (fallback: inspect repo manifests and `V0` configs):
+Check installed skills and first-party docs first; load <= **1** `stack-*` slot per fresh slice (fallbacks in parentheses):
 
-- **PostgreSQL:** Load `stack-postgres-data`'s `references/migrations-rls.md` (`N-1` DDL safety) OR its `references/testing-and-perf.md` (restore receipts, query plans) in separate slices (never both in one worker).
-- **Web UI accessibility:** Load `stack-web-ui`'s `references/a11y-rendering.md` (and `spec-tdd`'s `references/a11y-visual-journeys.md` in a test slice if installed) before `H1` assistive-tech evaluation.
-- **Native Rust/C++ ABI:** Load `stack-rust`'s `references/unsafe-ffi-formal.md` OR `stack-c-cpp`'s `references/unsafe-ffi-formal.md` (1 slot/slice) to verify target-triple ABI diffs and digest-bound precompiled `N-1` consumer receipts.
-- **Core peers (one slice each; fallback if absent):** Topology/threats -> `system-architect`'s `references/l1-l2-system-architecture-design.md` or its `references/threat-stpa-fmea-models.md` (else list boundaries/hazards); read-only review -> `evidence-review`'s `references/lens-l1-l2-systems.md` or its `references/risk-routing-t0-t4.md` (else cite verbatim `file:line` read-only); Expand-Contract -> `untangle-evolve`'s `references/release-switch-and-expand-contract.md` (else Expand-Switch-Drain-Contract on `released` services); load/debug -> `harness-gating`'s `references/counted-work-and-load.md` or `spec-tdd`'s `references/scientific-debugging.md` (else require open-loop arrival checks and minimal reproducers).
+- **PostgreSQL:** `stack-postgres-data`'s `references/migrations-rls.md` (`N-1` DDL) OR its `references/testing-and-perf.md` (DB `T_execute` restore receipt, plans) in separate slices (else verify DDL locks/restore directly).
+- **Accessibility:** Web/WebView -> `stack-web-ui`'s `references/a11y-rendering.md` (and `spec-tdd`'s `references/a11y-visual-journeys.md` in a test slice; else browser automated + keyboard/reflow checks); native apps -> platform AT + WCAG2ICT.
+- **Native Rust/C++ ABI:** `stack-rust`'s `references/unsafe-ffi-formal.md` OR `stack-c-cpp`'s `references/unsafe-ffi-formal.md` (1 slot/slice) for promised ABI baselines — current consumer on `v1.0` first launch, precompiled `N-1`+ when promised (else verify digest/consumer directly).
+- **Core peers (1 slice each):** Topology/threats -> `system-architect`'s `references/l1-l2-system-architecture-design.md` or its `references/threat-stpa-fmea-models.md` (else list boundaries/hazards); review -> `evidence-review`'s `references/lens-l1-l2-systems.md` or its `references/risk-routing-t0-t4.md` (else read-only `file:line`); Expand-Contract -> `untangle-evolve`'s `references/release-switch-and-expand-contract.md` (else `Expand -> Backfill/Reconcile -> Switch -> Stop Legacy Writes / Relax Legacy Constraints -> Contract`, dual-write active through `Switch`); load/debug -> `harness-gating`'s `references/counted-work-and-load.md` or `spec-tdd`'s `references/scientific-debugging.md` (else open-loop checks/reproducers).
 - **Pre-release UX/UI QA:** Load `exploratory-qa` (separate slice if installed) for live-app dogfooding and exploratory walkthroughs alongside operational PRR/ORR; else `UNVERIFIED_RUNTIME`/`H1`.
 
 ## Output & Done When
 
-Match completion strictly to the requested mode:
-- **Author-Only Mode:** Grounded artifact + open `UNVERIFIED_RUNTIME` probes + empty pre-drill templates where applicable + `PENDING_INDEPENDENT_EVALUATION`.
-- **Evaluate-Existing Mode:** Scope header (target, policy SHA, candidate SHA, artifact digest, `release_status`, pruned domains, `V0` receipts), per-domain max-risk table (evidence status, risk tier, recommendation), and open `UNVERIFIED_RUNTIME` / `H1` items.
-- **Full PRR/ORR:** Independent evaluation complete (zero self-approval), upstream `evidence-review` defects & `UNVERIFIED_RUNTIME` probes reconciled with owners/digests, named **on-call team acceptance receipt** recorded (or explicit N/A arrangement), priority-ordered verdict emitted, and any RCA honors scoped `EXIT A-D` + `Counterevidence`.
+- **Author-Only:** Grounded artifact + `UNVERIFIED_RUNTIME` probes + empty pre-drill templates + `PENDING_INDEPENDENT_EVALUATION`.
+- **Evaluate-Existing:** Scope header (target, `policy_source` SHA, `candidate_sha`, artifact/platform digests, `release_status`, pruned domains, `V0` receipts), per-domain max-risk table, overall verdict (`No-Go` > `Defer` > `Exception` > `Go`), `H1` Decision + Receipt slot, and open `UNVERIFIED_RUNTIME` / `H1` items.
+- **Full PRR/ORR:** Independent evaluation complete, pinned upstream receipts reconciled, named on-call acceptance receipt (or N/A) recorded, total verdict emitted, and any RCA honors `EXIT A-D` + `Counterevidence`.

@@ -1,6 +1,6 @@
 # Overload Control, Metastability & Disjoint Open-Loop Recovery Verification
 
-Use this reference when designing or auditing production overload defenses, retry/deadline budgets, queue bounds, load shedding, or saturation tests. Static code inspection identifies structural feedback loops but NEVER proves live saturation cliffs or recovery — mark unproven runtime behavior `UNVERIFIED_RUNTIME`.
+Use this reference when designing or auditing production overload defenses, retry/deadline budgets, adaptive throttling, queue bounds, load shedding, or saturation tests. Static code inspection identifies structural feedback loops but NEVER proves live saturation cliffs or recovery — mark unproven runtime behavior `UNVERIFIED_RUNTIME`.
 
 ## 1. Metastability Physics & Why Static RPS Caps Can Fail
 
@@ -20,48 +20,51 @@ In Huang et al.'s (OSDI '22) study of **22 metastable incidents across 11 organi
 5. **Slow-error & exception-path amplification:** Failure branches that serialize verbose bodies, capture full stack traces, or call slow fallback endpoints consume more resources than happy paths.
 6. **Lock, thread-pool, & connection-pool exhaustion:** Slow tail requests hold scarce DB connections, mutexes, or worker threads, starving unrelated fast endpoints and health probes.
 7. **GC & memory-pressure thrashing:** Growing in-flight request buffers promote short-lived objects into old-generation heap, lengthening GC pauses and growing queues further.
-8. **Aggressive health-check cascades & Gray Failure:** Overly aggressive liveness probes can kill slow-but-functioning instances and topple the remaining fleet; separately check for **Gray Failure** (differential observability where health probes / control plane disagree with data-plane / user observers on component health — a synchronized liveness cascade alone does not establish gray failure).
-9. **Autoscaler & recovery-herd lag:** Slow replica startup, cold JIT/cache warm-up, or simultaneous shard rebalancing injects extra work at the peak of saturation.
+8. **Aggressive health-check cascades & Gray Failure:** Overly aggressive liveness probes kill slow-but-functioning instances and topple the remaining fleet; separately check for **Gray Failure** (differential observability where health probes / control plane disagree with data-plane / user observers on component health — a synchronized liveness cascade alone does not establish gray failure).
+9. **Autoscaler & recovery-herd lag:** Slow replica startup, cold JIT/cache warm-up, or simultaneous shard rebalancing injects extra work at saturation peak; conversely, fast load shedding can depress CPU utilization and mask overload from CPU-only autoscalers.
 
 ## 3. Structural Overload Controls (Calibrated Policies, Not Rigid Magic Numbers)
 
-Verify four control properties across applicable network and queue boundaries, accepting equivalent controls backed by measured headroom and timely goodput:
+Verify four control families across applicable network and queue boundaries, accepting equivalent controls backed by measured headroom and timely goodput:
 
-1. **Bounded retries + backoff + jitter:**
-   - Bound aggregate incremental retry work with a token bucket, rolling retry ratio (for example, a `<= 10%` retry budget as a starting policy — always stating **denominator, window, refill basis, and per-request cap** so an uncapped refill bucket cannot sustain retries indefinitely), or circuit breaker. Accept approved local thresholds backed by measured headroom.
-   - Retry **only operations safe to replay** (idempotent or deduplicated at the effect owner) at a **single** designated retry layer with exponential backoff and full jitter.
+1. **Bounded retries, non-modal caps, adaptive throttling & hedging:**
+   - **Non-modal resource bounds (NOT bare modal circuit breakers):** Bound incremental retry work with a success-refilled token bucket or rolling retry ratio (e.g., `<= 10%` starting policy — always stating **denominator, window, refill basis, and per-request cap**). **Never substitute an unsharded modal error-rate circuit breaker for a retry budget:** coarse modal breakers amplify single-shard faults into `100%` fleet outages, trigger `O(N)` synchronized `HALF_OPEN` probe herds across `N` clients, and oscillate with adaptive concurrency controllers (if a breaker is retained, scope it per-shard/key and require jittered `HALF_OPEN` probing).
+   - **Fan-in dilution & success-based refill:** Guard against **per-client bucket fan-in dilution** (`N` independent full client buckets still flood one backend) and retry budgets keyed to `active + pending` (which keep retrying at `0%` goodput instead of scaling with successful completions).
+   - **Client-side adaptive throttling & pushback:** Where server rejection CPU approaches serve cost, require client-side adaptive throttling (`P_reject = max(0, (requests - K * accepts) / (requests + 1))`) plus explicit backend `"overloaded; don't retry"` pushback.
+   - **Single-layer retries, backoff limits & hedging:** Retry **only replay-safe operations** at a **single** designated layer with exponential backoff and full jitter — remembering that **backoff + jitter spreads bursts but does NOT reduce steady-state offered arrival rate** during sustained open-loop overload (only admission control, throttling, or load shedding cuts steady-state load). Restrict **hedged requests** strictly to uncorrelated tail latency inside the retry budget and suppress hedging during correlated overload.
 2. **Remaining deadline propagation & cancellation:**
-   - Propagate the **remaining caller deadline** and cancellation across every hop and check remaining budget **before** starting each attempt or backoff — skipping or truncating further attempts when remaining budget is insufficient (do NOT reject a valid caller whose overall deadline is shorter than `attempt_cap * max_attempts` when it strictly enforces its remaining deadline!). Forbid infinite/unbounded connect, read, and database timeouts.
-3. **Bounded queues sized to local workload:**
+   - Propagate the **remaining caller deadline** and cancellation across every hop and check remaining budget **before** starting each attempt or backoff — skipping or truncating attempts when remaining budget is insufficient (do NOT reject a valid caller whose overall deadline is shorter than `attempt_cap * max_attempts` when it enforces its remaining deadline!). Forbid infinite default connect, read, and database timeouts.
+3. **Bounded queues & RFC-accurate shedding signals:**
    - Queue depth can govern recovery bifurcation (in Isaacs et al., HotOS '25, one modeled/simulated service recovered cleanly at `qsize ~ 35` but remained trapped in collapse at `qsize ~ 150` — model-specific illustrations, NOT universal queue constants).
-   - Cap every in-memory queue and worker pool explicitly and calibrate limits locally. Apply LIFO, CoDel queue-delay dropping, or fast `429`/`503` shedding with jittered `Retry-After` only where ordering, fairness, and durability guarantees permit (e.g., avoid LIFO on durable FIFO queues where old jobs would starve).
-4. **Adaptive concurrency & priority load shedding:**
-   - Where workload cost varies, pair adaptive concurrency limits (Little's Law / AIMD / Vegas / PID) with **request-priority tiers** (shed batch, analytics, and low-priority work first; isolate health, auth, control-plane, and rollback paths behind dedicated bulkheads).
-   - Protect expensive cache misses with single-flight coalescing, jittered TTLs, and stale-while-revalidate where staleness is permitted.
+   - Cap every in-memory queue and worker pool explicitly and calibrate locally. Apply LIFO, CoDel queue-delay dropping, or fast shedding only where ordering, fairness, and durability permit (avoid LIFO on durable FIFO queues where old jobs starve). Distinguish **`429`** (client/tenant quota) from **`503`** (service capacity), noting RFC 9110 §10.2.3 `Retry-After` carries HTTP-date or whole integer seconds (apply client-side or varied integer jitter so retries do not re-synchronize).
+4. **Adaptive concurrency, multi-hop cohort coherence & autoscaler alignment:**
+   - Pair adaptive concurrency limits (Little's Law / AIMD / Vegas / PID) with **coherent end-to-end priority/cohort shedding** across multi-hop DAGs: uncoordinated random shedding across `K` hops collapses goodput exponentially as `(1 - p)^K` ("subsequent overload") — propagate priority/cohort tags so downstream hops drop the same low-priority cohort as the edge, and isolate health, auth, control-plane, and rollback paths behind dedicated bulkheads.
+   - Prevent shedding from masking autoscaling: drive scale-out from concurrency, queue-delay, or shed-rate signals alongside CPU. Protect expensive cache misses with single-flight coalescing, jittered TTLs, and stale-while-revalidate where staleness is permitted.
 
 *(For read-only static inspection of lock/timeout seams, load `evidence-review`'s `references/lens-l1-l2-systems.md` if installed; otherwise inspect client, pool, and server timeout configs directly.)*
 
 ## 4. Disjoint Open-Loop Load Reconciliation & Recovery-Hysteresis Probe
 
-Never rely on closed-loop load benchmarks or static estimates to certify overload behavior:
+Use **open-loop arrival generation** to eliminate Coordinated Omission for open user populations (closed-loop virtual users throttle themselves when the server stalls, masking tail latency; allow closed-loop load models strictly when modeling a proven closed finite-worker or long-session waiting population):
 
-- **Open-loop arrival generation with strictly disjoint counters per boundary (eliminating Coordinated Omission):** Closed-loop virtual users throttle themselves when the server stalls, masking tail latency. Use an open-loop constant-arrival-rate generator (e.g., `k6` constant-arrival-rate) and reconcile **disjoint counters separately at each boundary** (NEVER add server-rejected attempts onto generator-started counts!):
+- **Strictly separated Client vs. Server ledgers (one observer per partition) & dual clocks:** Never combine client-side outcomes (`client_timed_out`) and server-side dispositions (`admitted_served`) into one equation — a server-committed request whose response timed out at the client (the HoL zombie-work failure mode) would be double-counted! Reconcile each boundary under its single observer and reconcile server logs separately by `attempt_id`:
   ```text
-  Generator boundary: scheduled_iterations == started_iterations + unsent_dropped_iterations
-  Wire attempt boundary: emitted_attempts == admitted_served + admitted_errored + server_rejected + transport_failed + in_flight_at_cutoff
-  Logical user boundary: unique_logical_ops == timely_logical_successes + late_or_failed_or_shed_ops
+  Generator boundary:      planned_ops == never_started_dropped + started_ops
+  Logical user boundary:   started_ops == timely_correct + late_correct + failed + shed + unresolved_at_cutoff
+  Client wire attempts:    emitted_wire_attempts == client_completed_ok + client_completed_err + client_rejected_429_503 + client_timed_out_or_transport_err + in_flight_at_cutoff
+  Server reconciliation:   key server admitted_served / admitted_errored / server_rejected by attempt_id (exposing late zombie completions after client timeout & attempts_per_success = emitted_wire_attempts / timely_correct)
   ```
-  Report achieved arrival rate and generator VU headroom. Treat `unsent_dropped_iterations > 0` (or exhausted VUs) as **inconclusive at target rate** — investigate BOTH generator saturation AND a slow SUT exhausting virtual users.
-- **Post-saturation recovery-hysteresis probe (`UNVERIFIED_RUNTIME`):** Mark all static saturation and failover conclusions **`UNVERIFIED_RUNTIME`** until an `H1`-authorized staging drill runs with pre-declared workload mix, trigger duration, recovery tolerance, and observation horizon:
-  1. **Nominal baseline:** Run steady open-loop traffic at expected peak nominal rate; record timely logical goodput, p99 latency, error/shed ratio, and queue depth.
+  - **Two-clock dispatch-lag check (`f - a = (s - a) + (f - s)`):** Report BOTH **schedule-relative latency** (`finish - intended_arrival`, `f - a`) and **send-relative latency** (`finish - actual_send`, `f - s`), plus beginning/ending backlog and VU headroom. Checking only `never_started_dropped > 0` misses queueing drivers (e.g., `wrk2`, queued VUs) that report `0` drops while burying massive dispatch lag `(s - a)`. Treat `never_started_dropped > 0`, exhausted VUs, or runaway `(s - a)` as **inconclusive at target rate** (investigate both generator saturation and slow SUT exhausting workers).
+- **Post-saturation recovery-hysteresis probe (`UNVERIFIED_RUNTIME`):** Mark static saturation and failover conclusions **`UNVERIFIED_RUNTIME`** until an `H1`-authorized staging drill runs with pre-declared workload mix, trigger duration, recovery tolerance, observation horizon, and matched unpulsed control:
+  1. **Nominal baseline:** Run steady open-loop traffic at expected peak nominal rate; record timely logical goodput, `f - a` p99 latency, error/shed ratio, and queue depth.
   2. **Pulsed saturation:** Push arrival rate above saturation long enough to trigger shedding, retries, and pool pressure.
   3. **Return to nominal:** Drop offered rate back to exact Phase-1 nominal rate (without restarting pods or manually flushing caches).
-  4. **Recovery & mechanism check:** Verify timely logical goodput and p99 latency return within baseline tolerance before the pre-declared observation horizon expires. Failure to recover fails the recovery objective; diagnose **metastability** specifically only after tracing a sustaining feedback loop or running a discriminating intervention (distinguishing slow finite backlog drainage from a self-sustaining loop).
+  4. **Recovery, abandonment falsifier & mechanism check:** Verify timely logical goodput and `f - a` p99 latency return within baseline tolerance before the observation horizon expires (compared against unpulsed control). **Explicit abandonment falsifier: FAIL recovery if queue depth shrinks solely through client timeouts/abandonment without restoring timely logical goodput!** Failure to recover fails the recovery objective; diagnose **metastability** specifically only after tracing a sustaining feedback loop or running a discriminating intervention (distinguishing slow finite backlog drain from a self-sustaining loop).
 
 For deterministic `counted-work` registers and load-harness wiring, load `harness-gating`'s `references/counted-work-and-load.md` if installed; otherwise configure an open-loop staging harness directly.
 
 ## Done When
 
 1. All 9 sustaining-loop prompts are audited across client, service, and datastore boundaries with verbatim `file:line` or config anchors.
-2. Bounded retries (with denominator/window/refill basis), remaining-deadline enforcement, locally calibrated bounded queues, and priority shedding/bulkhead controls are verified or logged as `High`/`Blocking` gaps.
-3. Live saturation capacity and post-overload recovery are either proven via disjoint open-loop reconciliation receipts (`scheduled == started + unsent_dropped`; mutually exclusive wire-attempt and logical-outcome buckets) or explicitly marked `UNVERIFIED_RUNTIME` with an `H1` staging probe.
+2. Non-modal retry budgets (with denominator/window/success-refill basis, anti-fan-in-dilution, and modal-breaker warning), client adaptive throttling, remaining-deadline enforcement, locally calibrated bounded queues, coherent multi-hop priority shedding, and autoscaler alignment are verified or logged as `High`/`Blocking` gaps.
+3. Live saturation capacity and post-overload recovery are either proven via separated client/server open-loop reconciliation receipts (with `unresolved_at_cutoff`, dual clocks `f - a = (s - a) + (f - s)`, and abandonment-drain falsifier) or explicitly marked `UNVERIFIED_RUNTIME` with an `H1` staging probe.

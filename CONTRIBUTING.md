@@ -6,8 +6,8 @@ This repository follows the [Agent Skills specification](https://agentskills.io/
 
 1. **Observe a real RED failure first:** Do not one-shot generate a skill without an observed agent failure or repeated defect.
 2. **Scaffold and draft concisely:** Use `npm run new-skill -- <skill-name>` or `npx --yes @jbmanllr/skill-doctor init <skill-name>` (not `npx skills init`, `quick_validate.py`, or `validate_skill.cjs`). Target `< 200` lines; hard blocking ceilings `<= 500` lines and `<= 24 KB`.
-3. **Gate deterministically (< 1 s):** Run `npm run doctor:changed -- --verbose`, `npm run typecheck`, `npm run build`, `npm test`, and `npm run docs:check` until 0 errors. Never auto-fix `security/*` findings.
-4. **Spot-check behaviorally & hand off formal evals:** Test 3–5 realistic prompts with and without the skill (including a near-miss negative prompt) and read the full transcripts (confirming `SKILL.md` actually loaded and the whole-workflow outcome passed). For formal multi-arm (`Absent`/`Available`/`Forced`), statistical inference, sealed holdouts, or offline Docker Gate 1 (`--network=none`) and planned v0.2 Gate 3 evaluations, follow [skills/author-skill/references/llm-eval-handoff.md](skills/author-skill/references/llm-eval-handoff.md) and hand off to sibling repository `../llm-eval` *(private, `pre-release`)*. Never store eval suites or holdouts inside `skills/<name>/`.
+3. **Gate deterministically:** Use `npm run check:fast` (~2 s) during inner-loop edits, then run the full gate (`npm run doctor:changed -- --verbose`, `npm run typecheck`, `npm run build`, `npm test`, `npm run docs:check`, and `npm run check:dogfood`) until 0 errors. Never auto-fix `security/*` findings.
+4. **Spot-check behaviorally & hand off formal evals:** Test 3–5 realistic prompts with and without the skill (including a near-miss negative prompt) and read the full transcripts (confirming `SKILL.md` actually loaded and the whole-workflow outcome passed). For formal multi-arm (`Absent`/`Available`/`Forced`), statistical inference, sealed holdouts, or offline Docker Gate 1 (`--network=none`) and Gate 3 (`isolated_sink`) evaluations, follow [skills/author-skill/references/llm-eval-handoff.md](skills/author-skill/references/llm-eval-handoff.md) and hand off to sibling repository `../llm-eval` *(private, `pre-release`)*. Never store eval suites or holdouts inside `skills/<name>/`.
 
 ## Scaffolding a New Skill
 
@@ -40,14 +40,15 @@ compatibility: Optional environment note (<= 500 chars)
 metadata:
   version: "1.0.0"
   internal: "true"
+  suite: "skill-authoring"
 ---
 ```
 
 - **`name`** *(required)*: 1–64 chars, `^[a-z0-9]+(-[a-z0-9]+)*$`, exact match to parent directory name, unique across the repo, quoted if matching a YAML 1.1 boolean (`yes`/`no`/`on`/`off`/`y`/`n`), non-reserved (avoid `anthropic`, `claude`, `synced`, `ship`, `ship-local`, `steward`, `skill-doctor`).
 - **`description`** *(required)*: 1–1,024 Unicode codepoints (`<= 1,024` UTF-16 code units for Copilot CLI), no `<` or `>`, pure discovery pointer (never summarize procedural steps). Quote values containing `: ` or YAML indicator characters.
 - **`license`** *(optional)*: Short SPDX identifier (e.g., `MIT`).
-- **`compatibility`** *(optional)*: Max 500 chars for runtime/CLI prerequisites.
-- **`metadata`** *(optional)*: Strict flat **string-to-string** mapping per `agentskills.io`. Use quoted `metadata.internal: "true"` to hide WIP or repo-internal skills from default `npx skills add` discovery (accepted by both `agentskills.io` and `vercel-labs/skills` `isInternalSkill()`).
+- **`compatibility`** *(optional)*: Max 500 chars for runtime/CLI prerequisites (bundled Node scripts target Node.js `>= 22.20.0`, pinned to major `22` via root `.nvmrc`).
+- **`metadata`** *(optional)*: Strict flat **string-to-string** mapping per `agentskills.io`. Use quoted `metadata.internal: "true"` to hide WIP or repo-internal skills from default `npx skills add` discovery (accepted by both `agentskills.io` and `vercel-labs/skills` `isInternalSkill()`). All 18 repository skills declare `metadata.suite` (`skill-authoring`, `software-engineering`, `software-testing`, or `stack-packs`). Stack packs (`stack-*`) must also declare `metadata.layer: "stack"` and `metadata.slot_schema: "v1"` (enforced by `scripts/check-xref-contracts.ts` via `npm run docs:check`), while generalist skills optionally declare `metadata.layer: "generalist"` to opt into stack-tool-leak checks.
 - **Blocking errors in `--mode repo`:** `allowed-tools`, unknown frontmatter keys, vendor frontmatter extensions (`disable-model-invocation`, `argument-hint`, `when_to_use`, `context`, `hooks`, `model`, `effort`, `paths`, `icon`, `color`, `version`, `tools`), vendor sidecars (`agents/openai.yaml`), disallowed repo plugin manifests (`.claude-plugin/`, `.codex-plugin/`, `.antigravity-plugin/`, `.cursor-plugin/`, `.github/plugin/`, `gemini-extension.json`, root `plugin.json`), nesting depth `> 1`, `> 500` lines / `> 24 KB`, and unresolved `[TODO:]` placeholders.
 
 ## Capability-Neutral Prose & Verified Harness Ceilings

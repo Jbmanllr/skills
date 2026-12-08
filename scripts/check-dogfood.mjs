@@ -18,7 +18,12 @@ const REPO_ROOT = dirname(dirname(fileURLToPath(import.meta.url)));
 const SEAM_SCAN_SCRIPT = join(REPO_ROOT, "skills", "proof-pruning", "scripts", "seam-scan.mjs");
 const WEAK_ASSERT_SCRIPT = join(REPO_ROOT, "skills", "spec-tdd", "scripts", "weak-assert-scan.mjs");
 
-const CANDIDATE_SRC_DIRS = ["skills", "scripts", "tools/skill-doctor/src"];
+const CANDIDATE_SRC_DIRS = [
+  "skills",
+  "scripts",
+  "docs/engineering-wiki/_protocol/scripts",
+  "tools/skill-doctor/src",
+];
 const TEST_GLOBS = [
   "scripts/**/*.test.mjs",
   "docs/engineering-wiki/_protocol/scripts/**/*.test.mjs",
@@ -86,19 +91,22 @@ function main() {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`CLI error: ${msg}\n${CLI_USAGE}`);
-    process.exit(64);
+    process.exitCode = 64;
+    return;
   }
 
   const { values } = parsed;
   if (values.help) {
     process.stdout.write(CLI_USAGE);
-    process.exit(0);
+    process.exitCode = 0;
+    return;
   }
 
   const format = values.format ?? "text";
   if (format !== "text" && format !== "json") {
     process.stderr.write(`CLI error: invalid --format "${format}" (expected "text" or "json")\n${CLI_USAGE}`);
-    process.exit(64);
+    process.exitCode = 64;
+    return;
   }
 
   const targetRoot = values.root ? resolve(values.root) : REPO_ROOT;
@@ -107,13 +115,15 @@ function main() {
     process.stderr.write(
       `ERROR: No production source directories (${CANDIDATE_SRC_DIRS.join(", ")}) found under ${targetRoot}\n`,
     );
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
   const testFiles = discoverTestFiles(targetRoot);
   if (testFiles.length === 0) {
     process.stderr.write(`ERROR: No test files discovered under ${targetRoot}\n`);
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
   const seamRes = spawnSync(
@@ -141,14 +151,30 @@ function main() {
   const seamParsed = parseScannerJson("seam-scan", seamRes);
   const weakParsed = parseScannerJson("weak-assert-scan", weakRes);
 
-  if (!seamParsed.ok || !weakParsed.ok || seamRes.status === 2 || weakRes.status === 2) {
+  const seamUnexpectedExit = Boolean(seamRes.error) || (seamRes.status !== 0 && seamRes.status !== 1);
+  const weakUnexpectedExit = Boolean(weakRes.error) || (weakRes.status !== 0 && weakRes.status !== 1);
+
+  if (!seamParsed.ok || !weakParsed.ok || seamUnexpectedExit || weakUnexpectedExit) {
     const errors = [seamParsed.parseError, weakParsed.parseError].filter(Boolean);
-    if (seamRes.status === 2) errors.push(`seam-scan exited 2: ${(seamRes.stderr ?? "").trim()}`);
-    if (weakRes.status === 2) errors.push(`weak-assert-scan exited 2: ${(weakRes.stderr ?? "").trim()}`);
+    if (seamRes.error) {
+      errors.push(`seam-scan spawn error: ${seamRes.error.message}`);
+    } else if (seamUnexpectedExit) {
+      errors.push(
+        `seam-scan exited ${seamRes.status ?? `signal ${seamRes.signal ?? "unknown"}`}: ${(seamRes.stderr ?? "").trim()}`,
+      );
+    }
+    if (weakRes.error) {
+      errors.push(`weak-assert-scan spawn error: ${weakRes.error.message}`);
+    } else if (weakUnexpectedExit) {
+      errors.push(
+        `weak-assert-scan exited ${weakRes.status ?? `signal ${weakRes.signal ?? "unknown"}`}: ${(weakRes.stderr ?? "").trim()}`,
+      );
+    }
     for (const msg of errors) {
       process.stderr.write(`ERROR: ${msg}\n`);
     }
-    process.exit(2);
+    process.exitCode = 2;
+    return;
   }
 
   const seamData = seamParsed.data;
@@ -156,7 +182,15 @@ function main() {
 
   const seamBlocking = seamData.summary?.blockingCount ?? 0;
   const weakBlocking = weakData.summary?.blockingCount ?? 0;
-  const ok = seamRes.status === 0 && weakRes.status === 0 && seamBlocking === 0 && weakBlocking === 0;
+  const seamUnsupported = Array.isArray(seamData.unsupportedFiles) ? seamData.unsupportedFiles : [];
+  const weakUnsupported = Array.isArray(weakData.unsupportedFiles) ? weakData.unsupportedFiles : [];
+  const ok =
+    seamRes.status === 0 &&
+    weakRes.status === 0 &&
+    seamBlocking === 0 &&
+    weakBlocking === 0 &&
+    seamUnsupported.length === 0 &&
+    weakUnsupported.length === 0;
 
   const report = {
     ok,
@@ -170,7 +204,7 @@ function main() {
       orphanCount: seamData.summary?.orphanCount ?? 0,
       blockingFindings: seamBlocking,
       advisoryFindings: seamData.summary?.advisoryCount ?? 0,
-      unsupportedFiles: seamData.unsupportedFiles ?? [],
+      unsupportedFiles: seamUnsupported,
       findings: seamData.findings ?? [],
     },
     weakAssertScan: {
@@ -178,32 +212,68 @@ function main() {
       scannedCount: weakData.summary?.scannedCount ?? 0,
       blockingFindings: weakBlocking,
       advisoryFindings: weakData.summary?.advisoryCount ?? 0,
-      unsupportedFiles: weakData.unsupportedFiles ?? [],
+      unsupportedFiles: weakUnsupported,
       findings: weakData.findings ?? [],
     },
   };
 
   if (format === "json") {
     process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-    process.exit(ok ? 0 : 1);
+    process.exitCode = ok ? 0 : 1;
+    return;
   }
 
   if (!ok) {
+    let wroteDiagnostic = false;
     for (const f of report.seamScan.findings) {
       if (f.severity !== "advisory") {
         process.stderr.write(`ERROR: [seam-scan/${f.rule}] ${f.file}:${f.line}: ${f.message}\n`);
+        wroteDiagnostic = true;
       }
+    }
+    for (const u of report.seamScan.unsupportedFiles) {
+      const file = typeof u === "string" ? u : (u?.file ?? String(u));
+      const reason = typeof u === "object" && u?.reason ? `: ${u.reason}` : "";
+      process.stderr.write(`ERROR: [seam-scan/unsupported-file] ${file}${reason}\n`);
+      wroteDiagnostic = true;
     }
     for (const f of report.weakAssertScan.findings) {
       if (f.severity !== "advisory") {
         process.stderr.write(`ERROR: [weak-assert-scan/${f.rule}] ${f.file}:${f.line}: ${f.message}\n`);
+        wroteDiagnostic = true;
       }
     }
-    process.exit(1);
+    for (const u of report.weakAssertScan.unsupportedFiles) {
+      const file = typeof u === "string" ? u : (u?.file ?? String(u));
+      const reason = typeof u === "object" && u?.reason ? `: ${u.reason}` : "";
+      process.stderr.write(`ERROR: [weak-assert-scan/unsupported-file] ${file}${reason}\n`);
+      wroteDiagnostic = true;
+    }
+    if (seamRes.status !== 0 && report.seamScan.blockingFindings === 0) {
+      const detail = (seamRes.stderr ?? "").trim();
+      process.stderr.write(
+        `ERROR: seam-scan exited with unexpected status ${seamRes.status ?? "null"}${detail ? `: ${detail}` : ""}\n`,
+      );
+      wroteDiagnostic = true;
+    }
+    if (weakRes.status !== 0 && report.weakAssertScan.blockingFindings === 0) {
+      const detail = (weakRes.stderr ?? "").trim();
+      process.stderr.write(
+        `ERROR: weak-assert-scan exited with unexpected status ${weakRes.status ?? "null"}${detail ? `: ${detail}` : ""}\n`,
+      );
+      wroteDiagnostic = true;
+    }
+    if (!wroteDiagnostic) {
+      process.stderr.write(
+        `ERROR: dogfood gate failed (seam-scan exit=${report.seamScan.exitCode}, blocking=${report.seamScan.blockingFindings}, unsupported=${report.seamScan.unsupportedFiles.length}; weak-assert-scan exit=${report.weakAssertScan.exitCode}, blocking=${report.weakAssertScan.blockingFindings}, unsupported=${report.weakAssertScan.unsupportedFiles.length})\n`,
+      );
+    }
+    process.exitCode = 1;
+    return;
   }
 
   process.stdout.write(
-    `Dogfood scanners passed (seam-scan: ${report.seamScan.scannedSourceCount} sources / ${report.seamScan.discoveredTestCount} tests; weak-assert-scan: ${report.weakAssertScan.scannedCount} tests; 0 blocking findings).\n`,
+    `Dogfood scanners passed (seam-scan: ${report.seamScan.scannedSourceCount} sources / ${report.seamScan.discoveredTestCount} tests; weak-assert-scan: ${report.weakAssertScan.scannedCount} tests; 0 blocking findings, 0 unsupported files).\n`,
   );
 }
 

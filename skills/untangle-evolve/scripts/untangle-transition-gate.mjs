@@ -456,26 +456,29 @@ function detectReleaseStatusFromRef(repoDir, refForPolicy) {
   return { status: "released", found: true, declared: false, contradictory: false };
 }
 
+function isSafeGitRef(ref) {
+  return isNonEmptyString(ref) && !ref.startsWith("-") && !/[\s\0]/.test(ref);
+}
+
 function resolveCanonicalReleasePolicy(repoDir, baseBranch, baseBranchTipOid) {
   let basis = "unresolved_default_released";
   let ref = null;
   let sha = null;
-  if (isNonEmptyString(baseBranch)) {
-    const trimmed = baseBranch.trim();
+  if (isSafeGitRef(baseBranch)) {
     const isRemoteRef =
-      trimmed.startsWith("refs/remotes/") ||
-      trimmed.startsWith("origin/");
+      baseBranch.startsWith("refs/remotes/") ||
+      baseBranch.startsWith("origin/");
     if (isRemoteRef) {
-      const remoteOid = resolveCommitOid(repoDir, trimmed);
+      const remoteOid = resolveCommitOid(repoDir, baseBranch);
       if (remoteOid) {
         basis = "origin_base_ref";
-        ref = trimmed;
+        ref = baseBranch;
         sha = remoteOid;
       }
     } else {
-      const strippedBranch = trimmed.startsWith("refs/heads/")
-        ? trimmed.slice("refs/heads/".length)
-        : trimmed;
+      const strippedBranch = baseBranch.startsWith("refs/heads/")
+        ? baseBranch.slice("refs/heads/".length)
+        : baseBranch;
       const originRef = `refs/remotes/origin/${strippedBranch}`;
       const originOid = resolveCommitOid(repoDir, originRef);
       if (originOid) {
@@ -484,7 +487,7 @@ function resolveCanonicalReleasePolicy(repoDir, baseBranch, baseBranchTipOid) {
         sha = originOid;
       } else if (baseBranchTipOid) {
         basis = "local_base_ref";
-        ref = trimmed;
+        ref = baseBranch;
         sha = baseBranchTipOid;
       }
     }
@@ -4086,6 +4089,12 @@ function validateLedgerHeader(ledger, maxHexLen) {
     throw new GateError(2, "stop_budget.max_batches must be a non-negative integer");
   }
 
+  if (isNonEmptyString(ledger.base_branch) && !isSafeGitRef(ledger.base_branch)) {
+    throw new GateError(
+      2,
+      `Invalid base_branch (${JSON.stringify(ledger.base_branch)}): unsafe git ref`,
+    );
+  }
   if (ledger.characterization_baseline_sha !== undefined && ledger.characterization_baseline_sha !== null) {
     assertHexSha(ledger.characterization_baseline_sha, "characterization_baseline_sha", maxHexLen);
   }
@@ -4233,26 +4242,32 @@ function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso, maxHexLen = 
 }
 
 function resolveCommitOid(repoDir, ref, { requireCommitObject = false } = {}) {
-  if (!isNonEmptyString(ref)) return null;
+  if (!isSafeGitRef(ref)) return null;
   if (requireCommitObject) {
     const typeRes = runGit(repoDir, ["cat-file", "-t", "--", ref], { allowFail: true });
     if (!typeRes.ok || typeRes.stdout.trim() !== "commit") return null;
   }
-  const res = runGit(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`], { allowFail: true });
+  const res = runGit(repoDir, ["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`], {
+    allowFail: true,
+  });
   return res.ok ? res.stdout.trim() : null;
 }
 
 function resolveTreeOid(repoDir, commitOid) {
-  if (!isNonEmptyString(commitOid)) return null;
-  const res = runGit(repoDir, ["rev-parse", "--verify", `${commitOid}^{tree}`], { allowFail: true });
+  if (!isSafeGitRef(commitOid)) return null;
+  const res = runGit(repoDir, ["rev-parse", "--verify", "--end-of-options", `${commitOid}^{tree}`], {
+    allowFail: true,
+  });
   return res.ok ? res.stdout.trim() : null;
 }
 
 function resolveTreeObjectOid(repoDir, treeRef) {
-  if (!isNonEmptyString(treeRef)) return null;
+  if (!isSafeGitRef(treeRef)) return null;
   const typeRes = runGit(repoDir, ["cat-file", "-t", "--", treeRef], { allowFail: true });
   if (!typeRes.ok || typeRes.stdout.trim() !== "tree") return null;
-  const res = runGit(repoDir, ["rev-parse", "--verify", `${treeRef}^{tree}`], { allowFail: true });
+  const res = runGit(repoDir, ["rev-parse", "--verify", "--end-of-options", `${treeRef}^{tree}`], {
+    allowFail: true,
+  });
   return res.ok ? res.stdout.trim() : null;
 }
 

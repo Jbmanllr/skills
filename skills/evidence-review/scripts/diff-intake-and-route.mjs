@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage: diff-intake-and-route.mjs [options]
@@ -349,6 +350,109 @@ function runGit(repoDir, args, { allowFail = false } = {}) {
     }
     throw err;
   }
+}
+
+const GIT_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
+
+export function isSafeGitRefInput(ref) {
+  return typeof ref === "string" && ref.length > 0 && !ref.startsWith("-") && !/[\s\0]/.test(ref);
+}
+
+export function isGitOid(value) {
+  return typeof value === "string" && GIT_OID_RE.test(value);
+}
+
+export function resolveCommitOid(repoDir, ref) {
+  if (!isSafeGitRefInput(ref)) return null;
+  const res = runGit(
+    repoDir,
+    ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`],
+    { allowFail: true },
+  );
+  if (!res.ok) return null;
+  const oid = res.stdout.trim();
+  return isGitOid(oid) ? oid : null;
+}
+
+export function resolveTreeOid(repoDir, commitOid) {
+  if (!isGitOid(commitOid)) return null;
+  const res = runGit(
+    repoDir,
+    ["rev-parse", "--verify", "--quiet", "--end-of-options", `${commitOid}^{tree}`],
+    { allowFail: true },
+  );
+  if (!res.ok) return null;
+  const oid = res.stdout.trim();
+  return isGitOid(oid) ? oid : null;
+}
+
+export function resolveMergeBaseOid(repoDir, revA, revB) {
+  if (!isGitOid(revA) || !isGitOid(revB)) return null;
+  const res = runGit(repoDir, ["merge-base", "--end-of-options", revA, revB], { allowFail: true });
+  if (!res.ok) return null;
+  const oid = res.stdout.trim();
+  return isGitOid(oid) ? oid : null;
+}
+
+function flushStream(stream, text) {
+  return new Promise((resolveWrite) => {
+    if (!text) {
+      resolveWrite();
+      return;
+    }
+    let settled = false;
+    let writeDone = false;
+    let needsDrain = false;
+    const done = (hadError = false) => {
+      if (settled) return;
+      settled = true;
+      stream.removeListener("drain", onDrain);
+      stream.removeListener("close", onClose);
+      if (!hadError) {
+        stream.removeListener("error", onError);
+      }
+      resolveWrite();
+    };
+    const onError = () => {
+      done(true);
+    };
+    const onClose = () => {
+      done(false);
+    };
+    const onDrain = () => {
+      if (writeDone) done(false);
+    };
+    stream.once("error", onError);
+    stream.once("close", onClose);
+    const ok = stream.write(text, "utf8", (err) => {
+      writeDone = true;
+      if (err) {
+        done(true);
+        return;
+      }
+      if (!needsDrain || !stream.writableNeedDrain) {
+        done(false);
+      }
+    });
+    if (settled) return;
+    if (!ok) {
+      needsDrain = true;
+      if ((writeDone && !stream.writableNeedDrain) || stream.destroyed || stream.writableEnded) {
+        done(false);
+      } else {
+        stream.once("drain", onDrain);
+      }
+    }
+  });
+}
+
+export function flushAndExit({ stdout = "", stderr = "" }, code) {
+  const exitCode = Number.isInteger(code) ? code : 1;
+  process.exitCode = exitCode;
+  return Promise.all([
+    flushStream(process.stdout, stdout),
+    flushStream(process.stderr, stderr),
+  ]);
 }
 
 function writeAtomic(filePath, content) {
@@ -1643,7 +1747,7 @@ function validateDisposableCloneTarget(purgeTarget, repoReal, headSha) {
 
   const cloneHeadRes = runGit(
     purgeReal,
-    [...SAFE_CLONE_GIT_ARGS, "rev-parse", "--verify", "HEAD^{commit}"],
+    [...SAFE_CLONE_GIT_ARGS, "rev-parse", "--verify", "--quiet", "--end-of-options", "HEAD^{commit}"],
     { allowFail: true },
   );
   if (!cloneHeadRes.ok || cloneHeadRes.stdout.trim() !== headSha) {
@@ -1894,48 +1998,45 @@ function main() {
       strict: true,
     });
   } catch (err) {
-    process.stderr.write(`ERROR: ${err.message}\n`);
-    process.exit(2);
+    return flushAndExit({ stderr: `ERROR: ${err.message}\n` }, 2);
   }
 
   const opts = parsed.values;
   if (opts.help) {
-    process.stdout.write(HELP_TEXT);
-    process.exit(0);
+    return flushAndExit({ stdout: HELP_TEXT }, 0);
   }
 
   if (!opts.base || !opts["out-dir"]) {
-    process.stderr.write("ERROR: --base <ref> and --out-dir <dir> are required.\n");
-    process.exit(2);
+    return flushAndExit({ stderr: "ERROR: --base <ref> and --out-dir <dir> are required.\n" }, 2);
   }
 
   if (opts.format !== "json" && opts.format !== "text") {
-    process.stderr.write(`ERROR: Invalid --format "${opts.format}". Expected json or text.\n`);
-    process.exit(2);
+    return flushAndExit(
+      { stderr: `ERROR: Invalid --format "${opts.format}". Expected json or text.\n` },
+      2,
+    );
   }
 
   const t1MaxLoc = Number.parseInt(opts["t1-max-loc"], 10);
   const t3MinLoc = Number.parseInt(opts["t3-min-loc"], 10);
   if (!Number.isFinite(t1MaxLoc) || t1MaxLoc < 1 || !Number.isFinite(t3MinLoc) || t3MinLoc < t1MaxLoc) {
-    process.stderr.write("ERROR: Invalid --t1-max-loc / --t3-min-loc values.\n");
-    process.exit(2);
+    return flushAndExit({ stderr: "ERROR: Invalid --t1-max-loc / --t3-min-loc values.\n" }, 2);
   }
 
   const repoDir = resolve(opts.repo ?? process.cwd());
   const outDir = resolve(opts["out-dir"]);
 
   if (!existsSync(repoDir) || !statSync(repoDir).isDirectory()) {
-    process.stderr.write(`ERROR: --repo directory does not exist: ${repoDir}\n`);
-    process.exit(2);
+    return flushAndExit({ stderr: `ERROR: --repo directory does not exist: ${repoDir}\n` }, 2);
   }
 
   const repoReal = canonicalRealpath(repoDir);
   const purgeTarget = opts["purge-clone-hooks"] ? resolve(opts["purge-clone-hooks"]) : null;
   if (purgeTarget !== null && !opts["confirm-disposable-clone"]) {
-    process.stderr.write(
-      "ERROR: --purge-clone-hooks requires explicit --confirm-disposable-clone confirmation.\n",
+    return flushAndExit(
+      { stderr: "ERROR: --purge-clone-hooks requires explicit --confirm-disposable-clone confirmation.\n" },
+      2,
     );
-    process.exit(2);
   }
 
   const extraPolicyFiles = (opts["policy-files"] ?? [])
@@ -1946,8 +2047,10 @@ function main() {
   const policyFiles = Array.from(new Set([...DEFAULT_POLICY_FILES, ...extraPolicyFiles]));
   for (const pf of policyFiles) {
     if (pf === "" || pf === "." || pf === ".." || pf.startsWith("../") || pf.includes("/../") || isAbsolute(pf)) {
-      process.stderr.write(`ERROR: Invalid policy file path "${pf}". Must be repo-relative.\n`);
-      process.exit(2);
+      return flushAndExit(
+        { stderr: `ERROR: Invalid policy file path "${pf}". Must be repo-relative.\n` },
+        2,
+      );
     }
   }
   const policyPathSet = new Set(policyFiles.map((pf) => pf.replace(/^\/+/, "").toLowerCase()));
@@ -1957,15 +2060,14 @@ function main() {
   if (isSameOrContains(repoReal, outParentExisting)) {
     const relOut = toPosix(relative(repoReal, outParentExisting));
     if (relOut === "") {
-      process.stderr.write("ERROR: --out-dir must not be the repository root itself.\n");
-      process.exit(2);
+      return flushAndExit({ stderr: "ERROR: --out-dir must not be the repository root itself.\n" }, 2);
     }
     const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", "--", relOut], { allowFail: true });
     if (!ignRes.ok) {
-      process.stderr.write(
-        `ERROR: --out-dir inside repository must be gitignored (got "${relOut}").\n`,
+      return flushAndExit(
+        { stderr: `ERROR: --out-dir inside repository must be gitignored (got "${relOut}").\n` },
+        2,
       );
-      process.exit(2);
     }
     const candidateOutputs = [
       "intake-route.json",
@@ -1979,40 +2081,51 @@ function main() {
         allowFail: true,
       });
       if (trackedRes.ok) {
-        process.stderr.write(
-          `ERROR: Refusing to overwrite git-tracked artifact path "${relTarget}" inside --out-dir.\n`,
+        return flushAndExit(
+          { stderr: `ERROR: Refusing to overwrite git-tracked artifact path "${relTarget}" inside --out-dir.\n` },
+          2,
         );
-        process.exit(2);
       }
     }
   }
 
-  // Resolve base, head, merge-base, and HEAD^{tree}
-  const baseRes = runGit(repoDir, ["rev-parse", "--verify", `${opts.base}^{commit}`], { allowFail: true });
-  const headRes = runGit(repoDir, ["rev-parse", "--verify", `${opts.head}^{commit}`], { allowFail: true });
-  if (!baseRes.ok || !headRes.ok) {
-    process.stderr.write(
-      `ERROR: Unable to resolve git refs (base="${opts.base}", head="${opts.head}").\n`,
+  if (!isSafeGitRefInput(opts.base)) {
+    return flushAndExit(
+      {
+        stderr: `ERROR: Invalid --base ref "${opts.base}": must be non-empty and must not start with "-" or contain whitespace/NUL.\n`,
+      },
+      2,
     );
-    process.exit(3);
   }
-  const baseSha = baseRes.stdout.trim();
-  const headSha = headRes.stdout.trim();
+  if (!isSafeGitRefInput(opts.head)) {
+    return flushAndExit(
+      {
+        stderr: `ERROR: Invalid --head ref "${opts.head}": must be non-empty and must not start with "-" or contain whitespace/NUL.\n`,
+      },
+      2,
+    );
+  }
 
-  const mbRes = runGit(repoDir, ["merge-base", baseSha, headSha], { allowFail: true });
-  const treeRes = runGit(repoDir, ["rev-parse", "--verify", `${headSha}^{tree}`], { allowFail: true });
-  if (!mbRes.ok || !treeRes.ok) {
-    process.stderr.write("ERROR: Unable to resolve merge-base or HEAD tree OID.\n");
-    process.exit(3);
+  // Resolve base, head, merge-base, and HEAD^{tree}
+  const baseSha = resolveCommitOid(repoDir, opts.base);
+  const headSha = resolveCommitOid(repoDir, opts.head);
+  if (!baseSha || !headSha) {
+    return flushAndExit(
+      { stderr: `ERROR: Unable to resolve git refs (base="${opts.base}", head="${opts.head}").\n` },
+      3,
+    );
   }
-  const mergeBaseSha = mbRes.stdout.trim();
-  const headTreeOid = treeRes.stdout.trim();
+
+  const mergeBaseSha = resolveMergeBaseOid(repoDir, baseSha, headSha);
+  const headTreeOid = resolveTreeOid(repoDir, headSha);
+  if (!mergeBaseSha || !headTreeOid) {
+    return flushAndExit({ stderr: "ERROR: Unable to resolve merge-base or HEAD tree OID.\n" }, 3);
+  }
 
   if (purgeTarget !== null) {
     const purgeErr = validateDisposableCloneTarget(purgeTarget, repoReal, headSha);
     if (purgeErr) {
-      process.stderr.write(`${purgeErr}\n`);
-      process.exit(2);
+      return flushAndExit({ stderr: `${purgeErr}\n` }, 2);
     }
   }
 
@@ -2202,10 +2315,10 @@ function main() {
         releaseStatusPath = relPolicy;
         const detected = detectReleaseStatusFromText(showRes.stdout);
         if (detected.contradictory) {
-          process.stderr.write(
-            `ERROR: Contradictory release_status declarations in ${relPolicy} at ${baseSha}.\n`,
+          return flushAndExit(
+            { stderr: `ERROR: Contradictory release_status declarations in ${relPolicy} at ${baseSha}.\n` },
+            2,
           );
-          process.exit(2);
         }
         releaseStatus = detected.status;
         releaseStatusDefaulted = !detected.declared;
@@ -2319,15 +2432,13 @@ function main() {
   if (opts["pr-meta-file"]) {
     const metaFile = resolve(opts["pr-meta-file"]);
     if (!existsSync(metaFile)) {
-      process.stderr.write(`ERROR: --pr-meta-file not found: ${metaFile}\n`);
-      process.exit(2);
+      return flushAndExit({ stderr: `ERROR: --pr-meta-file not found: ${metaFile}\n` }, 2);
     }
     let rawMeta;
     try {
       rawMeta = JSON.parse(readFileSync(metaFile, "utf8"));
     } catch (err) {
-      process.stderr.write(`ERROR: Invalid JSON in --pr-meta-file: ${err.message}\n`);
-      process.exit(2);
+      return flushAndExit({ stderr: `ERROR: Invalid JSON in --pr-meta-file: ${err.message}\n` }, 2);
     }
     const sanitizedMeta = sanitizePrMetadata(rawMeta, opts["redact-pr-metadata"], alerts);
     sanitizedMetaWritten = join(outDir, "sanitized-pr-meta.json");
@@ -2621,20 +2732,31 @@ function main() {
 
   writeAtomic(join(outDir, "intake-route.json"), `${JSON.stringify(report, null, 2)}\n`);
 
-  if (opts.format === "json") {
-    process.stdout.write(`${JSON.stringify(report, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      `tier=${tier} files=${fileEntries.length} loc=+${totalAdded}/-${totalDeleted} docs_only=${effectiveDocsOnly} fenced_code_changed=${anyFencedCodeChanged} alerts=${alerts.length}\n`,
-    );
-  }
+  const stdoutText =
+    opts.format === "json"
+      ? `${JSON.stringify(report, null, 2)}\n`
+      : `tier=${tier} files=${fileEntries.length} loc=+${totalAdded}/-${totalDeleted} docs_only=${effectiveDocsOnly} fenced_code_changed=${anyFencedCodeChanged} alerts=${alerts.length}\n`;
 
-  process.exit(exitCode);
+  return flushAndExit({ stdout: stdoutText }, exitCode);
 }
 
-try {
-  main();
-} catch (err) {
-  process.stderr.write(`ERROR: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
+function isMainModule(metaUrl, argv1) {
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1));
+  } catch {
+    try {
+      return resolve(fileURLToPath(metaUrl)) === resolve(argv1);
+    } catch {
+      return false;
+    }
+  }
+}
+
+if (isMainModule(import.meta.url, process.argv[1])) {
+  try {
+    main();
+  } catch (err) {
+    flushAndExit({ stderr: `ERROR: ${err instanceof Error ? err.message : String(err)}\n` }, 1);
+  }
 }

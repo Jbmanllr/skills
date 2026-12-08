@@ -14,6 +14,14 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
+import {
+  flushAndExit,
+  isGitOid,
+  isSafeGitRefInput,
+  resolveCommitOid,
+  resolveMergeBaseOid,
+  resolveTreeOid,
+} from "./diff-intake-and-route.mjs";
 
 const HELP_TEXT = `Usage: pass3-verify-gate.mjs [options]
 
@@ -390,6 +398,9 @@ function stripInlineCodeSpansContainingReleaseStatus(text) {
 }
 
 function detectReleaseStatus(repoDir, refForPolicy) {
+  if (!isGitOid(refForPolicy)) {
+    return { status: "released", found: false, declared: false, contradictory: false };
+  }
   const res = runGit(repoDir, ["show", `${refForPolicy}:AGENTS.md`], { allowFail: true });
   if (!res.ok) {
     return { status: "released", found: false, declared: false, contradictory: false };
@@ -1947,6 +1958,7 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
 
 function batchTreeEntriesAtRev(repoDir, rev, paths) {
   const result = new Map();
+  if (!isGitOid(rev)) return result;
   const uniquePaths = Array.from(new Set(paths.filter(Boolean)));
   for (let offset = 0; offset < uniquePaths.length; offset += 200) {
     const chunk = uniquePaths.slice(offset, offset + 200);
@@ -2483,31 +2495,26 @@ function main() {
       strict: true,
     });
   } catch (err) {
-    process.stderr.write(`ERROR: ${err.message}\n`);
-    process.exit(2);
+    return flushAndExit({ stderr: `ERROR: ${err.message}\n` }, 2);
   }
 
   const opts = parsed.values;
   if (opts.help) {
-    process.stdout.write(HELP_TEXT);
-    process.exit(0);
+    return flushAndExit({ stdout: HELP_TEXT }, 0);
   }
 
   if (!opts["run-dir"]) {
-    process.stderr.write("ERROR: --run-dir <dir> is required.\n");
-    process.exit(2);
+    return flushAndExit({ stderr: "ERROR: --run-dir <dir> is required.\n" }, 2);
   }
   const runDir = resolve(opts["run-dir"]);
   const repoDir = resolve(opts.repo ?? process.cwd());
   if (!existsSync(runDir) || !statSync(runDir).isDirectory()) {
-    process.stderr.write(`ERROR: --run-dir does not exist: ${runDir}\n`);
-    process.exit(2);
+    return flushAndExit({ stderr: `ERROR: --run-dir does not exist: ${runDir}\n` }, 2);
   }
 
   const insideRes = runGit(repoDir, ["rev-parse", "--is-inside-work-tree"], { allowFail: true });
   if (!insideRes.ok || insideRes.stdout.trim() !== "true") {
-    process.stderr.write(`ERROR: Not a git repository: ${repoDir}\n`);
-    process.exit(2);
+    return flushAndExit({ stderr: `ERROR: Not a git repository: ${repoDir}\n` }, 2);
   }
 
   assertConfinedRunDir(repoDir, runDir);
@@ -2518,33 +2525,41 @@ function main() {
   invalidateStaleReceipt(runDir);
 
   if (!["pr", "codebase", "untangle"].includes(opts.mode)) {
-    process.stderr.write(`ERROR: Invalid --mode "${opts.mode}". Expected pr, codebase, or untangle.\n`);
-    process.exit(2);
+    return flushAndExit(
+      { stderr: `ERROR: Invalid --mode "${opts.mode}". Expected pr, codebase, or untangle.\n` },
+      2,
+    );
   }
   if (opts.format !== "json" && opts.format !== "text") {
-    process.stderr.write(`ERROR: Invalid --format "${opts.format}". Expected json or text.\n`);
-    process.exit(2);
+    return flushAndExit(
+      { stderr: `ERROR: Invalid --format "${opts.format}". Expected json or text.\n` },
+      2,
+    );
   }
   const sampleRate = Number.parseFloat(opts["sample-rate"]);
   if (!Number.isFinite(sampleRate) || sampleRate < 0 || sampleRate > 1) {
-    process.stderr.write(`ERROR: Invalid --sample-rate "${opts["sample-rate"]}". Expected 0..1.\n`);
-    process.exit(2);
+    return flushAndExit(
+      { stderr: `ERROR: Invalid --sample-rate "${opts["sample-rate"]}". Expected 0..1.\n` },
+      2,
+    );
   }
 
-  const headRes = runGit(repoDir, ["rev-parse", "--verify", "HEAD^{commit}"], { allowFail: true });
-  const treeRes = runGit(repoDir, ["rev-parse", "--verify", "HEAD^{tree}"], { allowFail: true });
-  if (!headRes.ok || !treeRes.ok) {
-    process.stderr.write("ERROR: Unable to resolve live HEAD or HEAD^{tree}.\n");
-    process.exit(2);
+  const liveHeadSha = resolveCommitOid(repoDir, "HEAD");
+  const liveTreeOid = liveHeadSha ? resolveTreeOid(repoDir, liveHeadSha) : null;
+  if (!liveHeadSha || !liveTreeOid) {
+    return flushAndExit({ stderr: "ERROR: Unable to resolve live HEAD or HEAD^{tree}.\n" }, 2);
   }
-  const liveHeadSha = headRes.stdout.trim();
-  const liveTreeOid = treeRes.stdout.trim();
 
-  if (opts["expected-delete-sha"]) {
-    const expRes = runGit(repoDir, ["rev-parse", "--verify", `${opts["expected-delete-sha"]}^{commit}`], {
-      allowFail: true,
-    });
-    const resolvedExp = expRes.ok ? expRes.stdout.trim() : opts["expected-delete-sha"];
+  if (opts["expected-delete-sha"] !== undefined) {
+    if (!isSafeGitRefInput(opts["expected-delete-sha"])) {
+      return flushAndExit(
+        {
+          stderr: `ERROR: Invalid --expected-delete-sha ref "${opts["expected-delete-sha"]}": must be non-empty and must not start with "-" or contain whitespace/NUL.\n`,
+        },
+        2,
+      );
+    }
+    const resolvedExp = resolveCommitOid(repoDir, opts["expected-delete-sha"]) ?? opts["expected-delete-sha"];
     if (resolvedExp !== liveHeadSha) {
       const out = {
         schema_version: "1.0",
@@ -2554,14 +2569,11 @@ function main() {
           `--expected-delete-sha (${opts["expected-delete-sha"]}) does not match live HEAD (${liveHeadSha})`,
         ],
       };
-      if (opts.format === "json") {
-        process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-      } else {
-        process.stdout.write(
-          `STALE_REVIEW: --expected-delete-sha (${opts["expected-delete-sha"]}) !== live HEAD (${liveHeadSha})\n`,
-        );
-      }
-      process.exit(3);
+      const stdoutText =
+        opts.format === "json"
+          ? `${JSON.stringify(out, null, 2)}\n`
+          : `STALE_REVIEW: --expected-delete-sha (${opts["expected-delete-sha"]}) !== live HEAD (${liveHeadSha})\n`;
+      return flushAndExit({ stdout: stdoutText }, 3);
     }
   }
 
@@ -2574,12 +2586,11 @@ function main() {
         exit_code: 3,
         errors: ["Working tree is dirty (--require-clean-tree set)"],
       };
-      if (opts.format === "json") {
-        process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-      } else {
-        process.stdout.write("STALE_REVIEW: Working tree is dirty (--require-clean-tree set)\n");
-      }
-      process.exit(3);
+      const stdoutText =
+        opts.format === "json"
+          ? `${JSON.stringify(out, null, 2)}\n`
+          : "STALE_REVIEW: Working tree is dirty (--require-clean-tree set)\n";
+      return flushAndExit({ stdout: stdoutText }, 3);
     }
   }
 
@@ -2601,12 +2612,11 @@ function main() {
         exit_code: 3,
         stale_artifacts: mergeRes.staleErrors,
       };
-      if (opts.format === "json") {
-        process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-      } else {
-        process.stdout.write(`STALE_REVIEW: ${mergeRes.staleErrors.length} shard(s) drifted from HEAD/tree\n`);
-      }
-      process.exit(3);
+      const stdoutText =
+        opts.format === "json"
+          ? `${JSON.stringify(out, null, 2)}\n`
+          : `STALE_REVIEW: ${mergeRes.staleErrors.length} shard(s) drifted from HEAD/tree\n`;
+      return flushAndExit({ stdout: stdoutText }, 3);
     }
     if (mergeRes.collisionErrors.length > 0) {
       const out = {
@@ -2618,15 +2628,12 @@ function main() {
         anchor_and_verdict_errors: mergeRes.collisionErrors,
         gate_errors: [],
       };
-      if (opts.format === "json") {
-        process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-      } else {
-        process.stdout.write(`INVALID_ANCHOR_OR_VERDICT: ${mergeRes.collisionErrors.length} shard collision(s)\n`);
-      }
-      for (const err of mergeRes.collisionErrors) {
-        process.stderr.write(`ERROR: ${err}\n`);
-      }
-      process.exit(5);
+      const stdoutText =
+        opts.format === "json"
+          ? `${JSON.stringify(out, null, 2)}\n`
+          : `INVALID_ANCHOR_OR_VERDICT: ${mergeRes.collisionErrors.length} shard collision(s)\n`;
+      const stderrText = mergeRes.collisionErrors.map((err) => `ERROR: ${err}\n`).join("");
+      return flushAndExit({ stdout: stdoutText, stderr: stderrText }, 5);
     }
     ledgerUpdates = mergeRes.ledgerUpdates;
 
@@ -2642,12 +2649,11 @@ function main() {
             exit_code: 3,
             stale_artifacts: [drift],
           };
-          process.stdout.write(
+          const stdoutText =
             opts.format === "json"
               ? `${JSON.stringify(out, null, 2)}\n`
-              : "STALE_REVIEW: coverage-ledger.json drifted from HEAD/tree\n",
-          );
-          process.exit(3);
+              : "STALE_REVIEW: coverage-ledger.json drifted from HEAD/tree\n";
+          return flushAndExit({ stdout: stdoutText }, 3);
         }
         applyLedgerUpdatesMonotonic(ledgerForMerge, ledgerUpdates, mergeGateErrors);
         if (mergeGateErrors.length > 0) {
@@ -2667,14 +2673,11 @@ function main() {
         premise_checks_count: mergeRes.merged.premise_checks.length,
         v0_tool_runs_count: mergeRes.merged.v0_tool_runs.length,
       };
-      if (opts.format === "json") {
-        process.stdout.write(`${JSON.stringify(mergeSummary, null, 2)}\n`);
-      } else {
-        process.stdout.write(
-          `MERGED findings=${mergeSummary.findings_count} clean_receipts=${mergeSummary.clean_receipts_count} v0_tool_runs=${mergeSummary.v0_tool_runs_count}\n`,
-        );
-      }
-      process.exit(0);
+      const stdoutText =
+        opts.format === "json"
+          ? `${JSON.stringify(mergeSummary, null, 2)}\n`
+          : `MERGED findings=${mergeSummary.findings_count} clean_receipts=${mergeSummary.clean_receipts_count} v0_tool_runs=${mergeSummary.v0_tool_runs_count}\n`;
+      return flushAndExit({ stdout: stdoutText }, 0);
     }
   }
 
@@ -2720,6 +2723,19 @@ function main() {
     if (inventory.slices !== undefined && !Array.isArray(inventory.slices)) {
       throw { exitCode: 2, message: "pass0-inventory.json: slices must be an array" };
     }
+    if (inventory.base_sha !== undefined && inventory.base_sha !== null && !isGitOid(inventory.base_sha)) {
+      throw { exitCode: 2, message: `pass0-inventory.json: invalid base_sha ${JSON.stringify(inventory.base_sha)}` };
+    }
+    if (
+      inventory.merge_base_sha !== undefined &&
+      inventory.merge_base_sha !== null &&
+      !isGitOid(inventory.merge_base_sha)
+    ) {
+      throw {
+        exitCode: 2,
+        message: `pass0-inventory.json: invalid merge_base_sha ${JSON.stringify(inventory.merge_base_sha)}`,
+      };
+    }
   }
   if (intakeDoc) {
     if (!VALID_PR_TIERS.has(intakeDoc.tier)) {
@@ -2727,6 +2743,19 @@ function main() {
     }
     if (!Array.isArray(intakeDoc.files)) {
       throw { exitCode: 2, message: "intake-route.json: files must be an array" };
+    }
+    if (intakeDoc.base_sha !== undefined && intakeDoc.base_sha !== null && !isGitOid(intakeDoc.base_sha)) {
+      throw { exitCode: 2, message: `intake-route.json: invalid base_sha ${JSON.stringify(intakeDoc.base_sha)}` };
+    }
+    if (
+      intakeDoc.merge_base_sha !== undefined &&
+      intakeDoc.merge_base_sha !== null &&
+      !isGitOid(intakeDoc.merge_base_sha)
+    ) {
+      throw {
+        exitCode: 2,
+        message: `intake-route.json: invalid merge_base_sha ${JSON.stringify(intakeDoc.merge_base_sha)}`,
+      };
     }
     if (opts.mode === "pr") {
       if (typeof intakeDoc.base_sha !== "string" || intakeDoc.base_sha.trim() === "") {
@@ -2788,28 +2817,29 @@ function main() {
   // Resolve base_sha & merge_base_sha early so --mode untangle fails closed with exit 2 if missing!
   let resolvedBaseSha = null;
   let diffBaseSha = null;
-  if (opts.base) {
-    const bRes = runGit(repoDir, ["rev-parse", "--verify", `${opts.base}^{commit}`], { allowFail: true });
-    if (!bRes.ok) {
+  if (opts.base !== undefined) {
+    if (!isSafeGitRefInput(opts.base)) {
+      throw {
+        exitCode: 2,
+        message: `Invalid --base ref "${opts.base}": must be non-empty and must not start with "-" or contain whitespace/NUL`,
+      };
+    }
+    resolvedBaseSha = resolveCommitOid(repoDir, opts.base);
+    if (!resolvedBaseSha) {
       throw { exitCode: 2, message: `Unable to resolve --base ref "${opts.base}"` };
     }
-    resolvedBaseSha = bRes.stdout.trim();
-    const mbRes = runGit(repoDir, ["merge-base", resolvedBaseSha, liveHeadSha], { allowFail: true });
-    if (!mbRes.ok || !mbRes.stdout.trim()) {
+    diffBaseSha = resolveMergeBaseOid(repoDir, resolvedBaseSha, liveHeadSha);
+    if (!diffBaseSha) {
       throw {
         exitCode: 2,
         message: `Unable to compute merge-base between --base "${opts.base}" (${resolvedBaseSha}) and HEAD (${liveHeadSha})`,
       };
     }
-    diffBaseSha = mbRes.stdout.trim();
   } else {
     resolvedBaseSha = intakeDoc?.base_sha ?? inventory?.base_sha ?? null;
     diffBaseSha = intakeDoc?.merge_base_sha ?? inventory?.merge_base_sha ?? null;
     if (!diffBaseSha && resolvedBaseSha) {
-      const mbRes = runGit(repoDir, ["merge-base", resolvedBaseSha, liveHeadSha], { allowFail: true });
-      if (mbRes.ok && mbRes.stdout.trim()) {
-        diffBaseSha = mbRes.stdout.trim();
-      }
+      diffBaseSha = resolveMergeBaseOid(repoDir, resolvedBaseSha, liveHeadSha);
     }
   }
 
@@ -2850,8 +2880,7 @@ function main() {
         });
       }
     } else if (intakeDoc.base_sha) {
-      const liveMbRes = runGit(repoDir, ["merge-base", intakeDoc.base_sha, liveHeadSha], { allowFail: true });
-      const liveMb = liveMbRes.ok ? liveMbRes.stdout.trim() : null;
+      const liveMb = resolveMergeBaseOid(repoDir, intakeDoc.base_sha, liveHeadSha);
       if (!liveMb || liveMb !== intakeDoc.merge_base_sha) {
         staleArtifacts.push({
           artifact: "intake-route.json",
@@ -2885,14 +2914,11 @@ function main() {
       exit_code: 3,
       stale_artifacts: staleArtifacts,
     };
-    if (opts.format === "json") {
-      process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
-    } else {
-      process.stdout.write(
-        `STALE_REVIEW: ${staleArtifacts.map((s) => s.artifact).join(", ")} mismatch live HEAD/tree/base diff\n`,
-      );
-    }
-    process.exit(3);
+    const stdoutText =
+      opts.format === "json"
+        ? `${JSON.stringify(out, null, 2)}\n`
+        : `STALE_REVIEW: ${staleArtifacts.map((s) => s.artifact).join(", ")} mismatch live HEAD/tree/base diff\n`;
+    return flushAndExit({ stdout: stdoutText }, 3);
   }
 
   // ER-01: In --mode pr, fail closed if pass0-inventory.json conflicts with intake-route.json's base-pinned policy!
@@ -4220,30 +4246,25 @@ function main() {
     invalidateStaleReceipt(runDir);
   }
 
-  if (opts.format === "json") {
-    process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
-  } else {
-    process.stdout.write(
-      `status=${status} confirmed=${confirmedCount} blocking=${blockingFindingsCount} refuted=${refutedCount} unverified_runtime=${unverifiedRuntimeCount} preservation_status=${preservationStatus} preservation_passed=${preservationPassed} anchor_errors=${anchorAndVerdictErrors.length} gate_errors=${gateErrors.length}\n`,
-    );
-  }
+  const stdoutText =
+    opts.format === "json"
+      ? `${JSON.stringify(output, null, 2)}\n`
+      : `status=${status} confirmed=${confirmedCount} blocking=${blockingFindingsCount} refuted=${refutedCount} unverified_runtime=${unverifiedRuntimeCount} preservation_status=${preservationStatus} preservation_passed=${preservationPassed} anchor_errors=${anchorAndVerdictErrors.length} gate_errors=${gateErrors.length}\n`;
 
-  if (exitCode !== 0) {
-    for (const err of [...anchorAndVerdictErrors, ...gateErrors]) {
-      process.stderr.write(`ERROR: ${err}\n`);
-    }
-  }
+  const stderrText =
+    exitCode !== 0
+      ? [...anchorAndVerdictErrors, ...gateErrors].map((err) => `ERROR: ${err}\n`).join("")
+      : "";
 
-  process.exit(exitCode);
+  return flushAndExit({ stdout: stdoutText, stderr: stderrText }, exitCode);
 }
 
 try {
   main();
 } catch (err) {
   if (err && typeof err === "object" && typeof err.exitCode === "number") {
-    process.stderr.write(`ERROR: ${err.message}\n`);
-    process.exit(err.exitCode);
+    flushAndExit({ stderr: `ERROR: ${err.message}\n` }, err.exitCode);
+  } else {
+    flushAndExit({ stderr: `ERROR: ${err instanceof Error ? err.message : String(err)}\n` }, 1);
   }
-  process.stderr.write(`ERROR: ${err instanceof Error ? err.message : String(err)}\n`);
-  process.exit(1);
 }

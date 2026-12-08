@@ -45,7 +45,8 @@
     "build": "node scripts/build.mjs",
     "prepack": "npm run build",
     "validate": "node scripts/validate-skills.mjs",
-    "check:fast": "node tools/skill-doctor/src/cli.ts --scope full && node scripts/sync-rules-doc.ts --check && tsc --noEmit",
+    "check:fast": "node tools/skill-doctor/src/cli.ts --scope full && node scripts/sync-rules-doc.ts --check && node scripts/check-dogfood.mjs && tsc --noEmit",
+    "check:dogfood": "node scripts/check-dogfood.mjs",
     "doctor": "node tools/skill-doctor/src/cli.ts",
     "doctor:changed": "node tools/skill-doctor/src/cli.ts --scope changed",
     "doctor:catalog": "node tools/skill-doctor/src/cli.ts --mode catalog",
@@ -59,7 +60,7 @@
     "yaml": "^2.7.0"
   },
   "devDependencies": {
-    "@types/node": "^26.6.11",
+    "@types/node": "^22.20.0",
     "typescript": "^7.0.2"
   }
 }

@@ -1842,9 +1842,10 @@ function detectReleaseStatusFromText(rawText) {
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
       if (/^#{1,6}\s/.test(trimmed)) break;
+      const strippedTrimmed = stripInlineCodeSpansContainingReleaseStatus(trimmed);
       const valMatch =
         /^(?:[-*+]\s*)?[*_`]*\b(pre-release|released)\b[*_`]*\s*(?:[—:.-]|$)/i.exec(trimmed) ??
-        /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/i.exec(trimmed);
+        /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/i.exec(strippedTrimmed);
       if (valMatch) {
         declaredValues.add(valMatch[1].toLowerCase());
       }

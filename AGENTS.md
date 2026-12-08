@@ -27,14 +27,17 @@ Write all repository files (code, skills, ADRs, glossary, documentation, comment
 
 ## Verification commands
 
-- Fast inner-loop (~0.6 s): `npm run check:fast` (full `skill-doctor` lint, `docs/RULES.md` + `README.md` + cross-skill xref contracts, and strict TS typecheck).
-- Pre-commit / pre-PR gate: `npm run doctor:changed && npm run typecheck && npm run build && npm test && npm run docs:check` (use `npm run validate` for full repo lint).
+In a fresh git worktree or clone without `node_modules/`, run `npm ci --prefer-offline --ignore-scripts --no-audit --no-fund` (~0.5 s from local cache) once before running `skill-doctor`, `docs:check`, `check:dogfood`, `typecheck`, `build`, or `npm test`.
+
+- Fast inner-loop (~2 s): `npm run check:fast` (full `skill-doctor` lint, `docs/RULES.md` + `README.md` + cross-skill xref contracts, dogfood static scanners, and strict TS typecheck).
+- Pre-commit / pre-PR gate: `npm run doctor:changed && npm run typecheck && npm run build && npm test && npm run docs:check && npm run check:dogfood` (use `npm run validate` for full repo lint).
 - Clean JSON `stdout`: `npm run --silent doctor -- --format json` or `node dist/cli.js --format json` (avoids `npm` banner pollution).
 - Installed local catalog audit (read-only): `npm run doctor:catalog`.
 
 ## Reference pointers
 
-- **Creating or editing a skill:** observe a real RED failure first, scaffold via `npm run new-skill -- <name>`, and follow `skills/author-skill/SKILL.md` + `CONTRIBUTING.md` (4-gesture workflow, harness limits, `skills.sh.json`, script/test review judgement calls).
+- **Creating or editing a skill:** observe a real RED failure first, scaffold via `npm run new-skill -- <name>`, and follow `skills/author-skill/SKILL.md` + `CONTRIBUTING.md` (4-gesture workflow, harness limits, `skills.sh.json`).
+- **Non-mechanical code review standards:** read `CODING_STANDARDS.md` (cross-skill DRY ownership, bundled Node 22 script hardening, and cross-OS adversarial/idiom test symmetry).
 - **Cross-skill references & stack-pack contracts:** enforced by `scripts/check-xref-contracts.ts` (via `npm run docs:check`) using `scripts/xref-allowlist.json` (`externalOptionalPeers`, `plannedRepoPeers`, `stackOwnedTools`); prefix every peer-skill backticked path with `` `<peer>`'s `` or `"its"`.
 - **Searching `docs/`:** `docs/engineering-wiki/_protocol/` is tracked while gitignored `docs/engineering-wiki/engineering-wiki-*/` holds multi-GB `_meta/cache/` artifacts; search `docs/` with `git grep` or `rg` (never raw `grep -r` or `find`).
 - **Auditing or triaging skills:** follow `skills/skill-audit/SKILL.md` (`--scope changed`, `--catalog`, triage playbook).

@@ -70,6 +70,8 @@ const STRONG_AFTER_IMMEDIATE_ITS_RE =
 const COUNTEREXAMPLE_LINE_RE =
   /\b(?:avoid|never\s+hardcode|never\s+embed|never\s+name|do\s+not\s+hardcode|don't\s+hardcode|anti-?pattern|counterexample)\b/i;
 
+const INTERNAL_ATLAS_TAG_RE = /\bPack [B-F](?:[0-9]+)?\b/g;
+
 const MAX_PLAIN_ANTECEDENT_DISTANCE = 160;
 
 const EMPTY_ALLOWLIST: XrefAllowlist = {
@@ -606,6 +608,70 @@ function checkNoStackToolLeak(params: {
   }
 }
 
+function scanInternalAtlasTagsInText(params: {
+  readonly skillName: string;
+  readonly filePath: string;
+  readonly text: string;
+  readonly startLine: number;
+  readonly errors: string[];
+}): void {
+  const { skillName, filePath, text, startLine, errors } = params;
+  const fences = analyzeCodeFences(text, startLine);
+  const lines = text.replace(/\r\n/g, "\n").replace(/\r/g, "\n").split("\n");
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (fences.lineInFence[i]) continue;
+    const lineText = lines[i] ?? "";
+    if (lineText.length > MAX_REGEX_LINE_LENGTH) continue;
+    if (COUNTEREXAMPLE_LINE_RE.test(lineText)) continue;
+
+    const lineNo = startLine + i;
+    const seenOnLine = new Set<string>();
+    INTERNAL_ATLAS_TAG_RE.lastIndex = 0;
+    let match = INTERNAL_ATLAS_TAG_RE.exec(lineText);
+    while (match !== null) {
+      const tag = match[0] ?? "";
+      if (tag.length > 0 && !seenOnLine.has(tag)) {
+        seenOnLine.add(tag);
+        errors.push(
+          `[xref/no-internal-atlas-tag] ${filePath}:${lineNo}: skill "${skillName}" leaks internal atlas tag "${tag}" (use the canonical skill slug or concept name instead)`,
+        );
+      }
+      match = INTERNAL_ATLAS_TAG_RE.exec(lineText);
+    }
+  }
+}
+
+function checkNoInternalAtlasTag(params: {
+  readonly skill: SkillArtifact;
+  readonly docs: readonly ScannableDoc[];
+  readonly errors: string[];
+}): void {
+  const { skill, docs, errors } = params;
+
+  const description = skill.frontmatter.data?.["description"];
+  if (typeof description === "string" && description.length > 0) {
+    const descLine = skill.frontmatter.keyLines.get("description") ?? 2;
+    scanInternalAtlasTagsInText({
+      skillName: skill.name,
+      filePath: skill.skillMdRelPath,
+      text: description,
+      startLine: descLine,
+      errors,
+    });
+  }
+
+  for (const doc of docs) {
+    scanInternalAtlasTagsInText({
+      skillName: skill.name,
+      filePath: doc.filePath,
+      text: doc.text,
+      startLine: doc.startLine,
+      errors,
+    });
+  }
+}
+
 export function checkXrefContracts(repoRoot: string): XrefCheckResult {
   const root = resolve(repoRoot);
   const allowlistResult = resolveAllowlist(root);
@@ -666,6 +732,11 @@ export function checkXrefContracts(repoRoot: string): XrefCheckResult {
       skill,
       docs,
       toolRegex,
+      errors,
+    });
+    checkNoInternalAtlasTag({
+      skill,
+      docs,
       errors,
     });
   }

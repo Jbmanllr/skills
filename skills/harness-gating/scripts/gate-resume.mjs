@@ -3423,6 +3423,8 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
           "-c",
           "core.quotepath=false",
           "diff",
+          "--no-ext-diff",
+          "--no-textconv",
           "--name-only",
           "--no-renames",
           "--end-of-options",

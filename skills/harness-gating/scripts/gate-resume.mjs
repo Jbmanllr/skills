@@ -19,7 +19,7 @@ import {
   writeSync,
 } from "node:fs";
 import { hostname, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
   flushAndExit,
@@ -35,7 +35,8 @@ import {
 } from "./gate-probe.mjs";
 
 const HELP_TEXT = `Usage:
-  2-Stage Post-Fix Resume mode:
+  Plan & 2-Stage Post-Fix Resume mode:
+    node <skill-dir>/scripts/gate-resume.mjs --plan [--base <ref>] [--config <path>] [--config-ref <ref>] [options]
     node <skill-dir>/scripts/gate-resume.mjs --resume-plan [--state-file <path>] [options]
 
   LPT Sharding & Duration EWMA mode:
@@ -52,6 +53,11 @@ const HELP_TEXT = `Usage:
 with stale-key pruning, and JUnit shard completeness verification.
 
 Options:
+  --plan                          Compute fail-open diff scope, tier routing, and HEAD^{tree} / Stage 2 resume status
+  --base <ref>                    Base git ref for changed-file diff
+  --config <path>                 Optional .gate-plan.json config path
+  --config-ref <ref>              Load .gate-plan.json strictly from a trusted git ref (<ref>:<path>)
+  --resume                        Check --stamp-dir and/or --state-file for reuse status
   --resume-plan                   Emit Stage 1 failed-first runner commands from .gate-state.json
   --lpt-plan, --shard-plan        Build balanced Graham LPT shards with break-even & straggler gates
   --update-durations              Update durations file via clamped EWMA with stale-key pruning
@@ -139,7 +145,13 @@ const DOCS_DENY_BASENAMES = new Set([
   "claude.md",
   "skill.md",
   "cmakelists.txt",
+  "dockerfile",
+  "makefile",
+  "justfile",
 ]);
+
+const DOCS_DENY_EXT_RE =
+  /\.(?:[cm]?[jt]sx?|py|rs|go|swift|sh|bash|zsh|json|ya?ml|toml|sql|lock|mdx|xml|c|cc|cpp|h|hpp|java|kt|rb|php|gradle|dockerfile)$/i;
 
 const DOCS_DENY_BASENAME_PATTERNS = [
   /^requirements[^/]*\.txt$/i,
@@ -2669,7 +2681,144 @@ export function validateProofStamp(stamp, expected) {
   return { valid: true, reason: null };
 }
 
-function loadGatePlanConfig(repoDir, explicitPath) {
+function compileRegexPatternArray(value, fieldLabel, sourceLabel) {
+  if (!Array.isArray(value)) {
+    throw new Error(
+      `Invalid "${fieldLabel}" in ${sourceLabel}: must be an array of non-empty regex strings`,
+    );
+  }
+  const compiled = [];
+  for (let i = 0; i < value.length; i += 1) {
+    const pattern = value[i];
+    if (typeof pattern !== "string" || pattern.trim().length === 0) {
+      throw new Error(
+        `Invalid "${fieldLabel}[${i}]" in ${sourceLabel}: must be a non-empty string`,
+      );
+    }
+    try {
+      compiled.push(new RegExp(pattern));
+    } catch (err) {
+      throw new Error(
+        `Invalid regex in "${fieldLabel}[${i}]" (${JSON.stringify(pattern)}) in ${sourceLabel}: ${err.message}`,
+      );
+    }
+  }
+  return compiled;
+}
+
+export function validateGatePlanConfig(parsed, sourceLabel = ".gate-plan.json") {
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(`Gate plan config must be a JSON object: ${sourceLabel}`);
+  }
+  if (parsed.baseRef !== undefined) {
+    if (typeof parsed.baseRef !== "string" || parsed.baseRef.trim().length === 0) {
+      throw new Error(`Invalid "baseRef" in ${sourceLabel}: must be a non-empty string`);
+    }
+  }
+  const docsPatterns =
+    parsed.docsPatterns !== undefined
+      ? compileRegexPatternArray(parsed.docsPatterns, "docsPatterns", sourceLabel)
+      : null;
+  const globalEscalation =
+    parsed.globalEscalation !== undefined
+      ? compileRegexPatternArray(parsed.globalEscalation, "globalEscalation", sourceLabel)
+      : [];
+  let tiers = null;
+  if (parsed.tiers !== undefined) {
+    if (!parsed.tiers || typeof parsed.tiers !== "object" || Array.isArray(parsed.tiers)) {
+      throw new Error(
+        `Invalid "tiers" in ${sourceLabel}: must be a plain object mapping tier names to regex arrays`,
+      );
+    }
+    tiers = [];
+    for (const [tierName, patterns] of Object.entries(parsed.tiers)) {
+      if (tierName.trim().length === 0) {
+        throw new Error(
+          `Invalid tier name ${JSON.stringify(tierName)} in "tiers" (${sourceLabel}): must be non-empty`,
+        );
+      }
+      tiers.push({
+        tierName,
+        regexes: compileRegexPatternArray(patterns, `tiers.${tierName}`, sourceLabel),
+      });
+    }
+  }
+  return {
+    baseRef: parsed.baseRef !== undefined ? parsed.baseRef.trim() : null,
+    docsPatterns,
+    globalEscalation,
+    tiers,
+  };
+}
+
+function resolvePinnedConfigRelPath(explicitPath) {
+  if (explicitPath === null || explicitPath === undefined) {
+    return ".gate-plan.json";
+  }
+  if (typeof explicitPath !== "string" || explicitPath.trim().length === 0) {
+    throw new Error("Invalid --config: must be a non-empty path");
+  }
+  const trimmed = explicitPath.trim();
+  if (
+    isAbsolute(trimmed) ||
+    /^[a-zA-Z]:[\\/]/.test(trimmed) ||
+    trimmed.startsWith("/") ||
+    trimmed.startsWith("\\")
+  ) {
+    throw new Error(
+      `--config must be a repo-relative path when combined with --config-ref (got "${explicitPath}")`,
+    );
+  }
+  const posixRelPath = posix.normalize(trimmed.replaceAll("\\", "/")).replace(/^\.\//, "");
+  if (
+    !posixRelPath ||
+    posixRelPath === "." ||
+    posixRelPath === ".." ||
+    posixRelPath.startsWith("../") ||
+    posixRelPath.startsWith("/")
+  ) {
+    throw new Error(
+      `--config must stay within repository root when combined with --config-ref (got "${explicitPath}")`,
+    );
+  }
+  return posixRelPath;
+}
+
+function loadGatePlanConfig(repoDir, explicitPath, configRef = null) {
+  if (configRef !== null && configRef !== undefined) {
+    if (typeof configRef !== "string" || configRef.trim().length === 0) {
+      throw new Error("Invalid --config-ref: must be a non-empty git ref");
+    }
+    const ref = configRef.trim();
+    if (ref.startsWith("-") || /[\s:\0]/.test(ref)) {
+      throw new Error(`Invalid --config-ref "${configRef}": unsafe git ref`);
+    }
+    const posixRelPath = resolvePinnedConfigRelPath(explicitPath);
+    const refProbe = runGit(repoDir, ["rev-parse", "--verify", "--quiet", `${ref}^{tree}`]);
+    if (refProbe.status !== 0) {
+      throw new Error(`Unable to resolve --config-ref "${ref}"`);
+    }
+    const spec = `${ref}:${posixRelPath}`;
+    const showRes = runGit(repoDir, ["show", spec]);
+    if (showRes.status !== 0) {
+      const detail = (showRes.stderr || "").trim();
+      throw new Error(
+        `Unable to load gate plan config "${spec}" via git show${detail ? `: ${detail}` : ""}`,
+      );
+    }
+    let parsed;
+    try {
+      parsed = JSON.parse(showRes.stdout);
+    } catch (err) {
+      throw new Error(`Invalid JSON in ${spec}: ${err.message}`);
+    }
+    const compiled = validateGatePlanConfig(parsed, spec);
+    return { config: parsed, compiled, configUsed: spec };
+  }
+
+  if (typeof explicitPath === "string" && explicitPath.trim().length === 0) {
+    throw new Error("Invalid --config: must be a non-empty path");
+  }
   const target = explicitPath
     ? isAbsolute(explicitPath)
       ? explicitPath
@@ -2680,7 +2829,7 @@ function loadGatePlanConfig(repoDir, explicitPath) {
     if (explicitPath) {
       throw new Error(`Config file not found: ${explicitPath}`);
     }
-    return { config: null, configUsed: null };
+    return { config: null, compiled: null, configUsed: null };
   }
   let parsed;
   try {
@@ -2688,10 +2837,8 @@ function loadGatePlanConfig(repoDir, explicitPath) {
   } catch (err) {
     throw new Error(`Invalid JSON in ${target}: ${err.message}`);
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(`Gate plan config must be a JSON object: ${target}`);
-  }
-  return { config: parsed, configUsed: target };
+  const compiled = validateGatePlanConfig(parsed, target);
+  return { config: parsed, compiled, configUsed: target };
 }
 
 function detectBaseRef(repoDir, explicitBase, configBase) {
@@ -2729,7 +2876,7 @@ export function isDocsPath(filePath, docsPatterns = DEFAULT_DOCS_PATTERNS) {
   if (DOCS_DENY_BASENAME_PATTERNS.some((re) => re.test(baseLower))) {
     return false;
   }
-  if (/\.(?:[cm]?[jt]sx?|py|rs|go|swift|sh|bash|zsh|json|ya?ml|toml|sql)$/i.test(norm)) {
+  if (DOCS_DENY_EXT_RE.test(norm)) {
     return false;
   }
   return docsPatterns.some((re) => re.test(norm));
@@ -2743,7 +2890,11 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
   const stampTtlSec = planCtx.stampTtlSec ?? null;
   const coveragePolicy = planCtx.coveragePolicy ?? null;
   const envObj = planCtx.envObj ?? process.env;
-  const { config, configUsed } = loadGatePlanConfig(repoDir, opts.config ?? null);
+  const { compiled, configUsed } = loadGatePlanConfig(
+    repoDir,
+    opts.config ?? null,
+    opts["config-ref"] ?? null,
+  );
 
   const headRes = runGit(repoDir, ["rev-parse", "HEAD"]);
   const treeRes = runGit(repoDir, ["rev-parse", "HEAD^{tree}"]);
@@ -2759,14 +2910,28 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
       : resolve(repoDir, opts["stamp-dir"])
     : resolve(repoDir, ".scratch", "harness-gate-stamps");
 
-  const baseRef = detectBaseRef(repoDir, opts.base ?? null, config?.baseRef ?? null);
+  const baseRef = detectBaseRef(repoDir, opts.base ?? null, compiled?.baseRef ?? null);
   const changedSet = new Set();
   let diffFailed = false;
 
   if (baseRef) {
-    let diffRes = runGit(repoDir, ["-c", "core.quotepath=false", "diff", "--name-only", `${baseRef}...HEAD`]);
+    let diffRes = runGit(repoDir, [
+      "-c",
+      "core.quotepath=false",
+      "diff",
+      "--name-only",
+      "--no-renames",
+      `${baseRef}...HEAD`,
+    ]);
     if (diffRes.status !== 0) {
-      diffRes = runGit(repoDir, ["-c", "core.quotepath=false", "diff", "--name-only", `${baseRef}..HEAD`]);
+      diffRes = runGit(repoDir, [
+        "-c",
+        "core.quotepath=false",
+        "diff",
+        "--name-only",
+        "--no-renames",
+        `${baseRef}..HEAD`,
+      ]);
     }
     if (diffRes.status === 0) {
       for (const line of diffRes.stdout.split(/\r?\n/)) {
@@ -2805,26 +2970,42 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
   const changedFiles = [...changedSet].sort();
 
   const docsPatterns =
-    Array.isArray(config?.docsPatterns) && config.docsPatterns.length > 0
-      ? config.docsPatterns.map((p) => new RegExp(p))
+    compiled?.docsPatterns && compiled.docsPatterns.length > 0
+      ? compiled.docsPatterns
       : DEFAULT_DOCS_PATTERNS;
+  const globalEscalationRegexes = compiled?.globalEscalation ?? [];
+  const escalationMatches =
+    globalEscalationRegexes.length > 0
+      ? changedFiles.filter((filePath) => globalEscalationRegexes.some((re) => re.test(filePath)))
+      : [];
 
   const docsOnly =
     !diffFailed &&
     changedFiles.length > 0 &&
+    escalationMatches.length === 0 &&
     changedFiles.every((filePath) => isDocsPath(filePath, docsPatterns));
 
   let selectedTiers = [];
-  if (config && config.tiers && typeof config.tiers === "object" && !Array.isArray(config.tiers)) {
-    const allTierNames = Object.keys(config.tiers);
-    const compiledTiers = Object.entries(config.tiers).map(([tierName, patterns]) => ({
-      tierName,
-      regexes: Array.isArray(patterns) ? patterns.map((p) => new RegExp(p)) : [],
-    }));
-    const matchedTiers = new Set();
-    let hasUnmatched = diffFailed || changedFiles.length === 0 || baseRef === null;
-
-    if (!hasUnmatched) {
+  let escalated = false;
+  let escalationReason = null;
+  if (compiled?.tiers) {
+    const compiledTiers = compiled.tiers;
+    const allTierNames = compiledTiers.map((t) => t.tierName);
+    if (diffFailed) {
+      selectedTiers = allTierNames;
+      escalated = true;
+      escalationReason = "git_diff_failed";
+    } else if (escalationMatches.length > 0) {
+      selectedTiers = allTierNames;
+      escalated = true;
+      escalationReason = "global_escalation_match";
+    } else if (baseRef === null || changedFiles.length === 0) {
+      selectedTiers = allTierNames;
+      escalated = true;
+      escalationReason = "no_base_or_empty_diff";
+    } else {
+      const matchedTiers = new Set();
+      let hasUnmatched = false;
       for (const filePath of changedFiles) {
         let fileMatched = false;
         for (const { tierName, regexes } of compiledTiers) {
@@ -2833,11 +3014,24 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
             fileMatched = true;
           }
         }
-        if (!fileMatched) hasUnmatched = true;
+        if (!fileMatched && !isDocsPath(filePath, docsPatterns)) {
+          hasUnmatched = true;
+        }
+      }
+      if (hasUnmatched) {
+        selectedTiers = allTierNames;
+        escalated = true;
+        escalationReason = "unmatched_changed_file";
+      } else {
+        selectedTiers = allTierNames.filter((t) => matchedTiers.has(t));
       }
     }
-
-    selectedTiers = hasUnmatched ? allTierNames : allTierNames.filter((t) => matchedTiers.has(t));
+  } else if (diffFailed) {
+    escalated = true;
+    escalationReason = "git_diff_failed";
+  } else if (escalationMatches.length > 0) {
+    escalated = true;
+    escalationReason = "global_escalation_match";
   }
 
   const hostFingerprint = computeDefaultHostFingerprint();
@@ -2939,6 +3133,9 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
     proofKey,
     stampPath,
     selectedTiers,
+    escalated,
+    escalationReason,
+    escalationMatches,
     configUsed,
   };
 
@@ -3002,10 +3199,15 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
   if (format === "json") {
     return flushAndExit(`${JSON.stringify(payload, null, 2)}\n`, 0);
   }
+  const cliName = planCtx.cliName ?? "harness-gate";
+  const tiersSummary = `selectedTiers=[${selectedTiers.join(",")}] escalated=${escalated}${
+    escalated && escalationReason ? ` escalationReason=${escalationReason}` : ""
+  }`;
   return flushAndExit(
     [
-      `harness-gate --plan: base=${baseRef ?? "none"} tree=${treeHash} dirty=${dirty}`,
+      `${cliName} --plan: base=${baseRef ?? "none"} tree=${treeHash} dirty=${dirty}`,
       `  changedFiles=${changedFiles.length} docsOnly=${docsOnly} resumeHit=${resumeHit}`,
+      `  ${tiersSummary}`,
       `  stampPath=${stampPath ?? "none"}`,
     ].join("\n") + "\n",
     0,
@@ -3502,6 +3704,11 @@ function main() {
       strict: true,
       allowPositionals: false,
       options: {
+        plan: { type: "boolean", default: false },
+        base: { type: "string" },
+        config: { type: "string" },
+        "config-ref": { type: "string" },
+        resume: { type: "boolean", default: false },
         "resume-plan": { type: "boolean", default: false },
         "lpt-plan": { type: "boolean", default: false },
         "shard-plan": { type: "boolean", default: false },
@@ -3647,6 +3854,28 @@ function main() {
     handleShardJunitsMode(opts, ctx);
     return;
   }
+  if (opts.plan) {
+    let planStampTtlSec = null;
+    if (typeof opts["stamp-ttl-sec"] === "string") {
+      planStampTtlSec = parseStrictNumber(opts["stamp-ttl-sec"], { integer: true, min: 1 });
+      if (planStampTtlSec === null) {
+        process.stderr.write("Usage error: --stamp-ttl-sec must be a positive integer\n");
+        process.exit(2);
+      }
+    }
+    try {
+      runPlanMode(opts, runnerOpt, {
+        parser: opts.parser,
+        minTests,
+        stampTtlSec: planStampTtlSec,
+        cliName: "gate-resume",
+      });
+    } catch (err) {
+      process.stderr.write(`Error: ${err.message}\n`);
+      process.exit(2);
+    }
+    return;
+  }
   if (opts["resume-plan"]) {
     handleResumePlanMode(opts, ctx);
     return;
@@ -3680,7 +3909,7 @@ function main() {
   }
 
   process.stderr.write(
-    "Usage error: specify --resume-plan, --lpt-plan, --shard-plan, --update-durations, --shard-junits, or --regime (or --help)\n",
+    "Usage error: specify --plan, --resume-plan, --lpt-plan, --shard-plan, --update-durations, --shard-junits, or --regime (or --help)\n",
   );
   process.exit(2);
 }

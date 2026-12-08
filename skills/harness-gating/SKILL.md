@@ -54,6 +54,7 @@ node <skill-dir>/scripts/floor-guard.mjs --repo <target-repo> --base main --base
 | Disposable `tmpfs`/template DBs, pool `53300`, migrations, `2 s` drain, safe janitors | [db-isolation-teardown.md](references/db-isolation-teardown.md) |
 | Playwright/Vitest browsers, Lightpanda `1.0.7` smoke pilot, viewports, visual baselines, wire stubs | [real-browser-harnesses.md](references/real-browser-harnesses.md) |
 | Offline WARC/cassette replay, loopback TLS fakes, DST 4-seam fault injection | [replay-dst-harnesses.md](references/replay-dst-harnesses.md) |
+| 7-archetype `V0`/`V1` tiers, Size/Scope/SMURF, `.gate-plan.json` router | [archetype-tier-design.md](references/archetype-tier-design.md) |
 | Lifecycle moments, Level 1/2 incremental scope, `--resume`, billing stops, immutable CI, reporters | [tiered-ci-and-economics.md](references/tiered-ci-and-economics.md) |
 | Flakiness math, `retries=0`, ticketed quarantine, skip ratchets, coverage floors | [flakiness-and-ratchets.md](references/flakiness-and-ratchets.md), [floor-guard.mjs](scripts/floor-guard.mjs) |
 | N+1 SQL / per-unit `counted-work` registers, `+1` probes, 4 blind spots, open-loop load | [counted-work-and-load.md](references/counted-work-and-load.md) |

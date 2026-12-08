@@ -205,6 +205,7 @@ Plan & Resume Options:
   --resume-plan                   Emit Stage 1 failed-first runner commands from .gate-state.json
   --base <ref>                    Base git ref for changed-file diff
   --config <path>                 Optional .gate-plan.json config path
+  --config-ref <ref>              Load .gate-plan.json strictly from a trusted git ref (<ref>:<path>)
   --resume                        Check --stamp-dir and/or --state-file for reuse status
   --vitest-version <semver>       Installed Vitest version (enables --last-failed on >= 5.1 with --vitest-cache)
   --vitest-cache                  Indicate Vitest failure cache is present
@@ -1693,6 +1694,7 @@ async function main() {
         "run-exit-code": { type: "string", default: "0" },
         base: { type: "string" },
         config: { type: "string" },
+        "config-ref": { type: "string" },
         resume: { type: "boolean", default: false },
         "stamp-dir": { type: "string" },
         "stamp-ttl-sec": { type: "string" },

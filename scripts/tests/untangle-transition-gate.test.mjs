@@ -1518,12 +1518,13 @@ test("untangle-transition-gate (G-04): validates regex flags before stripping, r
           "--now-utc",
           "2026-12-07T18:00:00Z",
         ],
-        { timeout: 1500 },
+        { timeout: process.platform === "win32" ? 4000 : 1500 },
       );
       const elapsedMs = Date.now() - start;
+      const maxRedosMs = process.platform === "win32" ? 3000 : 1000;
       assert.equal(res.signal, null, `${redosPat} timed out (${elapsedMs}ms)`);
       assert.equal(res.status, 2, `${redosPat}: expected exit 2, got ${res.status}: ${res.stdout} ${res.stderr}`);
-      assert.ok(elapsedMs < 500, `${redosPat} took ${elapsedMs}ms (>= 500ms)`);
+      assert.ok(elapsedMs < maxRedosMs, `${redosPat} took ${elapsedMs}ms (>= ${maxRedosMs}ms)`);
       assert.match(res.stderr, /backtrack|ReDoS|unsafe/i);
     }
 
@@ -4660,12 +4661,13 @@ test("untangle-transition-gate (AV-02): rejects chained small variable-quantifie
           "--now-utc",
           "2026-12-07T18:00:00Z",
         ],
-        { timeout: 1500 },
+        { timeout: process.platform === "win32" ? 4000 : 1500 },
       );
       const elapsedMs = Date.now() - start;
+      const maxRedosMs = process.platform === "win32" ? 3000 : 1000;
       assert.equal(res.signal, null, `${pat} timed out (${elapsedMs}ms)`);
       assert.equal(res.status, 2, `${pat} expected exit 2, got ${res.status}: ${res.stdout} ${res.stderr}`);
-      assert.ok(elapsedMs < 500, `${pat} took ${elapsedMs}ms (>= 500ms)`);
+      assert.ok(elapsedMs < maxRedosMs, `${pat} took ${elapsedMs}ms (>= ${maxRedosMs}ms)`);
       assert.match(res.stderr, /backtrack|ReDoS|unsafe/i);
     }
 

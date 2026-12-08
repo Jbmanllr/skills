@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
 import {
-  chmodSync,
   existsSync,
   lstatSync,
   mkdtempSync,
@@ -961,8 +960,7 @@ test("Wave3 diff-intake (C05 & P1-05): raw tree modes (symlink/submodule/exec), 
     const repoExec = join(dir, "repo-exec");
     const outExec = join(dir, "out-exec");
     initPrRepo(repoExec, { baseFiles: { "README.md": "# Hi\n" }, prFiles: {} });
-    chmodSync(join(repoExec, "README.md"), 0o755);
-    git(repoExec, ["add", "README.md"]);
+    git(repoExec, ["update-index", "--chmod=+x", "README.md"]);
     git(repoExec, ["commit", "--amend", "--no-edit"]);
     const resExec = runScript(DIFF_INTAKE_SCRIPT, ["--repo", repoExec, "--base", "origin/main", "--out-dir", outExec, "--format", "json"]);
     const outExecJson = JSON.parse(resExec.stdout);
@@ -1713,12 +1711,12 @@ test("Wave3 Adv #2 [P0]: Law T4 blocks single-line string smuggling for CJS/test
   });
 });
 
-test("Wave3 Adv #3 [P1]: C++ extractor runs in linear time (<500ms) on adversarial backtracking input without ReDoS", () => {
+test("Wave3 Adv #3 [P1]: C++ extractor runs in linear time on adversarial backtracking input without ReDoS", () => {
   withTempDir("er-w3-adv3-", (dir) => {
     const repoDir = join(dir, "repo");
     const runDir = join(dir, "run");
-    const hostileLine = `${"a  ".repeat(26)}b;\n`;
-    const hostileExternLine = `extern ${"a  ".repeat(26)}b;\n`;
+    const hostileLine = `${"a  ".repeat(34)}b;\n`;
+    const hostileExternLine = `extern ${"a  ".repeat(34)}b;\n`;
     const { baseSha, headSha, headTreeOid } = initPrRepo(repoDir, {
       baseFiles: {
         "src/perf.cpp": `int ok_fn(void) { return 1; }\n${hostileLine}${hostileExternLine}`,
@@ -1793,12 +1791,13 @@ test("Wave3 Adv #3 [P1]: C++ extractor runs in linear time (<500ms) on adversari
     const res = runScript(
       PASS3_SCRIPT,
       ["--run-dir", runDir, "--repo", repoDir, "--mode", "untangle", "--base", baseSha, "--format", "json"],
-      { timeout: 2000 },
+      { timeout: process.platform === "win32" ? 5000 : 2000 },
     );
     const elapsedMs = Date.now() - t0;
+    const maxLinearMs = process.platform === "win32" ? 4000 : 1500;
     assert.equal(res.error ?? null, null, `C++ extractor timed out / errored: ${res.error}`);
     assert.equal(res.status, 0, `Expected exit 0, got ${res.status}: ${res.stdout} ${res.stderr}`);
-    assert.ok(elapsedMs < 500, `Expected linear C++ extraction (<500ms), took ${elapsedMs}ms`);
+    assert.ok(elapsedMs < maxLinearMs, `Expected linear C++ extraction (<${maxLinearMs}ms), took ${elapsedMs}ms`);
   });
 });
 

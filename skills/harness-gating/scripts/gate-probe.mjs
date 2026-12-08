@@ -231,19 +231,26 @@ export function inspectGitCleanTree(repoDir, excludedDirs = []) {
   if (statusRes.status !== 0) {
     return { isGitRepo: true, ok: false, reason: "git_status_failed", dirtyPaths: [] };
   }
+  const dirtySet = new Set();
   const dirtyPaths = [];
   for (const line of statusRes.stdout.split(/\r?\n/)) {
     if (!line.trim()) continue;
     const rawPath = line.slice(3).trim();
     const arrowIdx = rawPath.indexOf(" -> ");
-    const finalPath = arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4) : rawPath;
-    const norm = normalizeRepoPath(finalPath.replace(/^"|"$/g, ""));
-    if (!norm) continue;
-    const absPath = resolve(repoDir, norm);
-    if (excludedDirs.some((exDir) => isPathInsideDir(absPath, exDir))) {
-      continue;
+    const candidatePaths =
+      arrowIdx >= 0 ? [rawPath.slice(0, arrowIdx), rawPath.slice(arrowIdx + 4)] : [rawPath];
+    for (const candidatePath of candidatePaths) {
+      const norm = normalizeRepoPath(candidatePath.trim().replace(/^"|"$/g, ""));
+      if (!norm) continue;
+      const absPath = resolve(repoDir, norm);
+      if (excludedDirs.some((exDir) => isPathInsideDir(absPath, exDir))) {
+        continue;
+      }
+      if (!dirtySet.has(norm)) {
+        dirtySet.add(norm);
+        dirtyPaths.push(norm);
+      }
     }
-    dirtyPaths.push(norm);
   }
   return {
     isGitRepo: true,

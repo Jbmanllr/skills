@@ -71,4 +71,4 @@ A clean `100/100` scan does not cover:
 - OCR or pixel-level image steganography (beyond structural and metadata chunk inspection).
 - Semantic prompt injection or subtle CORSA router manipulation that avoids explicit steering phrases.
 - Plain destructive shell commands outside remote download-pipe and oversight-bypass heuristics.
-- Packed, obfuscated, or dynamically fetched runtime payloads (hand off to offline `--network=none` Docker Gate 1 and planned `v0.2` Gate 3 in `Jbmanllr/llm-eval`).
+- Packed, obfuscated, or dynamically fetched runtime payloads (hand off to offline `--network=none` Docker Gate 1 and Gate 3 in `Jbmanllr/llm-eval`).

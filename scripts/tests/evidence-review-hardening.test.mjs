@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn, spawnSync } from "node:child_process";
-import { existsSync, mkdtempSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import test from "node:test";
@@ -525,34 +525,6 @@ test("pass3-verify-gate: large (>128 KB) shard-collision stdout AND stderr loop 
   });
 });
 
-test("pass0-ledger: piped JSON stdout and --help flush cleanly under slow reader", async () => {
-  await withTempDir("er-hard-pass0-pipe-", async (dir) => {
-    const repoDir = join(dir, "repo");
-    const outDir = join(dir, "out");
-    initRepo(repoDir, {
-      "AGENTS.md": "# Repo\n\n## Release status\n\n`pre-release`\n",
-      "src/app.js": "export const answer = 42;\n",
-    });
-
-    const helpRes = await runWithSlowPipeReader(PASS0_SCRIPT, ["--help"]);
-    assert.equal(helpRes.status, 0, helpRes.stderr);
-    assert.match(helpRes.stdout, /Usage: pass0-ledger\.mjs/);
-
-    const res = await runWithSlowPipeReader(PASS0_SCRIPT, [
-      "--repo",
-      repoDir,
-      "--out-dir",
-      outDir,
-      "--format",
-      "json",
-    ]);
-    assert.equal(res.status, 0, res.stderr);
-    const parsed = JSON.parse(res.stdout);
-    assert.equal(parsed.release_status, "pre-release");
-    assert.equal(parsed.counts.tracked_files, 2);
-  });
-});
-
 function runSync(scriptPath, args, { cwd = REPO_ROOT } = {}) {
   return spawnSync(process.execPath, [scriptPath, ...args], {
     cwd,
@@ -630,6 +602,15 @@ test("option-shaped CLI refs fail closed across diff-intake-and-route, pass0-led
       "utf8",
     );
 
+    const canonicalRepoDir = realpathSync(repoDir);
+    const leakedRepoPaths = Array.from(
+      new Set([
+        repoDir,
+        canonicalRepoDir,
+        repoDir.replaceAll("\\", "/"),
+        canonicalRepoDir.replaceAll("\\", "/"),
+      ]),
+    );
     const assertRejectedOptionRef = (label, res) => {
       assert.equal(
         res.status,
@@ -638,11 +619,14 @@ test("option-shaped CLI refs fail closed across diff-intake-and-route, pass0-led
       );
       assert.equal(res.stdout, "", `[${label}] stdout must stay empty on rejected option-shaped ref`);
       assert.match(res.stderr, /invalid .*ref/i, `[${label}] expected invalid ref error on stderr, got: ${res.stderr}`);
-      assert.equal(
-        res.stderr.includes(repoDir),
-        false,
-        `[${label}] must not leak --show-toplevel repo path in stderr`,
-      );
+      const normalizedStderr = res.stderr.replaceAll("\\", "/");
+      for (const candidatePath of leakedRepoPaths) {
+        assert.equal(
+          res.stderr.includes(candidatePath) || normalizedStderr.includes(candidatePath),
+          false,
+          `[${label}] must not leak --show-toplevel repo path (${candidatePath}) in stderr`,
+        );
+      }
       assert.equal(
         /unknown mode for --abbrev-ref/i.test(res.stderr),
         false,

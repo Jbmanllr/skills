@@ -3173,12 +3173,7 @@ export function validateGatePlanConfig(parsed, sourceLabel = ".gate-plan.json") 
     if (typeof parsed.baseRef !== "string" || parsed.baseRef.trim().length === 0) {
       throw new Error(`Invalid "baseRef" in ${sourceLabel}: must be a non-empty string`);
     }
-    const trimmedBaseRef = parsed.baseRef.trim();
-    if (trimmedBaseRef.startsWith("-") || /[\s\0]/.test(trimmedBaseRef)) {
-      throw new Error(
-        `Invalid "baseRef" in ${sourceLabel} (${JSON.stringify(parsed.baseRef)}): unsafe git ref`,
-      );
-    }
+    assertSafeBaseRef(parsed.baseRef, `"baseRef" in ${sourceLabel}`);
   }
   const docsPatterns =
     parsed.docsPatterns !== undefined

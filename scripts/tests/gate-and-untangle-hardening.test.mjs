@@ -207,11 +207,8 @@ test("gate-resume: neutralizes poisoned diff.external, GIT_EXTERNAL_DIFF, and co
     const textconvCmd = `"${toPosixPath(process.execPath)}" "${toPosixPath(textconvScript)}"`;
     const fsmonitorCmd = `"${toPosixPath(process.execPath)}" "${toPosixPath(fsmonitorScript)}"`;
 
-    writeFileSync(
-      maliciousGlobalCfg,
-      `[diff]\n\texternal = ${extDiffCmd}\n[core]\n\tfsmonitor = ${fsmonitorCmd}\n`,
-      "utf8",
-    );
+    git(rootDir, "config", "--file", maliciousGlobalCfg, "diff.external", extDiffCmd);
+    git(rootDir, "config", "--file", maliciousGlobalCfg, "core.fsmonitor", fsmonitorCmd);
 
     initGitRepo(subOrigin);
     writeFileSync(join(subOrigin, ".gitattributes"), "*.txt diff=evil\n", "utf8");

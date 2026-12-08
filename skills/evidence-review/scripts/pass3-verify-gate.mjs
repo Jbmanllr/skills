@@ -14,6 +14,14 @@ import {
 } from "node:fs";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
+import {
+  flushAndExit,
+  isGitOid,
+  isSafeGitRefInput,
+  resolveCommitOid,
+  resolveMergeBaseOid,
+  resolveTreeOid,
+} from "./diff-intake-and-route.mjs";
 
 const HELP_TEXT = `Usage: pass3-verify-gate.mjs [options]
 
@@ -241,104 +249,6 @@ function runGit(repoDir, args, { allowFail = false } = {}) {
     }
     throw err;
   }
-}
-
-const GIT_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
-
-function isSafeGitRefInput(ref) {
-  return typeof ref === "string" && ref.length > 0 && !ref.startsWith("-") && !/[\s\0]/.test(ref);
-}
-
-function isGitOid(value) {
-  return typeof value === "string" && GIT_OID_RE.test(value);
-}
-
-function resolveCommitOid(repoDir, ref) {
-  if (!isSafeGitRefInput(ref)) return null;
-  const res = runGit(
-    repoDir,
-    ["rev-parse", "--verify", "--quiet", "--end-of-options", `${ref}^{commit}`],
-    { allowFail: true },
-  );
-  if (!res.ok) return null;
-  const oid = res.stdout.trim();
-  return isGitOid(oid) ? oid : null;
-}
-
-function resolveTreeOid(repoDir, commitOid) {
-  if (!isGitOid(commitOid)) return null;
-  const res = runGit(
-    repoDir,
-    ["rev-parse", "--verify", "--quiet", "--end-of-options", `${commitOid}^{tree}`],
-    { allowFail: true },
-  );
-  if (!res.ok) return null;
-  const oid = res.stdout.trim();
-  return isGitOid(oid) ? oid : null;
-}
-
-function resolveMergeBaseOid(repoDir, revA, revB) {
-  if (!isGitOid(revA) || !isGitOid(revB)) return null;
-  const res = runGit(repoDir, ["merge-base", "--end-of-options", revA, revB], { allowFail: true });
-  if (!res.ok) return null;
-  const oid = res.stdout.trim();
-  return isGitOid(oid) ? oid : null;
-}
-
-function flushStream(stream, text) {
-  return new Promise((resolveWrite) => {
-    if (!text) {
-      resolveWrite();
-      return;
-    }
-    let settled = false;
-    let writeDone = false;
-    let needsDrain = false;
-    const done = (hadError = false) => {
-      if (settled) return;
-      settled = true;
-      stream.removeListener("drain", onDrain);
-      if (!hadError) {
-        stream.removeListener("error", onError);
-      }
-      resolveWrite();
-    };
-    const onError = () => {
-      done(true);
-    };
-    const onDrain = () => {
-      if (writeDone) done(false);
-    };
-    stream.once("error", onError);
-    const ok = stream.write(text, "utf8", (err) => {
-      writeDone = true;
-      if (err) {
-        done(true);
-        return;
-      }
-      if (!needsDrain || !stream.writableNeedDrain) {
-        done(false);
-      }
-    });
-    if (settled) return;
-    if (!ok) {
-      needsDrain = true;
-      if (writeDone && !stream.writableNeedDrain) {
-        done(false);
-      } else {
-        stream.once("drain", onDrain);
-      }
-    }
-  });
-}
-
-function flushAndExit({ stdout = "", stderr = "" }, code) {
-  const exitCode = Number.isInteger(code) ? code : 1;
-  process.exitCode = exitCode;
-  return Promise.all([
-    flushStream(process.stdout, stdout),
-    flushStream(process.stderr, stderr),
-  ]);
 }
 
 function writeAtomic(filePath, content) {

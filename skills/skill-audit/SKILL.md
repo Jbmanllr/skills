@@ -58,4 +58,4 @@ When investigating a specific rule, checking false-positive traps, configuring s
 
 ## Static-Gate Boundary
 
-`skill-doctor` is a **Gate 0 static and catalog-hygiene scanner**. A 100/100 score does not prove behavioral *Skill Lift* and does not guarantee immunity to semantic router-steering injections. For behavioral multi-arm evaluation (`Absent` / `Available` / `Forced`) and offline `--network=none` Docker Gate 1 security scanning (plus planned `v0.2` Gate 3 dynamic sandboxing), hand off to a dedicated behavioral evaluation harness (such as `Jbmanllr/llm-eval`).
+`skill-doctor` is a **Gate 0 static and catalog-hygiene scanner**. A 100/100 score does not prove behavioral *Skill Lift* and does not guarantee immunity to semantic router-steering injections. For behavioral multi-arm evaluation (`Absent` / `Available` / `Forced`) and offline `--network=none` Docker Gate 1 security scanning (plus Gate 3 dynamic sandboxing), hand off to a dedicated behavioral evaluation harness (such as `Jbmanllr/llm-eval`).

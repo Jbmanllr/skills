@@ -16,6 +16,7 @@ import {
 } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
+import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage: diff-intake-and-route.mjs [options]
@@ -353,15 +354,15 @@ function runGit(repoDir, args, { allowFail = false } = {}) {
 
 const GIT_OID_RE = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/i;
 
-function isSafeGitRefInput(ref) {
+export function isSafeGitRefInput(ref) {
   return typeof ref === "string" && ref.length > 0 && !ref.startsWith("-") && !/[\s\0]/.test(ref);
 }
 
-function isGitOid(value) {
+export function isGitOid(value) {
   return typeof value === "string" && GIT_OID_RE.test(value);
 }
 
-function resolveCommitOid(repoDir, ref) {
+export function resolveCommitOid(repoDir, ref) {
   if (!isSafeGitRefInput(ref)) return null;
   const res = runGit(
     repoDir,
@@ -373,7 +374,7 @@ function resolveCommitOid(repoDir, ref) {
   return isGitOid(oid) ? oid : null;
 }
 
-function resolveTreeOid(repoDir, commitOid) {
+export function resolveTreeOid(repoDir, commitOid) {
   if (!isGitOid(commitOid)) return null;
   const res = runGit(
     repoDir,
@@ -385,7 +386,7 @@ function resolveTreeOid(repoDir, commitOid) {
   return isGitOid(oid) ? oid : null;
 }
 
-function resolveMergeBaseOid(repoDir, revA, revB) {
+export function resolveMergeBaseOid(repoDir, revA, revB) {
   if (!isGitOid(revA) || !isGitOid(revB)) return null;
   const res = runGit(repoDir, ["merge-base", "--end-of-options", revA, revB], { allowFail: true });
   if (!res.ok) return null;
@@ -406,6 +407,7 @@ function flushStream(stream, text) {
       if (settled) return;
       settled = true;
       stream.removeListener("drain", onDrain);
+      stream.removeListener("close", onClose);
       if (!hadError) {
         stream.removeListener("error", onError);
       }
@@ -414,10 +416,14 @@ function flushStream(stream, text) {
     const onError = () => {
       done(true);
     };
+    const onClose = () => {
+      done(false);
+    };
     const onDrain = () => {
       if (writeDone) done(false);
     };
     stream.once("error", onError);
+    stream.once("close", onClose);
     const ok = stream.write(text, "utf8", (err) => {
       writeDone = true;
       if (err) {
@@ -431,7 +437,7 @@ function flushStream(stream, text) {
     if (settled) return;
     if (!ok) {
       needsDrain = true;
-      if (writeDone && !stream.writableNeedDrain) {
+      if ((writeDone && !stream.writableNeedDrain) || stream.destroyed || stream.writableEnded) {
         done(false);
       } else {
         stream.once("drain", onDrain);
@@ -440,7 +446,7 @@ function flushStream(stream, text) {
   });
 }
 
-function flushAndExit({ stdout = "", stderr = "" }, code) {
+export function flushAndExit({ stdout = "", stderr = "" }, code) {
   const exitCode = Number.isInteger(code) ? code : 1;
   process.exitCode = exitCode;
   return Promise.all([
@@ -2734,8 +2740,23 @@ function main() {
   return flushAndExit({ stdout: stdoutText }, exitCode);
 }
 
-try {
-  main();
-} catch (err) {
-  flushAndExit({ stderr: `ERROR: ${err instanceof Error ? err.message : String(err)}\n` }, 1);
+function isMainModule(metaUrl, argv1) {
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1));
+  } catch {
+    try {
+      return resolve(fileURLToPath(metaUrl)) === resolve(argv1);
+    } catch {
+      return false;
+    }
+  }
+}
+
+if (isMainModule(import.meta.url, process.argv[1])) {
+  try {
+    main();
+  } catch (err) {
+    flushAndExit({ stderr: `ERROR: ${err instanceof Error ? err.message : String(err)}\n` }, 1);
+  }
 }

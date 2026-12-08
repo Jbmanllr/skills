@@ -191,6 +191,17 @@ const CPP_NON_FUNC_KEYWORDS = new Set([
 ]);
 const TEST_RUNNER_TOOL_RE =
   /\b(?:test|pytest|vitest|jest|mocha|rspec|phpunit|junit|nextest|ctest|playwright|cypress|unittest|gotestsum|ava|tap)\b/i;
+const NON_TEST_V0_KINDS = new Set([
+  "lint",
+  "typecheck",
+  "static",
+  "build",
+  "format",
+  "security",
+  "audit",
+  "sast",
+  "schema",
+]);
 
 function cleanEnv() {
   const env = { ...process.env };
@@ -542,9 +553,10 @@ function createDiskAnchorVerifier(repoDir, headSha) {
       return info;
     }
     const normalized = res.stdout.replace(/\r\n/g, "\n");
-    // Trim a single trailing newline so EOF never invents a phantom empty line
+    // Trim a single trailing newline so EOF never invents a phantom empty line,
+    // while keeping newline-only files ("\n") anchorable at line 1 (`[""]`).
     const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
-    const lines = trimmed.length === 0 ? [] : trimmed.split("\n");
+    const lines = normalized.length === 0 ? [] : trimmed.split("\n");
     const info = { ok: true, reason: null, lines, text: normalized, oid: matchedEntry.oid, mode: matchedEntry.mode };
     fileInfoCache.set(relPath, info);
     return info;
@@ -607,7 +619,8 @@ function createDiskAnchorVerifier(repoDir, headSha) {
       }
       expectedLines.push(rawExpected.replace(/\r$/, ""));
     }
-    if (!expectedLines.some((l) => l.trim().length > 0)) {
+    const blobHasNonWhitespace = blob.text.trim().length > 0;
+    if (blobHasNonWhitespace && !expectedLines.some((l) => l.trim().length > 0)) {
       return `${contextLabel}: verbatim_lines must include at least one non-empty line for ${relPath}:${startLine}-${endLine}`;
     }
 
@@ -904,7 +917,7 @@ function isCodeToNonCodeRename(oldPath, newPath) {
   );
 }
 
-function stripCommentsAndMultilineStrings(sourceText, ext) {
+function stripCommentsAndMultilineStrings(sourceText, ext, { blankSingleLineStrings = false } = {}) {
   const text = sourceText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const len = text.length;
   const out = [];
@@ -951,7 +964,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
               multiline = true;
               out.push(" \n");
             } else {
-              out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
+              out.push(multiline || blankSingleLineStrings ? "  " : `${text[i]}${text[i + 1]}`);
             }
             i += 2;
             continue;
@@ -966,7 +979,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
             i += 1;
             break;
           }
-          out.push(multiline ? " " : text[i]);
+          out.push(multiline || blankSingleLineStrings ? " " : text[i]);
           i += 1;
         }
         continue;
@@ -1050,7 +1063,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
               multiline = true;
               out.push(" \n");
             } else {
-              out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
+              out.push(multiline || blankSingleLineStrings ? "  " : `${text[i]}${text[i + 1]}`);
             }
             i += 2;
             continue;
@@ -1066,7 +1079,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
             i += 1;
             break;
           }
-          out.push(multiline ? " " : text[i]);
+          out.push(multiline || blankSingleLineStrings ? " " : text[i]);
           i += 1;
         }
         continue;
@@ -1077,12 +1090,12 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
           let j = i + 2;
           while (j < len && j < i + 14 && text[j] !== "'" && text[j] !== "\n") j += 1;
           if (j < len && text[j] === "'") {
-            out.push(text.slice(i, j + 1));
+            out.push(blankSingleLineStrings ? `'${" ".repeat(j - i - 1)}'` : text.slice(i, j + 1));
             i = j + 1;
             continue;
           }
         } else if (next && next !== "\n" && next !== "'" && text[i + 2] === "'") {
-          out.push(text.slice(i, i + 3));
+          out.push(blankSingleLineStrings ? "' '" : text.slice(i, i + 3));
           i += 3;
           continue;
         }
@@ -1138,7 +1151,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
         i += 1;
         while (i < len) {
           if (text[i] === "\\" && i + 1 < len) {
-            out.push(text[i + 1] === "\n" ? " \n" : `${text[i]}${text[i + 1]}`);
+            out.push(text[i + 1] === "\n" ? " \n" : blankSingleLineStrings ? "  " : `${text[i]}${text[i + 1]}`);
             i += 2;
             continue;
           }
@@ -1147,11 +1160,12 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
             i += 1;
             break;
           }
-          out.push(text[i]);
           if (text[i] === quote) {
+            out.push(quote);
             i += 1;
             break;
           }
+          out.push(blankSingleLineStrings ? " " : text[i]);
           i += 1;
         }
         continue;
@@ -1221,7 +1235,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
               multiline = true;
               out.push(" \n");
             } else {
-              out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
+              out.push(multiline || blankSingleLineStrings ? "  " : `${text[i]}${text[i + 1]}`);
             }
             i += 2;
             continue;
@@ -1236,7 +1250,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
             i += 1;
             break;
           }
-          out.push(multiline ? " " : text[i]);
+          out.push(multiline || blankSingleLineStrings ? " " : text[i]);
           i += 1;
         }
         continue;
@@ -1267,7 +1281,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
           markTemplatesMultiline();
           out.push(" \n");
         } else {
-          out.push(frame.multiline ? "  " : `${text[i]}${text[i + 1]}`);
+          out.push(frame.multiline || blankSingleLineStrings ? "  " : `${text[i]}${text[i + 1]}`);
         }
         i += 2;
         continue;
@@ -1294,7 +1308,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
         i += 1;
         continue;
       }
-      out.push(frame.multiline ? " " : text[i]);
+      out.push(frame.multiline || blankSingleLineStrings ? " " : text[i]);
       i += 1;
     }
   };
@@ -1342,6 +1356,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
       let j = i + 1;
       let inClass = false;
       let foundClose = false;
+      let closeSlashIdx = -1;
       while (j < len && text[j] !== "\n") {
         if (text[j] === "\\" && j + 1 < len && text[j + 1] !== "\n") {
           j += 2;
@@ -1351,6 +1366,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
         else if (text[j] === "]" && inClass) inClass = false;
         else if (text[j] === "/" && !inClass) {
           foundClose = true;
+          closeSlashIdx = j;
           j += 1;
           while (j < len && /[a-zA-Z]/.test(text[j])) j += 1;
           break;
@@ -1358,7 +1374,13 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
         j += 1;
       }
       if (foundClose) {
-        pushMaybeBlank(text.slice(i, j), isBlanked());
+        if (isBlanked()) {
+          pushMaybeBlank(text.slice(i, j), true);
+        } else if (blankSingleLineStrings) {
+          out.push(`/${" ".repeat(Math.max(0, closeSlashIdx - i - 1))}/${text.slice(closeSlashIdx + 1, j)}`);
+        } else {
+          out.push(text.slice(i, j));
+        }
         i = j;
         lastSigChar = "/";
         lastWord = "";
@@ -1378,7 +1400,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
             markTemplatesMultiline();
             out.push(" \n");
           } else {
-            out.push(multiline || baseBlank ? "  " : `${text[i]}${text[i + 1]}`);
+            out.push(multiline || baseBlank || blankSingleLineStrings ? "  " : `${text[i]}${text[i + 1]}`);
           }
           i += 2;
           continue;
@@ -1394,7 +1416,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
           i += 1;
           break;
         }
-        out.push(multiline || baseBlank ? " " : text[i]);
+        out.push(multiline || baseBlank || blankSingleLineStrings ? " " : text[i]);
         i += 1;
       }
       lastSigChar = quote;
@@ -1402,7 +1424,7 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
       continue;
     }
     if (ch === "`") {
-      // Keep single-line template literal intact (e.g. test(`name`, ...)); blank lines 2+ of multiline templates
+      // Keep outer template delimiters intact; blank lines 2+ (and interior text when blankSingleLineStrings=true)
       const frame = { braceDepth: 0, multiline: isBlanked() };
       out.push(frame.multiline ? " " : "`");
       i += 1;
@@ -1543,41 +1565,109 @@ function findBalancedBlock(text, openIdx, openCh, closeCh) {
   return -1;
 }
 
-function extractCjsObjectExportKeys(objLiteralBody, exportsSet) {
+function extractCjsObjectExportKeys(maskedBody, rawBody, exportsSet) {
   let depth = 0;
   let start = 0;
-  const parts = [];
-  for (let i = 0; i < objLiteralBody.length; i += 1) {
-    const ch = objLiteralBody[i];
+  const spans = [];
+  for (let i = 0; i < maskedBody.length; i += 1) {
+    const ch = maskedBody[i];
     if (ch === "{" || ch === "[" || ch === "(") depth += 1;
     else if (ch === "}" || ch === "]" || ch === ")") depth = Math.max(0, depth - 1);
     else if (ch === "," && depth === 0) {
-      parts.push(objLiteralBody.slice(start, i));
+      spans.push([start, i]);
       start = i + 1;
     }
   }
-  parts.push(objLiteralBody.slice(start));
+  spans.push([start, maskedBody.length]);
 
-  for (const rawPart of parts) {
-    const seg = rawPart.trim();
-    if (!seg || seg.startsWith("...")) continue;
-    const keyM =
-      /^(?:(?:async|get|set)\s+)?(?:\*\s*)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*(?::|\(|$)/.exec(seg) ??
-      /^["']([a-zA-Z_$][a-zA-Z0-9_$]*)["']\s*:/.exec(seg);
-    if (keyM) {
-      exportsSet.add(keyM[1]);
+  for (const [s, e] of spans) {
+    const maskedPart = maskedBody.slice(s, e);
+    const rawPart = rawBody.slice(s, e);
+    const leadingWs = maskedPart.length - maskedPart.trimStart().length;
+    const maskedSeg = maskedPart.trim();
+    if (!maskedSeg || maskedSeg.startsWith("...")) continue;
+    const identM = /^(?:(?:async|get|set)\s+)?(?:\*\s*)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*(?::|\(|$)/.exec(maskedSeg);
+    if (identM) {
+      exportsSet.add(identM[1]);
+      continue;
+    }
+    const quotedM = /^(["'])([^"'\n]+)\1\s*:/.exec(maskedSeg);
+    if (quotedM) {
+      const keyStart = leadingWs + 1;
+      const keyEnd = keyStart + quotedM[2].length;
+      const actualKey = rawPart.slice(keyStart, keyEnd);
+      if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(actualKey)) {
+        exportsSet.add(actualKey);
+      }
     }
   }
 }
 
-function extractCppDeclaredSymbols(stripped, tests, exportsSet) {
-  const lines = stripped.split("\n");
-  // Track brace scopes: "transparent" for extern "C" { / named namespace {; "body" for functions/classes/etc.
+const CPP_PREFIX_TOKENS_RE = /^[a-zA-Z0-9_:<>,*& \t]+$/;
+const CPP_PREFIX_FORBIDDEN_LEAD_RE = /^(?:return|delete|throw|case|new|co_return|co_await|co_yield|goto)\b/;
+
+function parseCppFunctionSymbol(decl) {
+  const parenIdx = decl.indexOf("(");
+  if (parenIdx === -1) return null;
+  const semiIdx = decl.indexOf(";");
+  if (semiIdx !== -1 && semiIdx < parenIdx) return null;
+  const eqIdx = decl.indexOf("=");
+  if (eqIdx !== -1 && eqIdx < parenIdx) return null;
+
+  const head = decl.slice(0, parenIdx).trim();
+  if (!head) return null;
+
+  // Qualified C++ constructor / destructor without return type: `Billing::Billing(...)` / `ns::Billing::~Billing()`
+  if (/^[a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_~][a-zA-Z0-9_]*)+$/.test(head)) {
+    const tailSeg = head.slice(head.lastIndexOf("::") + 2);
+    if (!CPP_NON_FUNC_KEYWORDS.has(tailSeg)) {
+      return head;
+    }
+    return null;
+  }
+
+  // Linear O(n) match for `<return-type-and-specifiers> <name-or-Class::method>(`
+  const tailM = /([a-zA-Z_][a-zA-Z0-9_]*(?:::[a-zA-Z_~][a-zA-Z0-9_]*)*)$/.exec(head);
+  if (!tailM) return null;
+  const fnName = tailM[1];
+  const lastSeg = fnName.includes("::") ? fnName.slice(fnName.lastIndexOf("::") + 2) : fnName;
+  if (CPP_NON_FUNC_KEYWORDS.has(fnName) || CPP_NON_FUNC_KEYWORDS.has(lastSeg)) return null;
+
+  const prefix = head.slice(0, tailM.index).trim();
+  if (!prefix) return null;
+  if (/\bstatic\b/.test(prefix) || CPP_PREFIX_FORBIDDEN_LEAD_RE.test(prefix)) return null;
+  if (!CPP_PREFIX_TOKENS_RE.test(prefix)) return null;
+  return fnName;
+}
+
+function parseCppExternVarSymbol(decl) {
+  if (!decl.startsWith("extern") || !decl.endsWith(";") || decl.includes("(") || decl.includes("=")) {
+    return null;
+  }
+  const restM = /^extern\s+(.+);$/.exec(decl);
+  if (!restM) return null;
+  const withoutArray = restM[1].replace(/\[[^\]]*\]\s*$/, "").trim();
+  const tailM = /([a-zA-Z_][a-zA-Z0-9_]*)$/.exec(withoutArray);
+  if (!tailM) return null;
+  const varName = tailM[1];
+  if (CPP_NON_FUNC_KEYWORDS.has(varName)) return null;
+  const prefix = withoutArray.slice(0, tailM.index).trim();
+  if (!prefix || /\bstatic\b/.test(prefix) || !CPP_PREFIX_TOKENS_RE.test(prefix)) return null;
+  return varName;
+}
+
+function extractCppDeclaredSymbols(codeMask, stripped, tests, exportsSet) {
+  const codeLines = codeMask.split("\n");
+  const rawLines = stripped.split("\n");
+  // Track brace scopes: "transparent" for extern "C" { / namespace { (K&R or Allman); "body" for functions/classes/etc.
   const scopeStack = [];
   let bodyDepth = 0;
+  let pendingTransparentBlock = false;
 
-  for (const rawLine of lines) {
-    const clean = rawLine.trim();
+  for (let lineIdx = 0; lineIdx < codeLines.length; lineIdx += 1) {
+    const codeLine = codeLines[lineIdx];
+    const rawLine = rawLines[lineIdx] ?? codeLine;
+    const clean = codeLine.trim();
     if (!clean) continue;
 
     // Extract C/C++ test declarations regardless of namespace nesting
@@ -1585,20 +1675,47 @@ function extractCppDeclaredSymbols(stripped, tests, exportsSet) {
     if (gtestM) {
       tests.add(`${gtestM[1]}.${gtestM[2]}`);
     } else {
-      const catchM = /^\s*(?:TEST_CASE|SCENARIO)\s*\(\s*"([^"]{2,120})"/.exec(clean);
-      if (catchM) tests.add(catchM[1]);
+      const catchM = /^\s*(?:TEST_CASE|SCENARIO)\s*\(\s*"([^"\n]{2,120})"/.exec(codeLine);
+      if (catchM) {
+        const endQuote = catchM.index + catchM[0].length - 1;
+        const startQuote = endQuote - catchM[1].length;
+        const actualName = rawLine.slice(startQuote, endQuote);
+        if (actualName.length >= 2) tests.add(actualName);
+      }
     }
 
-    const startsTransparentBlock =
-      /^(?:extern\s+"[^"]+"\s*\{|namespace(?:\s+[a-zA-Z_][a-zA-Z0-9_:]*)?\s*\{)/.test(clean);
+    const startsInlineTransparentBlock =
+      /^(?:extern\s+"[^"]*"\s*\{|(?:inline\s+)?namespace(?:\s+[a-zA-Z_][a-zA-Z0-9_:]*)?\s*\{)/.test(clean);
+    const isAllmanTransparentHeader =
+      bodyDepth === 0 &&
+      /^(?:extern\s+"[^"]*"|(?:inline\s+)?namespace(?:\s+[a-zA-Z_][a-zA-Z0-9_:]*)?)\s*$/.test(clean);
+
+    let consumedAllmanOpen = false;
+    if (isAllmanTransparentHeader) {
+      pendingTransparentBlock = true;
+      continue;
+    }
+    if (pendingTransparentBlock) {
+      if (clean.startsWith("{")) {
+        consumedAllmanOpen = true;
+      }
+      pendingTransparentBlock = false;
+    }
 
     if (bodyDepth === 0 && !clean.startsWith("#") && !/^static\b/.test(clean) && !gtestM) {
-      // Remove optional leading extern "C" and export visibility attributes/macros
-      const decl = clean
-        .replace(/^extern\s+"[^"]+"\s+/, "")
-        .replace(/^(?:__attribute__\s*\(\([^)]*\)\)|__declspec\s*\([^)]*\)|\[\[[^\]]*\]\])\s*/g, "")
-        .replace(/^(?:template\s*<[^>]*>\s*)?/, "")
+      // Remove optional leading extern "C" (inline or linkage spec), export attributes/macros, and template header
+      let decl = clean
+        .replace(/^extern\s+"[^"]*"\s*\{\s*/, "")
+        .replace(/^extern\s+"[^"]*"\s+/, "")
         .trim();
+      let prevDecl;
+      do {
+        prevDecl = decl;
+        decl = decl
+          .replace(/^(?:__attribute__\s*\(\([^)]*\)\)|__declspec\s*\([^)]*\)|\[\[[^\]]*\]\])\s*/, "")
+          .trim();
+      } while (decl !== prevDecl);
+      decl = decl.replace(/^(?:template\s*<[^>]*>\s*)?/, "").trim();
 
       if (decl && !/^static\b/.test(decl)) {
         const usingM = /^using\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=/.exec(decl);
@@ -1616,20 +1733,13 @@ function extractCppDeclaredSymbols(stripped, tests, exportsSet) {
             if (typedefTailM) {
               exportsSet.add(typedefTailM[1]);
             } else {
-              // Function declaration or definition: <return-type> <name>(...)
-              const fnM =
-                /^(?:(?:inline|constexpr|consteval|extern|virtual|explicit|const|volatile|unsigned|signed|long|short|struct|enum|class|typename|auto|[a-zA-Z_][a-zA-Z0-9_:<>]*)\s*[*&\s]+)+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/.exec(
-                  decl,
-                );
-              if (fnM && !CPP_NON_FUNC_KEYWORDS.has(fnM[1])) {
-                exportsSet.add(fnM[1]);
+              const fnSym = parseCppFunctionSymbol(decl);
+              if (fnSym) {
+                exportsSet.add(fnSym);
               } else {
-                const extVarM =
-                  /^extern\s+(?:(?:const|volatile|unsigned|signed|long|short|struct|enum|[a-zA-Z_][a-zA-Z0-9_:<>]*)\s*[*&\s]+)+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\[[^\]]*\])?\s*;/.exec(
-                    decl,
-                  );
-                if (extVarM && !CPP_NON_FUNC_KEYWORDS.has(extVarM[1])) {
-                  exportsSet.add(extVarM[1]);
+                const extVarSym = parseCppExternVarSymbol(decl);
+                if (extVarSym) {
+                  exportsSet.add(extVarSym);
                 }
               }
             }
@@ -1642,7 +1752,7 @@ function extractCppDeclaredSymbols(stripped, tests, exportsSet) {
     let transparentUsed = false;
     for (let idx = 0; idx < clean.length; idx += 1) {
       if (clean[idx] === "{") {
-        if (startsTransparentBlock && !transparentUsed && bodyDepth === 0) {
+        if ((startsInlineTransparentBlock || consumedAllmanOpen) && !transparentUsed && bodyDepth === 0) {
           scopeStack.push("transparent");
           transparentUsed = true;
         } else {
@@ -1668,16 +1778,20 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
   }
 
   const stripped = stripCommentsAndMultilineStrings(blobText, ext);
+  const codeMask = stripCommentsAndMultilineStrings(blobText, ext, { blankSingleLineStrings: true });
 
   if (CPP_EXTS.has(ext)) {
-    extractCppDeclaredSymbols(stripped, tests, exportsSet);
+    extractCppDeclaredSymbols(codeMask, stripped, tests, exportsSet);
     return { tests, exportsSet };
   }
 
-  const lines = stripped.split("\n");
+  const codeLines = codeMask.split("\n");
+  const rawLines = stripped.split("\n");
 
   let prevRustTestAttr = false;
-  for (const clean of lines) {
+  for (let lineIdx = 0; lineIdx < codeLines.length; lineIdx += 1) {
+    const clean = codeLines[lineIdx];
+    const rawLine = rawLines[lineIdx] ?? clean;
     if (!clean.trim()) continue;
 
     if (ext === ".rs") {
@@ -1697,7 +1811,7 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
         }
       }
       const pubM =
-        /^\s*pub(?:\s*\([^)]*\))?\s+(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]+"\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/.exec(
+        /^\s*pub(?:\s*\([^)]*\))?\s+(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]*"\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/.exec(
           clean,
         );
       if (pubM) exportsSet.add(pubM[1]);
@@ -1736,12 +1850,17 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
       continue;
     }
 
-    // JS/TS and generic files
+    // JS/TS and generic files — match syntax on codeMask (single-line strings blanked), read test name span from rawLine
     const testM =
-      /(?:^|\s)(?:test|it)(?:\.(?:only|skip|concurrent|todo))?\(\s*["'`]([^"'`]{3,120})["'`]/.exec(clean) ??
-      /(?:^|\s)(?:test|it)\.each\b[\s\S]*?\(\s*["'`]([^"'`]{3,120})["'`]/.exec(clean);
+      /(?:^|[;\s])(?:test|it)(?:\.(?:only|skip|concurrent|todo))?\(\s*(["'`])([^"'`\n]{3,120})\1/.exec(clean) ??
+      /(?:^|[;\s])(?:test|it)\.each\b[\s\S]*?\(\s*(["'`])([^"'`\n]{3,120})\1/.exec(clean);
     if (testM) {
-      tests.add(testM[1]);
+      const endQuoteIdx = testM.index + testM[0].length - 1;
+      const startQuoteIdx = endQuoteIdx - testM[2].length;
+      const actualTestName = rawLine.slice(startQuoteIdx, endQuoteIdx);
+      if (actualTestName.length >= 3) {
+        tests.add(actualTestName);
+      }
       continue;
     }
 
@@ -1755,10 +1874,10 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
     }
   }
 
-  // Whole-blob JS/TS & CommonJS multi-line export forms (safe because comments & multiline strings are stripped)
+  // Whole-blob JS/TS & CommonJS multi-line export forms matched on codeMask (immune to string-literal smuggling)
   if (JS_TS_EXTS.has(ext) || !SUPPORTED_SYMBOL_EXTS.has(ext)) {
     // 1. Named & type export lists: `export { a, type B as C }` / `export type { Foo, Bar as Baz }` (single or multiline)
-    for (const m of stripped.matchAll(/(?:^|\n)[ \t]*export[ \t]+(?:type[ \t]+)?\{([^}]+)\}/g)) {
+    for (const m of codeMask.matchAll(/(?:^|\n)[ \t]*export[ \t]+(?:type[ \t]+)?\{([^}]+)\}/g)) {
       for (const spec of m[1].split(",")) {
         const cleanedSpec = spec.trim().replace(/^type\s+/, "");
         if (!cleanedSpec) continue;
@@ -1769,40 +1888,51 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
     }
 
     // 2. Namespace re-export: `export * as ns from "..."`
-    for (const m of stripped.matchAll(/(?:^|\n)[ \t]*export[ \t]+\*[ \t]+as[ \t]+([a-zA-Z_$][a-zA-Z0-9_$]*)\b/g)) {
+    for (const m of codeMask.matchAll(/(?:^|\n)[ \t]*export[ \t]+\*[ \t]+as[ \t]+([a-zA-Z_$][a-zA-Z0-9_$]*)\b/g)) {
       exportsSet.add(m[1]);
     }
 
     // 3. Destructured exports: `export const { a, b: alias } = ...` / `export const [x, y] = ...`
-    for (const m of stripped.matchAll(/(?:^|\n)[ \t]*export[ \t]+(?:const|let|var)[ \t]+([{\[])/g)) {
+    for (const m of codeMask.matchAll(/(?:^|\n)[ \t]*export[ \t]+(?:const|let|var)[ \t]+([{\[])/g)) {
       const openIdx = m.index + m[0].length - 1;
       const openCh = m[1];
       const closeCh = openCh === "{" ? "}" : "]";
-      const closeIdx = findBalancedBlock(stripped, openIdx, openCh, closeCh);
+      const closeIdx = findBalancedBlock(codeMask, openIdx, openCh, closeCh);
       if (closeIdx !== -1) {
-        extractDestructuredJsIdentifiers(stripped.slice(openIdx, closeIdx + 1), exportsSet);
+        extractDestructuredJsIdentifiers(codeMask.slice(openIdx, closeIdx + 1), exportsSet);
       }
     }
 
     // 4. CommonJS property exports: `module.exports.foo = ...` / `exports.foo = ...`
-    for (const m of stripped.matchAll(/(?:^|[;\n])[ \t]*(?:module\.)?exports\.([a-zA-Z_$][a-zA-Z0-9_$]*)[ \t]*=/g)) {
+    for (const m of codeMask.matchAll(/(?:^|[;\n])[ \t]*(?:module\.)?exports\.([a-zA-Z_$][a-zA-Z0-9_$]*)[ \t]*=/g)) {
       exportsSet.add(m[1]);
     }
 
     // 5. CommonJS Object.defineProperty(exports / module.exports, "foo", ...)
-    for (const m of stripped.matchAll(
-      /\bObject\.defineProperty\s*\(\s*(?:module\.)?exports\s*,\s*["']([a-zA-Z_$][a-zA-Z0-9_$]*)["']/g,
+    for (const m of codeMask.matchAll(
+      /\bObject\.defineProperty\s*\(\s*(?:module\.)?exports\s*,\s*(["'])([^"'\n]+)\1/g,
     )) {
-      exportsSet.add(m[1]);
+      const symEnd = m.index + m[0].length - 1;
+      const symStart = symEnd - m[2].length;
+      const actualSym = stripped.slice(symStart, symEnd);
+      if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(actualSym)) {
+        exportsSet.add(actualSym);
+      }
     }
 
     // 6. CommonJS object / named assignment: `module.exports = { ... }` / `module.exports = function foo` / `class Foo`
-    for (const m of stripped.matchAll(/(?:^|[;\n])[ \t]*module\.exports[ \t]*=[ \t]*(\{|(?:async[ \t]+)?function\*?[ \t]+[a-zA-Z_$][a-zA-Z0-9_$]*|class[ \t]+[a-zA-Z_$][a-zA-Z0-9_$]*)/g)) {
+    for (const m of codeMask.matchAll(
+      /(?:^|[;\n])[ \t]*module\.exports[ \t]*=[ \t]*(\{|(?:async[ \t]+)?function\*?[ \t]+[a-zA-Z_$][a-zA-Z0-9_$]*|class[ \t]+[a-zA-Z_$][a-zA-Z0-9_$]*)/g,
+    )) {
       if (m[1] === "{") {
         const openIdx = m.index + m[0].length - 1;
-        const closeIdx = findBalancedBlock(stripped, openIdx, "{", "}");
+        const closeIdx = findBalancedBlock(codeMask, openIdx, "{", "}");
         if (closeIdx !== -1) {
-          extractCjsObjectExportKeys(stripped.slice(openIdx + 1, closeIdx), exportsSet);
+          extractCjsObjectExportKeys(
+            codeMask.slice(openIdx + 1, closeIdx),
+            stripped.slice(openIdx + 1, closeIdx),
+            exportsSet,
+          );
         }
       } else {
         const nameM = /(?:function\*?|class)[ \t]+([a-zA-Z_$][a-zA-Z0-9_$]*)/.exec(m[1]);
@@ -2023,8 +2153,13 @@ function parseQuarantineTarget(del) {
     const sepIdx = rawItem.indexOf("::");
     const left = rawItem.slice(0, sepIdx).trim();
     const right = rawItem.slice(sepIdx + 2).trim();
-    if (!targetFile) targetFile = left;
-    targetSym = right || null;
+    if (targetFile && left !== targetFile) {
+      // Explicit path + qualified symbol name (e.g., path: "src/native.cpp", deleted_item: "Billing::charge")
+      targetSym = rawItem;
+    } else {
+      if (!targetFile) targetFile = left;
+      targetSym = right || null;
+    }
   } else if (rawItem.includes(":") && rawItem !== delPath) {
     const sepIdx = rawItem.lastIndexOf(":");
     const left = rawItem.slice(0, sepIdx).trim();
@@ -2105,10 +2240,11 @@ function evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc, liveHeadS
       continue;
     }
 
+    const normalizedKind = typeof r.kind === "string" ? r.kind.trim().toLowerCase() : "";
+    const isExplicitStaticKind = NON_TEST_V0_KINDS.has(normalizedKind);
     const isTestRunner =
-      r.executed_tests !== undefined ||
-      r.kind === "test" ||
-      TEST_RUNNER_TOOL_RE.test(toolName);
+      normalizedKind === "test" ||
+      (!isExplicitStaticKind && (r.executed_tests !== undefined || TEST_RUNNER_TOOL_RE.test(toolName)));
     if (isTestRunner) {
       if (
         typeof r.executed_tests !== "number" ||
@@ -2117,6 +2253,12 @@ function evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc, liveHeadS
       ) {
         allOk = false;
       }
+    } else if (
+      r.executed_tests !== undefined &&
+      r.executed_tests !== null &&
+      (typeof r.executed_tests !== "number" || !Number.isInteger(r.executed_tests) || r.executed_tests < 0)
+    ) {
+      allOk = false;
     }
   }
 
@@ -3332,7 +3474,9 @@ function main() {
           const decls = extractDeclaredSymbolsFromBlob(targetFile, liveBlob.text ?? "");
           symPresent = decls.exportsSet.has(targetSym) || decls.tests.has(targetSym);
         } else {
-          const strippedText = stripCommentsAndMultilineStrings(liveBlob.text ?? "", ext);
+          const strippedText = stripCommentsAndMultilineStrings(liveBlob.text ?? "", ext, {
+            blankSingleLineStrings: true,
+          });
           const escSym = targetSym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
           symPresent = new RegExp(`\\b${escSym}\\b`).test(strippedText);
         }
@@ -3625,7 +3769,7 @@ function main() {
     requiredUnitsTotal = t1Total + seamsTotal + journeysTotal + specialistsTotal;
     requiredUnitsInspected = t1Inspected + seamsInspected + journeysInspected + specialistsInspected;
 
-    // A01 / ER-10 / P0-04: Reject closure on a non-empty codebase with 0 mandatory/inspected units or empty 0/0 ledger
+    // A01 / ER-10 / P0-04: Reject closure on a non-empty codebase with 0 mandatory/inspected units or 0 in-scope units
     if (opts.mode === "codebase" || opts.mode === "untangle") {
       if (
         inScopeUnitsCount > 0 &&
@@ -3636,14 +3780,15 @@ function main() {
           `coverage-ledger has ${inScopeUnitsCount} in-scope unit(s) but 0 mandatory/inspected units; cannot close with empty inspection`,
         );
       }
-      if (ledger.units.length === 0) {
+      if (inScopeUnitsCount === 0) {
         const liveTrackedCount = countLiveTrackedEntries(repoDir, liveTreeOid);
         if (liveTrackedCount > 0) {
           gateErrors.push(
-            `coverage-ledger has 0 units on a non-empty repository (${liveTrackedCount} tracked file(s) at HEAD^{tree}); cannot emit 0/0 PASS`,
+            `coverage-ledger has 0 in-scope units (${ledger.units.length} total) on a non-empty repository (${liveTrackedCount} tracked file(s) at HEAD^{tree}); cannot emit 0/0 PASS`,
           );
         }
-      } else if (inventory && Array.isArray(inventory.slices)) {
+      }
+      if (inventory && Array.isArray(inventory.slices)) {
         const ledgerUnitIds = new Set(ledger.units.map((u) => u.unit_id));
         for (const sl of inventory.slices) {
           if (!sl || !Array.isArray(sl.files)) continue;
@@ -3854,20 +3999,22 @@ function main() {
     } else {
       // rawIso is undefined or null
       resolvedRefuterContextIsolated = null;
-      if (needsIndependentVerifier) {
+      if (opts.mode === "untangle") {
         resolvedRefutationMode =
           typeof refuteDoc.refutation_mode === "string" && refuteDoc.refutation_mode.trim().length > 0
             ? refuteDoc.refutation_mode.trim()
             : "unspecified_isolation";
-        if (opts.mode === "untangle") {
-          gateErrors.push(
-            "untangle mode requires explicit refuter_context_isolated: true in refutation-report.json",
-          );
-        } else {
-          anchorAndVerdictErrors.push(
-            "refutation-report.json: refuter_context_isolated must be an explicit boolean (true or false) when findings, spot-audits, or deletion audits are present",
-          );
-        }
+        gateErrors.push(
+          "untangle mode requires explicit refuter_context_isolated: true in refutation-report.json",
+        );
+      } else if (needsIndependentVerifier) {
+        resolvedRefutationMode =
+          typeof refuteDoc.refutation_mode === "string" && refuteDoc.refutation_mode.trim().length > 0
+            ? refuteDoc.refutation_mode.trim()
+            : "unspecified_isolation";
+        anchorAndVerdictErrors.push(
+          "refutation-report.json: refuter_context_isolated must be an explicit boolean (true or false) when findings, spot-audits, or deletion audits are present",
+        );
       } else {
         resolvedRefutationMode =
           typeof refuteDoc.refutation_mode === "string" && refuteDoc.refutation_mode.trim().length > 0
@@ -3878,7 +4025,7 @@ function main() {
   } else {
     resolvedRefuterContextIsolated = null;
     resolvedRefutationMode = "no_candidates";
-    if (opts.mode === "untangle" && needsIndependentVerifier) {
+    if (opts.mode === "untangle") {
       gateErrors.push(
         "untangle mode requires refutation-report.json with refuter_context_isolated: true",
       );
@@ -3939,7 +4086,9 @@ function main() {
     deletionsRescued > 0 ||
     unretainedQuarantines > 0 ||
     undeclaredDeletions.length > 0 ||
-    gateErrors.some((e) => e.startsWith("deletion_preservation_audit:"));
+    gateErrors.some(
+      (e) => e.startsWith("deletion_preservation_audit:") || e.startsWith("deletion_preservation_audit["),
+    );
 
   let preservationStatus;
   let preservationPassed;
@@ -3994,7 +4143,7 @@ function main() {
         deletionsRescued === 0 &&
         unretainedQuarantines === 0 &&
         requiredUnitsInspected === requiredUnitsTotal &&
-        resolvedRefuterContextIsolated !== false &&
+        resolvedRefuterContextIsolated === true &&
         exitCode === 0
       : null;
 

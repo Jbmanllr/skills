@@ -11,6 +11,7 @@ import {
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
@@ -229,7 +230,9 @@ const LIFECYCLE_SCRIPT_KEYS = new Set([
   "preinstall",
   "install",
   "postinstall",
+  "preprepare",
   "prepare",
+  "postprepare",
   "prepack",
   "postpack",
   "prepublish",
@@ -241,6 +244,7 @@ const LIFECYCLE_SCRIPT_KEYS = new Set([
   "version",
   "postversion",
 ]);
+const PACKAGE_JSON_PATH_RE = /(?:^|\/)package\.json$/i;
 const PKG_EXEC_TOP_KEYS = [
   "scripts",
   "dependencies",
@@ -715,15 +719,47 @@ function isHiddenMdRefDestination(dest) {
   return false;
 }
 
-function computeHtmlCommentLineStates(fullFileText) {
+function computeHtmlCommentLineStates(fullFileText, sourcePath = null) {
   // Returns Map<1-based lineNo, { startsInComment: boolean, fullLineComment: boolean }>
   const states = new Map();
   if (!fullFileText || !fullFileText.includes("<!--")) return states;
   const lines = fullFileText.replace(/\r\n/g, "\n").split("\n");
+  const trackFences = isMarkdownCommentTarget(sourcePath);
   let inComment = false;
+  let openFenceChar = null;
+  let openFenceLen = 0;
+
   for (let i = 0; i < lines.length; i += 1) {
     const lineNo = i + 1;
     const raw = lines[i];
+
+    // Inside a Markdown fenced code block (opened while NOT inside an HTML comment),
+    // literal `<!--` examples must not open a multi-line HTML comment for prose below.
+    // Conversely, fences appearing inside an already-open HTML comment are ignored so
+    // an attacker cannot hide prompt injection behind a fake fence inside `<!-- ... -->`.
+    if (trackFences && !inComment) {
+      if (openFenceChar === null) {
+        const openMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(raw);
+        if (openMatch) {
+          const marker = openMatch[1];
+          const ch = marker[0];
+          const rest = raw.slice(openMatch[0].length);
+          if (!(ch === "`" && rest.includes("`"))) {
+            openFenceChar = ch;
+            openFenceLen = marker.length;
+            continue;
+          }
+        }
+      } else {
+        const closeRe = new RegExp(`^[ ]{0,3}${openFenceChar}{${openFenceLen},}[ \\t]*$`);
+        if (closeRe.test(raw)) {
+          openFenceChar = null;
+          openFenceLen = 0;
+        }
+        continue;
+      }
+    }
+
     const startsInComment = inComment;
     let cursor = 0;
     let sawVisibleOutside = false;
@@ -1201,7 +1237,7 @@ function parseAndSanitizeUnifiedDiff(rawPatch, alerts, fullFileTextProvider = nu
   function getCommentStatesForFile(filePath, fullFileText) {
     if (!filePath || !fullFileText) return null;
     if (commentStateCache.has(filePath)) return commentStateCache.get(filePath);
-    const st = computeHtmlCommentLineStates(fullFileText);
+    const st = computeHtmlCommentLineStates(fullFileText, filePath);
     commentStateCache.set(filePath, st);
     return st;
   }
@@ -1648,11 +1684,16 @@ function purgeDisposableClone(cloneDir, repoReal) {
     } catch {
       hooksStat = null;
     }
-    if (hooksStat && !hooksStat.isSymbolicLink() && hooksStat.isDirectory()) {
+    if (hooksStat?.isSymbolicLink()) {
+      // Unlink ONLY the symlink itself so attacker-controlled hooks outside the clone cannot execute
+      // and the external target is never traversed or mutated.
+      unlinkSync(hooksDir);
+      removed.push(".git/hooks");
+    } else if (hooksStat && hooksStat.isDirectory()) {
       for (const hookEntry of readdirSync(hooksDir, { withFileTypes: true })) {
         const hookPath = join(hooksDir, hookEntry.name);
         if (hookEntry.isSymbolicLink()) {
-          rmSync(hookPath, { force: true });
+          unlinkSync(hookPath);
         } else {
           rmSync(hookPath, { recursive: true, force: true });
         }
@@ -1668,7 +1709,11 @@ function purgeDisposableClone(cloneDir, repoReal) {
     } catch {
       cfgStat = null;
     }
-    if (cfgStat && !cfgStat.isSymbolicLink() && cfgStat.isFile()) {
+    if (cfgStat?.isSymbolicLink()) {
+      // Unlink ONLY the symlink itself so symlinked .git/config cannot load external directives.
+      unlinkSync(gitConfigPath);
+      removed.push(".git/config");
+    } else if (cfgStat && cfgStat.isFile()) {
       const cfgKeysRes = runGit(
         cloneReal,
         [
@@ -2174,11 +2219,7 @@ function main() {
         line: null,
         detail: `PR (${status}) modifies policy, harness, hook, or CI file; base policy pinned to --base ref and T3 escalation forced`,
       });
-    } else if (
-      relPath === "package.json" ||
-      relPath.endsWith("/package.json") ||
-      (oldPath && (oldPath === "package.json" || oldPath.endsWith("/package.json")))
-    ) {
+    } else if (PACKAGE_JSON_PATH_RE.test(relPath) || (oldPath && PACKAGE_JSON_PATH_RE.test(oldPath))) {
       const headRaw = status === "D" ? null : getHeadFileText(relPath);
       const baseShow = runGit(repoDir, ["show", `${mergeBaseSha}:${oldPath ?? relPath}`], { allowFail: true });
       const baseRaw = baseShow.ok ? baseShow.stdout : null;

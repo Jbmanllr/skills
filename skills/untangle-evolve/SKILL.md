@@ -6,6 +6,7 @@ compatibility: Bundled transition gate requires Git (SHA-1 or SHA-256) and Node.
 metadata:
   internal: "true"
   layer: "generalist"
+  suite: "software-engineering"
   version: "0.1.0"
 ---
 

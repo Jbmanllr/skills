@@ -6,6 +6,7 @@ compatibility: Language-agnostic; bundled scripts require Node.js >= 22.20.0 and
 metadata:
   internal: "true"
   layer: "generalist"
+  suite: "software-testing"
   version: "0.1.0"
 ---
 

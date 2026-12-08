@@ -6,6 +6,7 @@ compatibility: Language-agnostic; optional seam-scan script requires Node.js >= 
 metadata:
   internal: "true"
   layer: "generalist"
+  suite: "software-testing"
   version: "0.1.0"
 ---
 

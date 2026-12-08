@@ -3,6 +3,8 @@ name: author-skill
 description: "Author or refactor strictly harness- and agent-agnostic Agent Skills conforming to the Open 5-Key Core and cross-harness portability limits. Use when creating a new skill, refactoring an existing skill to remove vendor lock-in, preparing a skill for distribution, or handing off a skill for behavioral evaluation or offline Docker Gate 1 scanning."
 license: MIT
 compatibility: Requires Node.js >= 22.20.0 (runs @jbmanllr/skill-doctor CLI via npx or a local repository script)
+metadata:
+  suite: "skill-authoring"
 ---
 
 # Author a Harness-Agnostic Skill

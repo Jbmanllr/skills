@@ -3,6 +3,8 @@ name: skill-audit
 description: "Audit Agent Skills for spec compliance, harness portability, catalog budget pressure, trigger collisions, script hygiene, and static Gate 0 security using skill-doctor. Use after editing skills, before committing skill changes, when auditing an installed skill catalog, or when running a local skill triage pass."
 license: MIT
 compatibility: Requires Node.js >= 22.20.0 (runs @jbmanllr/skill-doctor CLI via npx or a local repository script)
+metadata:
+  suite: "skill-authoring"
 ---
 
 # Skill Audit (`skill-doctor`)

@@ -17,6 +17,10 @@ function toPosix(p: string): string {
 const URI_SCHEME_RE = /^[a-zA-Z][a-zA-Z0-9+.-]*:/;
 const PLACEHOLDER_PATH_RE = /[<>*{}$\u2026]|\.\.\./;
 const POSSESSIVE_CROSS_SKILL_RE = /(?:^|[\s(])(?:its|their|(?:[a-zA-Z0-9._`-]+)(?:'|\u2019)s)\s+$/i;
+const PEER_SKILL_BACKTICK_MESSAGE_SUFFIX =
+  '; for peer-skill paths, prefix each with `<peer>`\'s or "its"';
+const PEER_SKILL_BACKTICK_HINT =
+  'For peer-skill paths, prefix each backticked path with `<peer>`\'s or "its" (e.g., `peer`\'s `references/doc.md` or its `references/doc.md`).';
 const EVAL_MANIFEST_BASENAMES = new Set<string>([
   "holdout.yaml",
   "holdout.yml",
@@ -281,6 +285,7 @@ export function runStructureRulesOnSkill(
 
     if (!existsCaseSensitive(skill.skillDir, relFromSkill)) {
       const suggestion = suggestSiblingFilename(skill.skillDir, relFromSkill);
+      const isBacktick = ref.kind === "backtick-path";
       diagnostics.push(
         makeDiag("structure/broken-relative-link", {
           mode,
@@ -288,7 +293,8 @@ export function runStructureRulesOnSkill(
           filePath: skill.skillMdRelPath,
           line: ref.line,
           subject: decoded,
-          message: `Broken or case-mismatched relative path "${decoded}"${suggestion ? ` (did you mean "${suggestion}"?)` : ""}`,
+          message: `Broken or case-mismatched relative path "${decoded}"${suggestion ? ` (did you mean "${suggestion}"?)` : ""}${isBacktick ? PEER_SKILL_BACKTICK_MESSAGE_SUFFIX : ""}`,
+          ...(isBacktick ? { hint: PEER_SKILL_BACKTICK_HINT } : {}),
           llmEvalCode: [],
         }),
       );
@@ -445,6 +451,7 @@ export function runStructureRulesOnSkill(
 
         if (!existsCaseSensitive(skill.skillDir, relFromSkill)) {
           const suggestion = suggestSiblingFilename(skill.skillDir, relFromSkill);
+          const isBacktick = sref.kind === "backtick-path";
           diagnostics.push(
             makeDiag("structure/broken-relative-link", {
               mode,
@@ -452,7 +459,8 @@ export function runStructureRulesOnSkill(
               filePath: currFilePath,
               line: sref.line,
               subject: dec,
-              message: `Broken or case-mismatched relative path "${dec}" inside "${curr.relPath}"${suggestion ? ` (did you mean "${suggestion}"?)` : ""}`,
+              message: `Broken or case-mismatched relative path "${dec}" inside "${curr.relPath}"${suggestion ? ` (did you mean "${suggestion}"?)` : ""}${isBacktick ? PEER_SKILL_BACKTICK_MESSAGE_SUFFIX : ""}`,
+              ...(isBacktick ? { hint: PEER_SKILL_BACKTICK_HINT } : {}),
               llmEvalCode: [],
             }),
           );

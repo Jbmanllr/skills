@@ -386,3 +386,76 @@ test("structure/hygiene-and-placeholders: reports multiple home paths per line, 
     assert.equal(homeDiag?.autofix, "never", "non-autofixable hardcoded-home findings should report autofix: never");
   });
 });
+
+test("structure/broken-relative-link: includes peer-skill prefix guidance on backtick-path diagnostics in SKILL.md and references/, but not on Markdown links", () => {
+  withTempRepo((dir) => {
+    const sDir = writeSkill(
+      dir,
+      "peer-hint-check",
+      [
+        "---",
+        "name: peer-hint-check",
+        'description: "Verify peer-skill prefix guidance on broken backtick paths. Use when checking link hints."',
+        "---",
+        "",
+        "Read [guide](references/guide.md).",
+        "Conjoined peer paths: see `peer-skill`'s `references/a.md` and `references/b.md`.",
+        "Broken markdown link: [broken-md](references/missing-md.md).",
+        "",
+      ].join("\n"),
+    );
+    mkdirSync(join(sDir, "references"), { recursive: true });
+    writeFileSync(
+      join(sDir, "references", "guide.md"),
+      [
+        "# Guide",
+        "",
+        "Conjoined peer paths in reference: see `peer-skill`'s `references/a.md` and `scripts/run.mjs`.",
+        "Broken markdown link in reference: [broken-sub](missing-sub.md).",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+
+    const result = runDoctor({ rootDir: dir, mode: "repo" });
+    const linkFindings = result.diagnostics.filter((d) => d.ruleId === "structure/broken-relative-link");
+
+    // Possessively prefixed first peer path stays quiet in both SKILL.md and references/guide.md.
+    assert.equal(
+      linkFindings.filter((d) => d.subject === "references/a.md").length,
+      0,
+      "possessively prefixed peer path must stay quiet",
+    );
+
+    // 1. Unprefixed second backtick path in SKILL.md gets actionable message + hint.
+    const skillBacktick = linkFindings.find(
+      (d) => d.filePath.endsWith("SKILL.md") && d.subject === "references/b.md",
+    );
+    assert.ok(skillBacktick, "unprefixed second backtick path in SKILL.md must be flagged");
+    assert.match(skillBacktick.message, /`<peer>`'s or "its"/);
+    assert.match(skillBacktick.hint ?? "", /`<peer>`'s or "its"/);
+
+    // 2. Unprefixed second backtick path in references/guide.md gets actionable message + hint.
+    const refBacktick = linkFindings.find(
+      (d) => d.filePath.endsWith("references/guide.md") && d.subject === "scripts/run.mjs",
+    );
+    assert.ok(refBacktick, "unprefixed second backtick path in references/guide.md must be flagged");
+    assert.match(refBacktick.message, /`<peer>`'s or "its"/);
+    assert.match(refBacktick.hint ?? "", /`<peer>`'s or "its"/);
+
+    // 3. Standard Markdown links must NOT include peer-skill backtick guidance.
+    const skillMdLink = linkFindings.find(
+      (d) => d.filePath.endsWith("SKILL.md") && d.subject === "references/missing-md.md",
+    );
+    assert.ok(skillMdLink, "broken Markdown link in SKILL.md must be flagged");
+    assert.doesNotMatch(skillMdLink.message, /peer-skill/i);
+    assert.doesNotMatch(skillMdLink.hint ?? "", /peer-skill/i);
+
+    const refMdLink = linkFindings.find(
+      (d) => d.filePath.endsWith("references/guide.md") && d.subject === "missing-sub.md",
+    );
+    assert.ok(refMdLink, "broken Markdown link in references/guide.md must be flagged");
+    assert.doesNotMatch(refMdLink.message, /peer-skill/i);
+    assert.doesNotMatch(refMdLink.hint ?? "", /peer-skill/i);
+  });
+});

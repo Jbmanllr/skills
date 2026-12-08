@@ -95,7 +95,7 @@ Optional `skills.sh.json` at the repository root controls visual grouping and ex
 
 ## Validation & Rule Contributions
 
-Run before committing or opening a pull request:
+Run `npm run check:fast` (~0.6 s) during inner-loop edits for full `skill-doctor` lint, `docs/RULES.md` / `README.md` / cross-skill xref contract checks, and strict TypeScript typechecking. Before committing or opening a pull request, run:
 
 ```bash
 npm run validate
@@ -106,3 +106,8 @@ npm run docs:check
 ```
 
 To add or refine a `skill-doctor` rule, read [docs/HOW-TO-WRITE-A-RULE.md](docs/HOW-TO-WRITE-A-RULE.md) and inspect [docs/RULES.md](docs/RULES.md).
+
+### Script & Test Review Judgement Calls (Non-Mechanical)
+
+- **Bundled & repo Node 22 scripts (`skills/*/scripts/*.mjs`, `scripts/`):** Fail closed on malformed or untrusted inputs with explicit non-zero exit codes; keep `stdout` strictly machine-readable and send diagnostics to `stderr`; guard `isMainModule` with `realpathSync` and normalize `realpathSync.native` (stripping `\\?\` / normalizing Windows drive case) whenever paths are compared against `git` output; bound dynamic regex inputs before `RegExp` compilation; pin git-review policy files from trusted `origin/<base>` tip (never PR `HEAD` or stale `merge-base`).
+- **Cross-OS public-seam tests (`scripts/tests/`, `tools/skill-doctor/tests/`):** Exercise public CLI/engine seams against real temporary directories and git repos (never mock internal helpers); preserve Linux/macOS/Windows parity (case sensitivity, path separators, CRLF); split multi-minute git-repo suites so `scripts/run-tests.mjs` LPT scheduling stays well inside Windows CI timeout headroom.

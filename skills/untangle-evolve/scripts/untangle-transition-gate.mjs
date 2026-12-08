@@ -417,7 +417,17 @@ function classifyAlterTableAction(action) {
     return "destructive";
   }
   if (/^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!CONSTRAINT\b)/i.test(action)) {
-    if (/\bNOT\s+NULL\b/i.test(action) && !/\bDEFAULT\b/i.test(action)) {
+    const colRest = action.replace(
+      /^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"[^"]*"|`[^`]*`|\[[^\]]*\]|\S+)\s*/i,
+      "",
+    );
+    if (/\bNOT\s+NULL\b/i.test(colRest) && !/\bDEFAULT\b/i.test(colRest)) {
+      return "destructive";
+    }
+    if (/\b(?:UNIQUE|PRIMARY\s+KEY|EXCLUDE)\b/i.test(colRest)) {
+      return "destructive";
+    }
+    if (/\b(?:CHECK|REFERENCES)\b/i.test(colRest) && !/\bNOT\s+VALID\b/i.test(colRest)) {
       return "destructive";
     }
     return "safe_additive";
@@ -1084,19 +1094,35 @@ function findUnsafeRegexReason(body, flags) {
           trailingUnboundedSets: [],
         };
       }
+      const altInfo = inspectAlternationAmbiguity(inner.branches);
+      if (altInfo.multiNullable) {
+        fail("unsafe redundant nullable alternation may cause catastrophic backtracking (ReDoS)");
+      }
+      const groupLeading = [...inner.leadingUnboundedSets];
+      const groupTrailing = [...inner.trailingUnboundedSets];
+      if (altInfo.ambiguous) {
+        const choiceEntry = {
+          set: inner.firstSet,
+          weight: inner.branches.length,
+          isHigh: false,
+        };
+        addChainEntry(groupLeading, choiceEntry);
+        addChainEntry(groupTrailing, choiceEntry);
+      }
       return {
         isAnchor: false,
         isSimpleCharSet: false,
         isBackref: false,
         nullable: inner.nullable,
         firstSet: inner.firstSet,
-        hasVariableQuantifier: inner.hasVariableQuantifier,
+        hasVariableQuantifier: inner.hasVariableQuantifier || altInfo.ambiguous,
         hasUnboundedQuantifier: inner.hasUnboundedQuantifier,
         hasBackref: inner.hasBackref,
         isAlternation: inner.branches.length > 1,
         branches: inner.branches,
-        leadingUnboundedSets: inner.leadingUnboundedSets,
-        trailingUnboundedSets: inner.trailingUnboundedSets,
+        leadingUnboundedSets: groupLeading,
+        trailingUnboundedSets: groupTrailing,
+        ambiguousAltProduct: inner.ambiguousAltProduct * (altInfo.ambiguous ? inner.branches.length : 1),
       };
     }
 
@@ -1239,7 +1265,25 @@ function findUnsafeRegexReason(body, flags) {
   }
 
 const MAX_VARIABLE_CHAIN_PRODUCT = 64;
+const MAX_AMBIGUOUS_ALT_PRODUCT = 1024;
 const MAX_CARRIED_CHAIN_BUCKETS = 32;
+
+function inspectAlternationAmbiguity(branches) {
+  if (branches.length <= 1) return { ambiguous: false, multiNullable: false };
+  let nullableCount = 0;
+  let ambiguous = false;
+  for (let i = 0; i < branches.length; i += 1) {
+    if (branches[i].nullable) nullableCount += 1;
+    for (let j = i + 1; j < branches.length; j += 1) {
+      const a = branches[i];
+      const b = branches[j];
+      if (a.nullable || b.nullable || charSetsOverlap(a.firstSet, b.firstSet)) {
+        ambiguous = true;
+      }
+    }
+  }
+  return { ambiguous, multiNullable: nullableCount >= 2 };
+}
 
 function charSetsEqual(a, b) {
   for (let i = 0; i < 129; i += 1) {
@@ -1284,6 +1328,41 @@ function parseBranch(stopAtCloseParen) {
     let hasBackref = false;
     let carriedVarChains = [];
     const leadingVarChains = [];
+    let ambiguousAltProduct = 1;
+
+    function propagateNonVariableChains(atom, itemNullable, incomingOverlapBoost, incomingOverlapHigh) {
+      if (nullable && atom.leadingUnboundedSets.length > 0) {
+        for (const lead of atom.leadingUnboundedSets) {
+          addChainEntry(leadingVarChains, lead);
+        }
+      }
+      const prevChainsBeforeAtom = carriedVarChains;
+      if (!itemNullable && atom.isSimpleCharSet) {
+        carriedVarChains = carriedVarChains.filter((prev) =>
+          charSetsOverlap(prev.set, atom.firstSet),
+        );
+      }
+      for (const trail of atom.trailingUnboundedSets) {
+        let boostedWeight = trail.weight;
+        let boostedHigh = trail.isHigh;
+        for (const prev of prevChainsBeforeAtom) {
+          if (charSetsOverlap(prev.set, trail.set)) {
+            const prod = prev.weight * trail.weight;
+            if (prod > boostedWeight) boostedWeight = prod;
+            if (prev.isHigh) boostedHigh = true;
+          }
+        }
+        if (incomingOverlapBoost > 1 && trail.weight * incomingOverlapBoost > boostedWeight) {
+          boostedWeight = trail.weight * incomingOverlapBoost;
+          if (incomingOverlapHigh) boostedHigh = true;
+        }
+        addChainEntry(carriedVarChains, {
+          set: trail.set,
+          weight: boostedWeight,
+          isHigh: boostedHigh,
+        });
+      }
+    }
 
     while (pos < body.length) {
       const ch = body[pos];
@@ -1295,6 +1374,23 @@ function parseBranch(stopAtCloseParen) {
       let itemNullable = atom.nullable;
       let itemVariable = atom.hasVariableQuantifier;
       let itemUnbounded = atom.hasUnboundedQuantifier;
+
+      if (!atom.isAnchor && (!q || q.max > 0)) {
+        let atomAltProduct = atom.ambiguousAltProduct ?? 1;
+        if (
+          atomAltProduct === 1 &&
+          atom.isAlternation &&
+          carriedVarChains.some((prev) => charSetsOverlap(prev.set, atom.firstSet))
+        ) {
+          atomAltProduct = 2;
+        }
+        if (atomAltProduct > 1) {
+          ambiguousAltProduct *= atomAltProduct;
+          if (ambiguousAltProduct > MAX_AMBIGUOUS_ALT_PRODUCT) {
+            fail("unsafe chained ambiguous alternation exceeds backtracking safety budget (ReDoS)");
+          }
+        }
+      }
 
       // Check incoming group's leading variable chains against carried chains from earlier in this branch
       let incomingOverlapBoost = 1;
@@ -1371,43 +1467,11 @@ function parseBranch(stopAtCloseParen) {
             weight: maxCombinedWeight,
             isHigh: combinedHigh,
           });
-        } else if (!itemNullable && atom.isSimpleCharSet) {
-          carriedVarChains = carriedVarChains.filter((prev) =>
-            charSetsOverlap(prev.set, atom.firstSet),
-          );
+        } else {
+          propagateNonVariableChains(atom, itemNullable, incomingOverlapBoost, incomingOverlapHigh);
         }
       } else if (!atom.isAnchor) {
-        if (nullable && atom.leadingUnboundedSets.length > 0) {
-          for (const lead of atom.leadingUnboundedSets) {
-            addChainEntry(leadingVarChains, lead);
-          }
-        }
-        const prevChainsBeforeAtom = carriedVarChains;
-        if (!itemNullable && atom.isSimpleCharSet) {
-          carriedVarChains = carriedVarChains.filter((prev) =>
-            charSetsOverlap(prev.set, atom.firstSet),
-          );
-        }
-        for (const trail of atom.trailingUnboundedSets) {
-          let boostedWeight = trail.weight;
-          let boostedHigh = trail.isHigh;
-          for (const prev of prevChainsBeforeAtom) {
-            if (charSetsOverlap(prev.set, trail.set)) {
-              const prod = prev.weight * trail.weight;
-              if (prod > boostedWeight) boostedWeight = prod;
-              if (prev.isHigh) boostedHigh = true;
-            }
-          }
-          if (incomingOverlapBoost > 1 && trail.weight * incomingOverlapBoost > boostedWeight) {
-            boostedWeight = trail.weight * incomingOverlapBoost;
-            if (incomingOverlapHigh) boostedHigh = true;
-          }
-          addChainEntry(carriedVarChains, {
-            set: trail.set,
-            weight: boostedWeight,
-            isHigh: boostedHigh,
-          });
-        }
+        propagateNonVariableChains(atom, itemNullable, incomingOverlapBoost, incomingOverlapHigh);
       }
 
       if (nullable && !atom.isAnchor) {
@@ -1429,6 +1493,7 @@ function parseBranch(stopAtCloseParen) {
       hasBackref,
       leadingUnboundedSets: leadingVarChains,
       trailingUnboundedSets: carriedVarChains,
+      ambiguousAltProduct,
     };
   }
 
@@ -1443,6 +1508,7 @@ function parseBranch(stopAtCloseParen) {
     let hasVariableQuantifier = false;
     let hasUnboundedQuantifier = false;
     let hasBackref = false;
+    let ambiguousAltProduct = 1;
     const leadingUnboundedSets = [];
     const trailingUnboundedSets = [];
     for (const br of branches) {
@@ -1451,6 +1517,9 @@ function parseBranch(stopAtCloseParen) {
       if (br.hasVariableQuantifier) hasVariableQuantifier = true;
       if (br.hasUnboundedQuantifier) hasUnboundedQuantifier = true;
       if (br.hasBackref) hasBackref = true;
+      if (br.ambiguousAltProduct > ambiguousAltProduct) {
+        ambiguousAltProduct = br.ambiguousAltProduct;
+      }
       leadingUnboundedSets.push(...br.leadingUnboundedSets);
       trailingUnboundedSets.push(...br.trailingUnboundedSets);
     }
@@ -1463,6 +1532,7 @@ function parseBranch(stopAtCloseParen) {
       hasBackref,
       leadingUnboundedSets,
       trailingUnboundedSets,
+      ambiguousAltProduct,
     };
   }
 

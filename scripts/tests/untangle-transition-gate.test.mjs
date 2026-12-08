@@ -4429,6 +4429,22 @@ test("untangle-transition-gate (AV-01): catches multi-action PostgreSQL ALTER TA
         name: "second-clause-constraint-without-not-valid",
         sql: "ALTER TABLE users ADD CONSTRAINT c1 CHECK (a > 0) NOT VALID, ADD CONSTRAINT c2 CHECK (b > 0);\n",
       },
+      {
+        name: "inline-column-unique",
+        sql: "ALTER TABLE users ADD COLUMN a int DEFAULT 1 UNIQUE;\n",
+      },
+      {
+        name: "inline-column-primary-key",
+        sql: "ALTER TABLE users ADD COLUMN id int PRIMARY KEY;\n",
+      },
+      {
+        name: "inline-column-check-without-not-valid",
+        sql: "ALTER TABLE users ADD COLUMN age int CHECK (age > 0);\n",
+      },
+      {
+        name: "inline-column-references-without-not-valid",
+        sql: "ALTER TABLE users ADD COLUMN org_id int REFERENCES orgs(id);\n",
+      },
     ];
 
     for (const c of destructiveCases) {
@@ -4462,11 +4478,11 @@ test("untangle-transition-gate (AV-01): catches multi-action PostgreSQL ALTER TA
       );
     }
 
-    // Positive control: safe multi-action additive ALTER TABLE (including nested commas in numeric(10, 2) and IN (1, 2)) passes (exit 0)
+    // Positive control: safe multi-action additive ALTER TABLE (including nested commas in numeric(10, 2) and IN (1, 2), quoted keyword column name, and NOT VALID inline CHECK) passes (exit 0)
     git(repoDir, ["checkout", "-b", "av01-safe-multi", baselineSha]);
     writeTree(repoDir, {
       "migrations/011_safe_multi.sql":
-        "ALTER TABLE users ADD COLUMN a numeric(10, 2) DEFAULT 0, ADD COLUMN b text, ADD CONSTRAINT c1 CHECK (a IN (1, 2, 3)) NOT VALID;\n",
+        'ALTER TABLE users ADD COLUMN a numeric(10, 2) DEFAULT 0, ADD COLUMN "unique" text, ADD COLUMN age int CHECK (age > 0) NOT VALID, ADD CONSTRAINT c1 CHECK (a IN (1, 2, 3)) NOT VALID;\n',
     });
     git(repoDir, ["add", "-A"]);
     git(repoDir, ["commit", "-m", "feat: safe multi-action expand"], "2026-12-07T16:10:00Z");
@@ -4498,10 +4514,21 @@ test("untangle-transition-gate (AV-02): rejects chained small variable-quantifie
     const repoDir = join(dir, "repo");
     const shas = initUntangleRepo(repoDir);
 
+    const crossAlphabetPairs = [
+      "a0b", "c1d", "e2f", "g3h", "i4j", "k5l", "m6n", "o7p",
+      "q8r", "s9t", "uAv", "wBx", "yCz", "ADe", "BFg", "CHi",
+      "DJk", "ELm", "FNo", "GPq", "HRs", "ITu", "JVw", "KXy",
+    ];
+    const crossAlphabetInput = crossAlphabetPairs.join("");
+    const crossAlphabetPattern = `/${crossAlphabetPairs
+      .map(([x, k, y]) => `(${x}${k}|${x})(${k}${y}|${y})`)
+      .join("")}!/`;
+
     writeTree(repoDir, {
       "src/billing/chain.js": [
         `export const chain = "${"a".repeat(200)}?";`,
-        `export const ver = "v12.34 2026-12-08";`,
+        `export const cross = "${crossAlphabetInput}?";`,
+        `export const ver = "v12.34 2026-12-08 fooqux a1-b2";`,
       ].join("\n") + "\n",
     });
     git(repoDir, ["add", "-A"]);
@@ -4515,6 +4542,11 @@ test("untangle-transition-gate (AV-02): rejects chained small variable-quantifie
       "/(?:a{0,7})(?:a{0,7})(?:a{0,7})!/",
       "/a?a?a?a?a?a?a?!/",
       "/a{0,7}b{0,7}a{0,7}b{0,7}a{0,7}!/",
+      `/${"(a|aa)".repeat(28)}!/`,
+      `/${"(?:a|)".repeat(28)}!/`,
+      `/${"(a|aa){1}".repeat(28)}!/`,
+      "/(?:|)/",
+      crossAlphabetPattern,
     ];
     for (const pat of badChains) {
       const start = Date.now();
@@ -4540,8 +4572,13 @@ test("untangle-transition-gate (AV-02): rejects chained small variable-quantifie
       assert.match(res.stderr, /backtrack|ReDoS|unsafe/i);
     }
 
-    // Safe bounded patterns still execute cleanly and match (exit 14)
-    for (const safePat of ["/\\d{4}-\\d{2}-\\d{2}/", "/v[0-9]{1,2}\\.[0-9]{1,2}/"]) {
+    // Safe bounded & disjoint alternation patterns still execute cleanly and match (exit 14)
+    for (const safePat of [
+      "/\\d{4}-\\d{2}-\\d{2}/",
+      "/v[0-9]{1,2}\\.[0-9]{1,2}/",
+      "/(foo|bar)(baz|qux)/",
+      "/(a1|a2)-(b1|b2)/",
+    ]) {
       const res = runGate([
         "--ledger",
         lp,

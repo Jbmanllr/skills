@@ -377,37 +377,89 @@ function extractCreateTableColumns(stmt) {
   return { tableName, cols };
 }
 
-function classifySqlStatementForExpand(stmt) {
-  if (/^DROP\b/i.test(stmt)) return "destructive";
-  if (/^TRUNCATE\s+(?:TABLE\s+)?[A-Za-z_"`[]/i.test(stmt)) return "destructive";
-  if (/^RENAME\b/i.test(stmt)) return "destructive";
-  if (/^ALTER\b.*\bDROP\s+(?:COLUMN|CONSTRAINT|TYPE|ATTRIBUTE|VALUE)\b/i.test(stmt)) {
-    return "destructive";
+function splitTopLevelCommas(str) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === "(") depth += 1;
+    else if (str[i] === ")") depth = Math.max(0, depth - 1);
+    else if (str[i] === "," && depth === 0) {
+      const piece = str.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
   }
-  if (/^ALTER\b.*\bRENAME\b/i.test(stmt)) return "destructive";
+  const tail = str.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function classifyAlterTableAction(action) {
+  // Destructive or narrowing actions (evaluated strictly per action clause)
+  if (/^DROP\b/i.test(action)) return "destructive";
+  if (/^RENAME\b/i.test(action)) return "destructive";
+  if (/^(?:MODIFY|CHANGE)\b/i.test(action)) return "destructive";
   if (
-    /^ALTER\s+TABLE\b.*\b(?:SET\s+NOT\s+NULL|(?:SET\s+DATA\s+)?TYPE\b|MODIFY\s+(?:COLUMN\s+)?|CHANGE\s+(?:COLUMN\s+)?)/i.test(
-      stmt,
+    /^ALTER\s+(?:COLUMN\s+)?\S+\s+(?:(?:SET\s+DATA\s+)?TYPE\b|SET\s+NOT\s+NULL\b|DROP\s+IDENTITY\b|DROP\s+EXPRESSION\b)/i.test(
+      action,
     )
   ) {
     return "destructive";
   }
-  if (
-    /^ALTER\s+TABLE\b.*\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!CONSTRAINT\b)[^,;]*\bNOT\s+NULL\b/i.test(
-      stmt,
-    ) &&
-    !/\bDEFAULT\b/i.test(stmt)
-  ) {
+  if (/^ADD\s+(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|FOREIGN\s+KEY|UNIQUE|PRIMARY\s+KEY|EXCLUDE)\b/i.test(action)) {
+    if (
+      /^ADD\s+(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|FOREIGN\s+KEY)\b/i.test(action) &&
+      /\bNOT\s+VALID\b/i.test(action)
+    ) {
+      return "safe_additive";
+    }
     return "destructive";
   }
+  if (/^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!CONSTRAINT\b)/i.test(action)) {
+    if (/\bNOT\s+NULL\b/i.test(action) && !/\bDEFAULT\b/i.test(action)) {
+      return "destructive";
+    }
+    return "safe_additive";
+  }
+
+  // Safe additive or constraint-relaxing actions
+  if (/^VALIDATE\s+CONSTRAINT\b/i.test(action)) return "safe_additive";
   if (
-    /^ALTER\s+TABLE\b.*\bADD\s+(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|FOREIGN\s+KEY|UNIQUE|PRIMARY\s+KEY)\b/i.test(
-      stmt,
-    ) &&
-    !/\bNOT\s+VALID\b/i.test(stmt)
+    /^ALTER\s+(?:COLUMN\s+)?\S+\s+(?:DROP\s+NOT\s+NULL|SET\s+DEFAULT|DROP\s+DEFAULT)\b/i.test(action)
   ) {
+    return "safe_additive";
+  }
+  if (/^ENABLE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(action)) return "safe_additive";
+
+  return "unclassifiable";
+}
+
+function classifySqlStatementForExpand(stmt) {
+  if (/^DROP\b/i.test(stmt)) return "destructive";
+  if (/^TRUNCATE\s+(?:TABLE\s+)?[A-Za-z_"`[]/i.test(stmt)) return "destructive";
+  if (/^RENAME\b/i.test(stmt)) return "destructive";
+
+  const alterTableMatch =
+    /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:[A-Za-z0-9_."`[\]]+(?:\s*\*)?)\s+(.+)$/i.exec(
+      stmt,
+    );
+  if (alterTableMatch) {
+    const actions = splitTopLevelCommas(alterTableMatch[1]);
+    if (actions.length === 0) return "unclassifiable";
+    let sawUnclassifiable = false;
+    for (const action of actions) {
+      const cls = classifyAlterTableAction(action);
+      if (cls === "destructive") return "destructive";
+      if (cls === "unclassifiable") sawUnclassifiable = true;
+    }
+    return sawUnclassifiable ? "unclassifiable" : "safe_additive";
+  }
+
+  if (/^ALTER\b.*\bDROP\s+(?:COLUMN|CONSTRAINT|TYPE|ATTRIBUTE|VALUE)\b/i.test(stmt)) {
     return "destructive";
   }
+  if (/^ALTER\b.*\bRENAME\b/i.test(stmt)) return "destructive";
 
   if (SQL_DYNAMIC_OR_PROCEDURAL_RE.test(stmt)) {
     return "unclassifiable";
@@ -426,26 +478,7 @@ function classifySqlStatementForExpand(stmt) {
   ) {
     return "safe_additive";
   }
-  if (/^ALTER\s+TABLE\b.*\bADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?/i.test(stmt)) {
-    return "safe_additive";
-  }
-  if (/^ALTER\s+TABLE\b.*\bADD\s+CONSTRAINT\b.*\bNOT\s+VALID\b/i.test(stmt)) {
-    return "safe_additive";
-  }
-  if (/^ALTER\s+TABLE\b.*\bVALIDATE\s+CONSTRAINT\b/i.test(stmt)) {
-    return "safe_additive";
-  }
-  if (
-    /^ALTER\s+TABLE\b.*\bALTER\s+(?:COLUMN\s+)?\S+\s+(?:DROP\s+NOT\s+NULL|SET\s+DEFAULT|DROP\s+DEFAULT)\b/i.test(
-      stmt,
-    )
-  ) {
-    return "safe_additive";
-  }
   if (/^ALTER\s+TYPE\b.*\bADD\s+VALUE\b/i.test(stmt)) {
-    return "safe_additive";
-  }
-  if (/^ALTER\s+TABLE\b.*\bENABLE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(stmt)) {
     return "safe_additive";
   }
   return "unclassifiable";
@@ -1205,14 +1238,52 @@ function findUnsafeRegexReason(body, flags) {
     };
   }
 
-  function parseBranch(stopAtCloseParen) {
+const MAX_VARIABLE_CHAIN_PRODUCT = 64;
+const MAX_CARRIED_CHAIN_BUCKETS = 32;
+
+function charSetsEqual(a, b) {
+  for (let i = 0; i < 129; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function addChainEntry(list, entry) {
+  for (let i = 0; i < list.length; i += 1) {
+    if (charSetsEqual(list[i].set, entry.set)) {
+      list[i] = {
+        set: list[i].set,
+        weight: Math.max(list[i].weight, entry.weight),
+        isHigh: list[i].isHigh || entry.isHigh,
+      };
+      return;
+    }
+  }
+  if (list.length >= MAX_CARRIED_CHAIN_BUCKETS) {
+    const mergedSet = makeCharSet();
+    let maxWeight = entry.weight;
+    let anyHigh = entry.isHigh;
+    unionCharSets(mergedSet, entry.set);
+    for (const item of list) {
+      unionCharSets(mergedSet, item.set);
+      if (item.weight > maxWeight) maxWeight = item.weight;
+      if (item.isHigh) anyHigh = true;
+    }
+    list.length = 0;
+    list.push({ set: mergedSet, weight: maxWeight, isHigh: anyHigh });
+    return;
+  }
+  list.push(entry);
+}
+
+function parseBranch(stopAtCloseParen) {
     let nullable = true;
     const firstSet = makeCharSet();
     let hasVariableQuantifier = false;
     let hasUnboundedQuantifier = false;
     let hasBackref = false;
-    let carriedUnboundedSets = [];
-    const leadingUnboundedSets = [];
+    let carriedVarChains = [];
+    const leadingVarChains = [];
 
     while (pos < body.length) {
       const ch = body[pos];
@@ -1225,11 +1296,19 @@ function findUnsafeRegexReason(body, flags) {
       let itemVariable = atom.hasVariableQuantifier;
       let itemUnbounded = atom.hasUnboundedQuantifier;
 
-      // Check incoming group's leading unbounded sets against carried sets from earlier in this branch
-      for (const leadSet of atom.leadingUnboundedSets) {
-        for (const prevSet of carriedUnboundedSets) {
-          if (charSetsOverlap(prevSet, leadSet)) {
-            fail("unsafe overlapping polynomial quantifier chain may cause backtracking (ReDoS)");
+      // Check incoming group's leading variable chains against carried chains from earlier in this branch
+      let incomingOverlapBoost = 1;
+      let incomingOverlapHigh = false;
+      for (const lead of atom.leadingUnboundedSets) {
+        for (const prev of carriedVarChains) {
+          if (charSetsOverlap(prev.set, lead.set)) {
+            if (prev.isHigh && lead.isHigh) {
+              fail("unsafe overlapping polynomial quantifier chain may cause backtracking (ReDoS)");
+            } else if (prev.weight * lead.weight > MAX_VARIABLE_CHAIN_PRODUCT) {
+              fail("unsafe overlapping variable quantifier chain exceeds backtracking safety budget (ReDoS)");
+            }
+            if (prev.weight > incomingOverlapBoost) incomingOverlapBoost = prev.weight;
+            if (prev.isHigh) incomingOverlapHigh = true;
           }
         }
       }
@@ -1264,35 +1343,70 @@ function findUnsafeRegexReason(body, flags) {
             }
           }
         }
-        if (qHighRepeat) {
-          for (const prevSet of carriedUnboundedSets) {
-            if (charSetsOverlap(prevSet, atom.firstSet)) {
-              fail("unsafe overlapping polynomial quantifier chain may cause backtracking (ReDoS)");
+        if (qVariable) {
+          const weight = qUnbounded ? Infinity : q.max - q.min + 1;
+          let maxCombinedWeight = weight;
+          let combinedHigh = qHighRepeat;
+          for (const prev of carriedVarChains) {
+            if (charSetsOverlap(prev.set, atom.firstSet)) {
+              if (prev.isHigh && qHighRepeat) {
+                fail("unsafe overlapping polynomial quantifier chain may cause backtracking (ReDoS)");
+              }
+              const prod = prev.weight * weight;
+              if (prod > MAX_VARIABLE_CHAIN_PRODUCT) {
+                fail("unsafe overlapping variable quantifier chain exceeds backtracking safety budget (ReDoS)");
+              }
+              if (prod > maxCombinedWeight) maxCombinedWeight = prod;
+              if (prev.isHigh) combinedHigh = true;
             }
           }
           if (nullable) {
-            leadingUnboundedSets.push(atom.firstSet);
+            addChainEntry(leadingVarChains, { set: atom.firstSet, weight, isHigh: qHighRepeat });
           }
-          carriedUnboundedSets = carriedUnboundedSets.filter(
-            (prevSet) => itemNullable || !atom.isSimpleCharSet || charSetsOverlap(prevSet, atom.firstSet),
+          carriedVarChains = carriedVarChains.filter(
+            (prev) => itemNullable || !atom.isSimpleCharSet || charSetsOverlap(prev.set, atom.firstSet),
           );
-          carriedUnboundedSets.push(atom.firstSet);
+          addChainEntry(carriedVarChains, {
+            set: atom.firstSet,
+            weight: maxCombinedWeight,
+            isHigh: combinedHigh,
+          });
         } else if (!itemNullable && atom.isSimpleCharSet) {
-          carriedUnboundedSets = carriedUnboundedSets.filter((prevSet) =>
-            charSetsOverlap(prevSet, atom.firstSet),
+          carriedVarChains = carriedVarChains.filter((prev) =>
+            charSetsOverlap(prev.set, atom.firstSet),
           );
         }
       } else if (!atom.isAnchor) {
         if (nullable && atom.leadingUnboundedSets.length > 0) {
-          leadingUnboundedSets.push(...atom.leadingUnboundedSets);
+          for (const lead of atom.leadingUnboundedSets) {
+            addChainEntry(leadingVarChains, lead);
+          }
         }
+        const prevChainsBeforeAtom = carriedVarChains;
         if (!itemNullable && atom.isSimpleCharSet) {
-          carriedUnboundedSets = carriedUnboundedSets.filter((prevSet) =>
-            charSetsOverlap(prevSet, atom.firstSet),
+          carriedVarChains = carriedVarChains.filter((prev) =>
+            charSetsOverlap(prev.set, atom.firstSet),
           );
         }
-        if (atom.trailingUnboundedSets.length > 0) {
-          carriedUnboundedSets.push(...atom.trailingUnboundedSets);
+        for (const trail of atom.trailingUnboundedSets) {
+          let boostedWeight = trail.weight;
+          let boostedHigh = trail.isHigh;
+          for (const prev of prevChainsBeforeAtom) {
+            if (charSetsOverlap(prev.set, trail.set)) {
+              const prod = prev.weight * trail.weight;
+              if (prod > boostedWeight) boostedWeight = prod;
+              if (prev.isHigh) boostedHigh = true;
+            }
+          }
+          if (incomingOverlapBoost > 1 && trail.weight * incomingOverlapBoost > boostedWeight) {
+            boostedWeight = trail.weight * incomingOverlapBoost;
+            if (incomingOverlapHigh) boostedHigh = true;
+          }
+          addChainEntry(carriedVarChains, {
+            set: trail.set,
+            weight: boostedWeight,
+            isHigh: boostedHigh,
+          });
         }
       }
 
@@ -1313,8 +1427,8 @@ function findUnsafeRegexReason(body, flags) {
       hasVariableQuantifier,
       hasUnboundedQuantifier,
       hasBackref,
-      leadingUnboundedSets,
-      trailingUnboundedSets: carriedUnboundedSets,
+      leadingUnboundedSets: leadingVarChains,
+      trailingUnboundedSets: carriedVarChains,
     };
   }
 
@@ -1568,13 +1682,24 @@ function evaluatePass3Receipts(pass3Receipts, violations, batch) {
       blockingSources.push(sev.P0 + sev.P1);
     }
     if (Array.isArray(receipt.findings)) {
-      const confirmedBlocking = receipt.findings.filter(
-        (f) =>
-          isPlainObject(f) &&
-          (f.verdict === "CONFIRMED_EVIDENCE" || f.verdict === undefined) &&
-          (f.severity === "P0" || f.severity === "P1"),
-      ).length;
+      const confirmedBlocking = receipt.findings.filter((f) => {
+        if (!isPlainObject(f)) return false;
+        if (f.verdict !== undefined && f.verdict !== "CONFIRMED_EVIDENCE") return false;
+        const sevVal = f.final_severity ?? f.severity;
+        return sevVal === "P0" || sevVal === "P1";
+      }).length;
       blockingSources.push(confirmedBlocking);
+      if (
+        typeof receipt.blocking_findings_count === "number" &&
+        Number.isFinite(receipt.blocking_findings_count) &&
+        receipt.blocking_findings_count < confirmedBlocking
+      ) {
+        violations.push({
+          code: 13,
+          check: "pass3_receipt_blocking_findings_consistency",
+          message: `${label}.blocking_findings_count (${receipt.blocking_findings_count}) is lower than confirmed P0/P1 findings in findings[] (${confirmedBlocking})`,
+        });
+      }
     }
 
     let blockingFindings = null;

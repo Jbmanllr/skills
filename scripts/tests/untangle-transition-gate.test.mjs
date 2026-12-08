@@ -4394,3 +4394,228 @@ test("untangle-transition-gate (UE-09 / UE-11 / UE-12 / UE-15): rejects symlink 
     assert.ok(JSON.parse(rSym.stdout).violations.some((v) => v.check === "locked_baseline_tests_non_regular"));
   });
 });
+
+// ---------------------------------------------------------------------------
+// Slice 9: Adversarial-verifier edge-case regressions (AV-01 through AV-03)
+// ---------------------------------------------------------------------------
+
+test("untangle-transition-gate (AV-01): catches multi-action PostgreSQL ALTER TABLE DDL bypasses in released expand while allowing safe multi-action additive ALTER TABLE", () => {
+  withTempDir("untangle-av01-multi-alter-", (dir) => {
+    const repoDir = join(dir, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Test Author"]);
+    git(repoDir, ["config", "user.email", "author@example.invalid"]);
+    git(repoDir, ["config", "commit.gpgsign", "false"]);
+
+    writeTree(repoDir, {
+      "test/characterization/app.test.js": "export const ok = 1;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: initial"], "2026-12-07T15:00:00Z");
+    const baselineSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const baselineTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    const destructiveCases = [
+      {
+        name: "drop-without-column-keyword",
+        sql: "ALTER TABLE users ADD COLUMN new_col text, DROP legacy_col;\n",
+      },
+      {
+        name: "second-clause-not-null-no-default",
+        sql: "ALTER TABLE users ADD COLUMN a int DEFAULT 1, ADD COLUMN b int NOT NULL;\n",
+      },
+      {
+        name: "second-clause-constraint-without-not-valid",
+        sql: "ALTER TABLE users ADD CONSTRAINT c1 CHECK (a > 0) NOT VALID, ADD CONSTRAINT c2 CHECK (b > 0);\n",
+      },
+    ];
+
+    for (const c of destructiveCases) {
+      git(repoDir, ["checkout", "-b", `av01-${c.name}`, baselineSha]);
+      writeTree(repoDir, { [`migrations/010_${c.name}.sql`]: c.sql });
+      git(repoDir, ["add", "-A"]);
+      git(repoDir, ["commit", "-m", `feat: ${c.name}`], "2026-12-07T16:10:00Z");
+      const sha = git(repoDir, ["rev-parse", "HEAD"]);
+      const lp = join(dir, `av01-${c.name}.json`);
+      writeFileSync(
+        lp,
+        JSON.stringify(
+          makeLedger({
+            baselineSha,
+            baselineTree,
+            migrateSha: sha,
+            deleteSha: sha,
+            releaseStatus: "released",
+            stage: "expand",
+            overrides: { locked_baseline_test_paths: ["test/characterization/app.test.js"] },
+            batchOverrides: { chesterton_deletions: [] },
+          }),
+        ),
+        "utf8",
+      );
+      const res = runGate(["--ledger", lp, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+      assert.equal(res.status, 13, `${c.name} expected 13, got ${res.status}: ${res.stdout}`);
+      assert.ok(
+        JSON.parse(res.stdout).violations.some((v) => v.check === "released_destructive_ddl_in_expand"),
+        `${c.name}: missing released_destructive_ddl_in_expand`,
+      );
+    }
+
+    // Positive control: safe multi-action additive ALTER TABLE (including nested commas in numeric(10, 2) and IN (1, 2)) passes (exit 0)
+    git(repoDir, ["checkout", "-b", "av01-safe-multi", baselineSha]);
+    writeTree(repoDir, {
+      "migrations/011_safe_multi.sql":
+        "ALTER TABLE users ADD COLUMN a numeric(10, 2) DEFAULT 0, ADD COLUMN b text, ADD CONSTRAINT c1 CHECK (a IN (1, 2, 3)) NOT VALID;\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "feat: safe multi-action expand"], "2026-12-07T16:10:00Z");
+    const safeSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const pSafe = join(dir, "av01-safe-multi.json");
+    writeFileSync(
+      pSafe,
+      JSON.stringify(
+        makeLedger({
+          baselineSha,
+          baselineTree,
+          migrateSha: safeSha,
+          deleteSha: safeSha,
+          releaseStatus: "released",
+          stage: "expand",
+          overrides: { locked_baseline_test_paths: ["test/characterization/app.test.js"] },
+          batchOverrides: { chesterton_deletions: [] },
+        }),
+      ),
+      "utf8",
+    );
+    const rSafe = runGate(["--ledger", pSafe, "--batch", "BATCH-01", "--repo", repoDir, "--now-utc", "2026-12-07T18:00:00Z"]);
+    assert.equal(rSafe.status, 0, `safe multi-action ALTER TABLE expected 0, got ${rSafe.status}: ${rSafe.stdout} ${rSafe.stderr}`);
+  });
+});
+
+test("untangle-transition-gate (AV-02): rejects chained small variable-quantifier ReDoS (max < 8) fast while allowing safe bounded patterns", () => {
+  withTempDir("untangle-av02-small-q-redos-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+
+    writeTree(repoDir, {
+      "src/billing/chain.js": [
+        `export const chain = "${"a".repeat(200)}?";`,
+        `export const ver = "v12.34 2026-12-08";`,
+      ].join("\n") + "\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: add 200-char chain fixture"], "2026-12-07T16:25:00Z");
+    const fixtureSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const lp = join(dir, "ledger.json");
+    writeFileSync(lp, JSON.stringify(makeLedger({ ...shas, deleteSha: fixtureSha })), "utf8");
+
+    const badChains = [
+      "/a{0,7}a{0,7}a{0,7}a{0,7}a{0,7}a{0,7}a{0,7}a{0,7}a{0,7}a{0,7}!/",
+      "/(?:a{0,7})(?:a{0,7})(?:a{0,7})!/",
+      "/a?a?a?a?a?a?a?!/",
+      "/a{0,7}b{0,7}a{0,7}b{0,7}a{0,7}!/",
+    ];
+    for (const pat of badChains) {
+      const start = Date.now();
+      const res = runGate(
+        [
+          "--ledger",
+          lp,
+          "--batch",
+          "BATCH-01",
+          "--repo",
+          repoDir,
+          "--check-legacy-pattern",
+          pat,
+          "--now-utc",
+          "2026-12-07T18:00:00Z",
+        ],
+        { timeout: 1500 },
+      );
+      const elapsedMs = Date.now() - start;
+      assert.equal(res.signal, null, `${pat} timed out (${elapsedMs}ms)`);
+      assert.equal(res.status, 2, `${pat} expected exit 2, got ${res.status}: ${res.stdout} ${res.stderr}`);
+      assert.ok(elapsedMs < 500, `${pat} took ${elapsedMs}ms (>= 500ms)`);
+      assert.match(res.stderr, /backtrack|ReDoS|unsafe/i);
+    }
+
+    // Safe bounded patterns still execute cleanly and match (exit 14)
+    for (const safePat of ["/\\d{4}-\\d{2}-\\d{2}/", "/v[0-9]{1,2}\\.[0-9]{1,2}/"]) {
+      const res = runGate([
+        "--ledger",
+        lp,
+        "--batch",
+        "BATCH-01",
+        "--repo",
+        repoDir,
+        "--check-legacy-pattern",
+        safePat,
+        "--now-utc",
+        "2026-12-07T18:00:00Z",
+      ]);
+      assert.equal(res.status, 14, `safe bounded pattern ${safePat} expected 14, got ${res.status}: ${res.stdout} ${res.stderr}`);
+    }
+  });
+});
+
+test("untangle-transition-gate (AV-03): detects confirmed P0/P1 findings via final_severity even when blocking_findings_count claims 0", () => {
+  withTempDir("untangle-av03-final-sev-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const shas = initUntangleRepo(repoDir);
+    const deleteTree = git(repoDir, ["rev-parse", `${shas.deleteSha}^{tree}`]);
+    const ledgerPath = join(dir, "ledger.json");
+    writeFileSync(ledgerPath, JSON.stringify(makeLedger(shas)), "utf8");
+
+    const receiptPath = join(dir, "pass3-final-sev.json");
+    writeFileSync(
+      receiptPath,
+      JSON.stringify({
+        schema_version: "1.0",
+        artifact_type: "pass3-gate-receipt",
+        status: "PASS",
+        exit_code: 0,
+        mode: "untangle",
+        head_sha: shas.deleteSha,
+        head_tree_oid: deleteTree,
+        reviewed_sha: shas.deleteSha,
+        base_sha: shas.baselineSha,
+        merge_base_sha: shas.baselineSha,
+        preservation_passed: true,
+        non_functional_gates_status: "PASSED",
+        non_functional_gates_passed: true,
+        migration_completeness_passed: true,
+        blocking_findings_count: 0,
+        findings: [
+          {
+            finding_id: "F-P0",
+            verdict: "CONFIRMED_EVIDENCE",
+            final_severity: "P0",
+          },
+        ],
+        unverified_runtime_probes: [],
+        anchor_and_verdict_errors: [],
+        gate_errors: [],
+      }),
+      "utf8",
+    );
+
+    const res = runGate([
+      "--ledger",
+      ledgerPath,
+      "--batch",
+      "BATCH-01",
+      "--repo",
+      repoDir,
+      "--pass3-receipt",
+      receiptPath,
+      "--now-utc",
+      "2026-12-07T18:00:00Z",
+    ]);
+    assert.equal(res.status, 13, `confirmed P0 via final_severity expected 13, got ${res.status}: ${res.stdout}`);
+    const payload = JSON.parse(res.stdout);
+    assert.equal(payload.pass3_receipt.blocking_findings, 1);
+    assert.ok(payload.violations.some((v) => v.check === "pass3_receipt_blocking_findings"));
+    assert.ok(payload.violations.some((v) => v.check === "pass3_receipt_blocking_findings_consistency"));
+  });
+});

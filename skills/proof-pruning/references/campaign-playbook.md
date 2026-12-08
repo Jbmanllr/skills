@@ -78,5 +78,5 @@ If a baseline failure or newly exposed orphan test reveals a real product defect
 ## 8. Reconcile, Check Orphans, and Hand Off
 
 - Integrate upstream target-branch changes using the repository's branch policy (merge or rebase); if upstream edited a retired file, preserve the deletion and port the new regression contract into the keeper suite, then re-verify and re-review on the final committed SHA.
-- Run the repository's unused-dependency, unused-file, and unused-export checks (pruned tests often orphan support helpers missed by narrow test runs), plus `harness-gating`'s `scripts/floor-guard.mjs` (against `--base-report`) and its `scripts/harness-gate.mjs` (`--freshbrew` / `--max-drop-pp 2.5`, `--lock-tests-from`) when active.
+- Run the repository's unused-dependency, unused-file, and unused-export checks (pruned tests often orphan support helpers missed by narrow test runs), plus `harness-gating`'s `scripts/floor-guard.mjs` (against `--base-report`) and its `scripts/harness-gate.mjs` (`--freshbrew` / `--max-drop-pp 2.5`, `--lock-tests-from <baseline-sha> --lock-test-paths <csv>`) when active.
 - Report: baseline vs. final test/support LOC (production LOC separate), lanes and keepers, seams removed, preservation gaps rescued (with caught mutations), product defects fixed, and verification commands run.

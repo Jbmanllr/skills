@@ -25,8 +25,8 @@ Write tests that falsify buggy code rather than mirror it. Derive expected outco
 
 ### Step 1 — Settle Spec & Choose Public Seams
 
-1. Check spec/ADR `approval_status`. If two valid readings diverge, record both worked examples, leave the disputed row open for the spec owner or `system-architect`, and proceed only on settled clauses.
-2. Pick the smallest public boundary (route, service, CLI, domain module, UI journey) without touching internals. Confirm seams when the user is present (else pick the highest-leverage seam and state it). Weigh SMURF over fixed ratios; see [references/pack-a-oracles-and-doubles.md](references/pack-a-oracles-and-doubles.md).
+1. Only `APPROVED` or `APPROVED_LOCAL_TWO_WAY` (`open_h1_owners: []`) clears upstream ADR sign-off. If two valid readings diverge, log both worked examples, leave the disputed row open for owner/`system-architect`, and proceed only on settled clauses.
+2. Pick the smallest public boundary (route, service, CLI, domain module, UI journey), avoiding internals. Confirm seams when user is present (else pick and state the highest-leverage seam). Weigh SMURF over fixed ratios; see [references/pack-a-oracles-and-doubles.md](references/pack-a-oracles-and-doubles.md).
 
 ### Step 2 — Author Implementation-Blind RED Tests
 

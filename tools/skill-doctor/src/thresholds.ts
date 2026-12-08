@@ -138,4 +138,4 @@ export const RESERVED_SKILL_NAMES = new Set<string>([
 export const RESERVED_NAME_SUBSTRINGS = ["anthropic", "claude"] as const;
 
 export const STATIC_LIMIT_NOTICE =
-  "Static Gate 0 + catalog hygiene only: high scores do not prove behavioral Skill Lift (ACES) or immunity to semantic router injections (CORSA). Run behavioral evals, offline Docker Gate 1, and planned v0.2 Gate 3 in ../llm-eval.";
+  "Static Gate 0 + catalog hygiene only: high scores do not prove behavioral Skill Lift (ACES) or immunity to semantic router injections (CORSA). Run behavioral evals, offline Docker Gate 1, and Gate 3 in ../llm-eval.";

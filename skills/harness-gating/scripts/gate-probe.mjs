@@ -2,7 +2,7 @@
 import { spawnSync } from "node:child_process";
 import { accessSync, constants as fsConstants, existsSync, readFileSync, realpathSync, statSync, statfsSync } from "node:fs";
 import { availableParallelism, cpus, freemem, loadavg, totalmem } from "node:os";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
@@ -22,7 +22,7 @@ Options:
   --sample-sec <0|1>              Telemetry sample window in seconds (default: 0 for <100ms probe)
   --other-slots <n>               Number of active co-tenant heavy slots (default: 0)
   --max-connections <n>           Database max_connections budget for pg-integration profile
-  --pool-max <n>                  Per-worker DB pool max for pg-integration profile
+  --pool-max <n>                  Per-worker DB pool max for pg-integration profile (default: 10; requires --max-connections)
   --min-disk-gb <n>               Minimum free disk space in GiB (default: 5)
   --require-bins <csv>            Comma-separated executables required on PATH in --preflight
   --check-clean                   Require clean git working tree in --preflight
@@ -189,7 +189,25 @@ export function checkGitHooksIntegrity(repoDir) {
     };
   }
 
-  const resolvedHooksDir = isAbsolute(hooksPath) ? hooksPath : resolve(repoDir, hooksPath);
+  const resolvedRaw = isAbsolute(hooksPath) ? hooksPath : null;
+  let expandedHooksPath = hooksPath;
+  if (!resolvedRaw) {
+    const pathProbe = runGit(repoDir, ["config", "--type=path", "--get", "core.hooksPath"]);
+    if (pathProbe.status === 0 && pathProbe.stdout.trim()) {
+      expandedHooksPath = pathProbe.stdout.trim();
+    }
+  }
+
+  let resolveBase = repoDir;
+  if (!isAbsolute(expandedHooksPath)) {
+    const topRes = runGit(repoDir, ["rev-parse", "--show-toplevel"]);
+    if (topRes.status === 0 && topRes.stdout.trim()) {
+      resolveBase = topRes.stdout.trim();
+    }
+  }
+  const resolvedHooksDir = isAbsolute(expandedHooksPath)
+    ? expandedHooksPath
+    : resolve(resolveBase, expandedHooksPath);
   if (!existsSync(resolvedHooksDir)) {
     return {
       ok: false,
@@ -222,6 +240,23 @@ export function checkGitHooksIntegrity(repoDir) {
   return { ok: true, configured: true, hooksPath, origin, reason: null };
 }
 
+function canonicalizePathBestEffort(absPath) {
+  const resolved = resolve(absPath);
+  try {
+    return realpathSync(resolved);
+  } catch {
+    const parent = dirname(resolved);
+    if (parent !== resolved) {
+      try {
+        return join(realpathSync(parent), resolved.slice(parent.length).replace(/^[/\\]+/, ""));
+      } catch {
+        return resolved;
+      }
+    }
+    return resolved;
+  }
+}
+
 export function inspectGitCleanTree(repoDir, excludedDirs = []) {
   const inside = runGit(repoDir, ["rev-parse", "--is-inside-work-tree"]);
   if (inside.status !== 0 || inside.stdout.trim() !== "true") {
@@ -231,6 +266,7 @@ export function inspectGitCleanTree(repoDir, excludedDirs = []) {
   if (statusRes.status !== 0) {
     return { isGitRepo: true, ok: false, reason: "git_status_failed", dirtyPaths: [] };
   }
+  const canonExcluded = excludedDirs.map((exDir) => canonicalizePathBestEffort(exDir));
   const dirtySet = new Set();
   const dirtyPaths = [];
   for (const line of statusRes.stdout.split(/\r?\n/)) {
@@ -243,7 +279,11 @@ export function inspectGitCleanTree(repoDir, excludedDirs = []) {
       const norm = normalizeRepoPath(candidatePath.trim().replace(/^"|"$/g, ""));
       if (!norm) continue;
       const absPath = resolve(repoDir, norm);
-      if (excludedDirs.some((exDir) => isPathInsideDir(absPath, exDir))) {
+      const canonAbs = canonicalizePathBestEffort(absPath);
+      if (
+        excludedDirs.some((exDir) => isPathInsideDir(absPath, exDir)) ||
+        canonExcluded.some((exDir) => isPathInsideDir(canonAbs, exDir))
+      ) {
         continue;
       }
       if (!dirtySet.has(norm)) {
@@ -305,7 +345,7 @@ export const WORKLOAD_PROFILES = {
     computeCap: ({ maxConnections, poolMax }) => {
       if (Number.isFinite(maxConnections) && maxConnections > 0) {
         const effectivePool = Number.isFinite(poolMax) && poolMax > 0 ? poolMax : 10;
-        return Math.max(1, Math.min(4, Math.floor((0.7 * maxConnections) / effectivePool)));
+        return Math.min(4, Math.floor((0.7 * maxConnections) / effectivePool));
       }
       return 4;
     },
@@ -397,15 +437,20 @@ function parseLinuxCpuMax(raw) {
   return Math.max(1, Math.floor(quota / period));
 }
 
-function parsePositiveLimitBytes(raw) {
+function parseNonNegativeLimitBytes(raw) {
   if (typeof raw === "number") {
-    return Number.isFinite(raw) && raw > 0 ? raw : null;
+    return Number.isFinite(raw) && raw >= 0 ? raw : null;
   }
   if (typeof raw !== "string") return null;
   const trimmed = raw.trim();
   if (!trimmed || trimmed === "max" || !/^\d+$/.test(trimmed)) return null;
   const val = Number(trimmed);
-  return Number.isFinite(val) && val > 0 ? val : null;
+  return Number.isFinite(val) && val >= 0 ? val : null;
+}
+
+function parsePositiveLimitBytes(raw) {
+  const val = parseNonNegativeLimitBytes(raw);
+  return val !== null && val > 0 ? val : null;
 }
 
 function parseNonNegativeIntBytes(raw) {
@@ -479,6 +524,9 @@ export function parseLinuxCgroup(input) {
     ancestorMemoryLimits = [],
     memoryCurrent = null,
     memoryStat = null,
+    v1MemoryLimit = null,
+    v1MemoryUsage = null,
+    v1MemoryStat = null,
     memoryPressure = null,
     cpuPressure = null,
   } = input ?? {};
@@ -493,10 +541,20 @@ export function parseLinuxCgroup(input) {
   }
 
   let cgroupPath = null;
+  let cgroupV1MemoryPath = null;
   if (typeof procSelfCgroup === "string") {
     const v2Line = /^0::(.*)$/m.exec(procSelfCgroup);
     if (v2Line) {
       cgroupPath = v2Line[1].trim() || "/";
+    }
+    const v1MemLine = /^\d+:[^:\n]*\bmemory\b[^:\n]*:(.+)$/m.exec(procSelfCgroup);
+    if (v1MemLine) {
+      cgroupV1MemoryPath = v1MemLine[1].trim() || "/";
+    } else if (!v2Line) {
+      const anyV1Line = /^\d+:[^:\n]+:(.+)$/m.exec(procSelfCgroup);
+      if (anyV1Line) {
+        cgroupV1MemoryPath = anyV1Line[1].trim() || "/";
+      }
     }
   }
 
@@ -520,8 +578,8 @@ export function parseLinuxCgroup(input) {
   const cgMemLimits = [];
   const constrainedLevels = [];
   const leafLimitCandidates = [];
-  const leafMaxB = parsePositiveLimitBytes(memoryMax);
-  const leafHighB = parsePositiveLimitBytes(memoryHigh);
+  const leafMaxB = parseNonNegativeLimitBytes(memoryMax);
+  const leafHighB = parseNonNegativeLimitBytes(memoryHigh);
   if (leafMaxB !== null) leafLimitCandidates.push(leafMaxB);
   if (leafHighB !== null) leafLimitCandidates.push(leafHighB);
   const leafLimitBytes = leafLimitCandidates.length > 0 ? Math.min(...leafLimitCandidates) : null;
@@ -534,7 +592,8 @@ export function parseLinuxCgroup(input) {
       cgMemLimits.push(leafLimitBytes);
       constrainedLevels.push({
         limitBytes: leafLimitBytes,
-        hasExplicitCurrent: memoryCurrent !== null && memoryCurrent !== undefined,
+        hasExplicitCurrentKey: true,
+        isRootAncestor: false,
         currentBytes: memoryCurrentBytes,
         inactiveFileBytes: leafInactiveFile,
         isLeaf: true,
@@ -544,26 +603,42 @@ export function parseLinuxCgroup(input) {
     for (const entry of ancestorEntries) {
       if (!entry || typeof entry !== "object") continue;
       const levelLimitCandidates = [];
-      const explicitLimitB = parsePositiveLimitBytes(entry.limit);
-      const maxB = parsePositiveLimitBytes(entry.memoryMax);
-      const highB = parsePositiveLimitBytes(entry.memoryHigh);
+      const explicitLimitB = parseNonNegativeLimitBytes(entry.limit);
+      const maxB = parseNonNegativeLimitBytes(entry.memoryMax);
+      const highB = parseNonNegativeLimitBytes(entry.memoryHigh);
       if (explicitLimitB !== null) levelLimitCandidates.push(explicitLimitB);
       if (maxB !== null) levelLimitCandidates.push(maxB);
       if (highB !== null) levelLimitCandidates.push(highB);
       if (levelLimitCandidates.length === 0) continue;
       const levelLimitBytes = Math.min(...levelLimitCandidates);
       cgMemLimits.push(levelLimitBytes);
-      const rawLevelCurrent =
-        entry.memoryCurrent !== undefined ? entry.memoryCurrent : entry.current;
+      const hasMemoryCurrentKey = Object.prototype.hasOwnProperty.call(entry, "memoryCurrent");
+      const hasCurrentKey = Object.prototype.hasOwnProperty.call(entry, "current");
+      const hasExplicitCurrentKey = hasMemoryCurrentKey || hasCurrentKey;
+      const rawLevelCurrent = hasMemoryCurrentKey ? entry.memoryCurrent : entry.current;
       const rawLevelStat = entry.memoryStat !== undefined ? entry.memoryStat : entry.stat;
       constrainedLevels.push({
         limitBytes: levelLimitBytes,
-        hasExplicitCurrent: rawLevelCurrent !== null && rawLevelCurrent !== undefined,
+        hasExplicitCurrentKey,
+        isRootAncestor: entry.isRoot === true,
         currentBytes: parseNonNegativeIntBytes(rawLevelCurrent),
         inactiveFileBytes: parseInactiveFileBytes(rawLevelStat),
         isLeaf: false,
       });
     }
+  }
+
+  const isNonRootCgroupV1 =
+    !detectedV2 && typeof cgroupV1MemoryPath === "string" && cgroupV1MemoryPath !== "/";
+  const V1_UNLIMITED_SENTINEL = 1e15;
+  const parsedV1Limit = isNonRootCgroupV1 ? parseNonNegativeLimitBytes(v1MemoryLimit) : null;
+  const finiteV1Limit =
+    parsedV1Limit !== null && parsedV1Limit < V1_UNLIMITED_SENTINEL ? parsedV1Limit : null;
+  const parsedV1Usage = isNonRootCgroupV1 ? parseNonNegativeIntBytes(v1MemoryUsage) : null;
+  const v1InactiveFile = isNonRootCgroupV1 ? parseInactiveFileBytes(v1MemoryStat) : 0;
+
+  if (!detectedV2 && finiteV1Limit !== null) {
+    cgMemLimits.push(finiteV1Limit);
   }
 
   const mCgLimitBytes = cgMemLimits.length > 0 ? Math.min(...cgMemLimits) : null;
@@ -574,21 +649,29 @@ export function parseLinuxCgroup(input) {
   const mEffGb = Number((mEffBytes / 1024 ** 3).toFixed(4));
 
   let mHeadroomGb;
+  let cgroupMemoryCurrentUnavailable = false;
   if (detectedV2 && mCgLimitBytes !== null) {
     const levelHeadrooms = [];
     let missingCurrent = false;
     for (const level of constrainedLevels) {
-      if (level.currentBytes !== null) {
+      if (level.limitBytes === 0) {
+        levelHeadrooms.push(0);
+      } else if (level.currentBytes !== null) {
         const netUsed = Math.max(0, level.currentBytes - level.inactiveFileBytes);
         levelHeadrooms.push(Math.max(0, level.limitBytes - netUsed));
-      } else if (!level.isLeaf && !level.hasExplicitCurrent && memoryCurrentBytes !== null) {
-        // Root cgroup and legacy fixtures omit ancestor memory.current; fall back to leaf usage
+      } else if (
+        !level.isLeaf &&
+        (!level.hasExplicitCurrentKey || level.isRootAncestor) &&
+        memoryCurrentBytes !== null
+      ) {
+        // Kernel root cgroup (which lacks memory.current) and legacy fixtures omitting the key fall back to leaf usage
         const netUsed = Math.max(0, memoryCurrentBytes - leafInactiveFile);
         levelHeadrooms.push(Math.max(0, level.limitBytes - netUsed));
       } else {
         missingCurrent = true;
       }
     }
+    cgroupMemoryCurrentUnavailable = missingCurrent;
     if (missingCurrent || levelHeadrooms.length === 0) {
       mHeadroomGb = null;
     } else {
@@ -598,6 +681,19 @@ export function parseLinuxCgroup(input) {
           ? Math.min(memAvailBytes, cgHeadroom)
           : cgHeadroom;
       mHeadroomGb = Number((headroomBytes / 1024 ** 3).toFixed(4));
+    }
+  } else if (isNonRootCgroupV1) {
+    if (finiteV1Limit !== null && (finiteV1Limit === 0 || parsedV1Usage !== null)) {
+      const netUsed = parsedV1Usage !== null ? Math.max(0, parsedV1Usage - v1InactiveFile) : 0;
+      const v1Headroom = finiteV1Limit === 0 ? 0 : Math.max(0, finiteV1Limit - netUsed);
+      const headroomBytes =
+        Number.isFinite(memAvailBytes) && memAvailBytes >= 0
+          ? Math.min(memAvailBytes, v1Headroom)
+          : v1Headroom;
+      mHeadroomGb = Number((headroomBytes / 1024 ** 3).toFixed(4));
+    } else {
+      // Non-root cgroup v1 container without readable container limit/usage: never blindly trust host MemAvailable
+      mHeadroomGb = null;
     }
   } else {
     const headroomBytes = Number.isFinite(memAvailBytes) && memAvailBytes >= 0 ? memAvailBytes : 0;
@@ -609,12 +705,13 @@ export function parseLinuxCgroup(input) {
 
   return {
     cgroupVersion: detectedV2 ? "v2" : "fallback",
-    cgroupPath,
+    cgroupPath: cgroupPath ?? cgroupV1MemoryPath,
     cEff,
     mEffGb,
     mHeadroomGb,
     mCgLimitGb: mCgLimitBytes !== null ? Number((mCgLimitBytes / 1024 ** 3).toFixed(4)) : null,
     memoryCurrentBytes,
+    cgroupMemoryCurrentUnavailable,
     psiMemSome: memPsi.some,
     psiMemFull: memPsi.full,
     psiCpuSome: cpuPsi.some,
@@ -628,6 +725,9 @@ export function readLinuxCgroupTree(cgroupRoot, procSelfCgroup) {
   const ancestorCpuMax = [];
   const ancestorMemoryLimits = [];
   let leafDir = rootDir;
+  let v1MemoryLimit = null;
+  let v1MemoryUsage = null;
+  let v1MemoryStat = null;
 
   if (isV2 && typeof procSelfCgroup === "string") {
     const m = /^0::(.*)$/m.exec(procSelfCgroup);
@@ -652,7 +752,21 @@ export function readLinuxCgroupTree(cgroupRoot, procSelfCgroup) {
         memoryHigh: readTextIfExists(join(ancDir, "memory.high")),
         memoryCurrent: readTextIfExists(join(ancDir, "memory.current")),
         memoryStat: readTextIfExists(join(ancDir, "memory.stat")),
+        isRoot: i === 0,
       });
+    }
+  } else if (!isV2 && typeof procSelfCgroup === "string") {
+    const v1MemLine = /^\d+:[^:\n]*\bmemory\b[^:\n]*:(.+)$/m.exec(procSelfCgroup);
+    const rel = v1MemLine ? v1MemLine[1].trim().replace(/^\/+/, "") : "";
+    if (rel) {
+      const v1Dir = join(rootDir, "memory", rel);
+      const directV1Dir = join(rootDir, "memory");
+      const targetDir = existsSync(v1Dir) ? v1Dir : existsSync(directV1Dir) ? directV1Dir : null;
+      if (targetDir) {
+        v1MemoryLimit = readTextIfExists(join(targetDir, "memory.limit_in_bytes"));
+        v1MemoryUsage = readTextIfExists(join(targetDir, "memory.usage_in_bytes"));
+        v1MemoryStat = readTextIfExists(join(targetDir, "memory.stat"));
+      }
     }
   }
 
@@ -668,6 +782,9 @@ export function readLinuxCgroupTree(cgroupRoot, procSelfCgroup) {
     ancestorMemoryLimits,
     memoryCurrent: isV2 ? readTextIfExists(join(leafDir, "memory.current")) : null,
     memoryStat: isV2 ? readTextIfExists(join(leafDir, "memory.stat")) : null,
+    v1MemoryLimit,
+    v1MemoryUsage,
+    v1MemoryStat,
     memoryPressure: isV2 ? readTextIfExists(join(leafDir, "memory.pressure")) : null,
     cpuPressure: isV2 ? readTextIfExists(join(leafDir, "cpu.pressure")) : null,
   };
@@ -799,6 +916,7 @@ export async function probeHostResources({ repoDir, sampleSec = 0 }) {
         cEff,
         mEffGb,
         mHeadroomGb,
+        mHeadroomUnknown: false,
         cIdle,
         load1,
         pressureLevel,
@@ -815,7 +933,8 @@ export async function probeHostResources({ repoDir, sampleSec = 0 }) {
       sampledSec: sampleSec,
       cEff: fallbackCeff,
       mEffGb: fallbackMeffGb,
-      mHeadroomGb: fallbackHeadroomGb,
+      mHeadroomGb: vm0 ? vm0.mHeadroomGb : null,
+      mHeadroomUnknown: !vm0,
       cIdle: fallbackCidle,
       load1,
       pressureLevel: 1,
@@ -846,6 +965,9 @@ export async function probeHostResources({ repoDir, sampleSec = 0 }) {
       ancestorMemoryLimits: cgTree.ancestorMemoryLimits,
       memoryCurrent: cgTree.memoryCurrent,
       memoryStat: cgTree.memoryStat,
+      v1MemoryLimit: cgTree.v1MemoryLimit,
+      v1MemoryUsage: cgTree.v1MemoryUsage,
+      v1MemoryStat: cgTree.v1MemoryStat,
       memoryPressure: cgTree.memoryPressure ?? readTextIfExists("/proc/pressure/memory"),
       cpuPressure: cgTree.cpuPressure ?? readTextIfExists("/proc/pressure/cpu"),
     });
@@ -859,7 +981,11 @@ export async function probeHostResources({ repoDir, sampleSec = 0 }) {
     } else if (!cgTree.isV2) {
       degradedReasons.push("cgroup_v2_unavailable");
     }
-    if (cgTree.isV2 && cg.mCgLimitGb !== null && cg.memoryCurrentBytes === null) {
+    if (
+      cgTree.isV2 &&
+      cg.mCgLimitGb !== null &&
+      (cg.memoryCurrentBytes === null || cg.cgroupMemoryCurrentUnavailable)
+    ) {
       degradedReasons.push("cgroup_memory_current_unavailable");
     }
 
@@ -973,15 +1099,38 @@ export function computeWorkers(probe, options = {}) {
   const mAvailGb = mHeadroomUnknown
     ? null
     : Number(Math.max(0, mHeadroomGb - mReserveGb).toFixed(4));
-  const wCap = Math.max(
-    1,
-    spec.computeCap({ cEff, cAvail, mAvailGb: mAvailGb ?? 0, maxConnections, poolMax }),
-  );
+  const rawCap = spec.computeCap({
+    cEff,
+    cAvail,
+    mAvailGb: mAvailGb ?? 0,
+    maxConnections,
+    poolMax,
+  });
+  let dbPoolInfeasible = false;
+  if (profile === "pg-integration" && Number.isFinite(maxConnections) && maxConnections > 0) {
+    const effectivePool = Number.isFinite(poolMax) && poolMax > 0 ? poolMax : 10;
+    const rawDbCap = Math.floor((0.7 * maxConnections) / effectivePool);
+    if (rawDbCap < 1) {
+      dbPoolInfeasible = true;
+    }
+  }
+  const wCap = dbPoolInfeasible ? 0 : Math.max(1, rawCap);
+  const warnings = [];
+  if (
+    profile === "pg-integration" &&
+    Number.isFinite(poolMax) &&
+    poolMax > 0 &&
+    !(Number.isFinite(maxConnections) && maxConnections > 0)
+  ) {
+    warnings.push("pool_max_ignored_without_max_connections");
+  }
 
   // Hard refusal checks (exit 75)
   let refusalReason = null;
   if (freeDiskGb < minDiskGb) {
     refusalReason = "disk_below_floor";
+  } else if (dbPoolInfeasible) {
+    refusalReason = "db_pool_infeasible";
   } else if (!mHeadroomUnknown && mHeadroomGb < spec.ramWGb + 0.5) {
     refusalReason = "memory_headroom_critical";
   } else if (isCriticalPressure(probe)) {
@@ -999,6 +1148,7 @@ export function computeWorkers(probe, options = {}) {
       workers: 0,
       forcedSerial: false,
       forcedSerialReasons: [],
+      ...(warnings.length > 0 ? { warnings } : {}),
       cEff,
       cReserve,
       cCotenant,
@@ -1065,6 +1215,7 @@ export function computeWorkers(probe, options = {}) {
     workers,
     forcedSerial,
     forcedSerialReasons,
+    ...(warnings.length > 0 ? { warnings } : {}),
     cEff,
     cReserve,
     cCotenant,
@@ -1290,6 +1441,11 @@ export async function handleWorkersForMode(opts, ctx) {
       `Usage error: invalid --workers-for profile "${opts["workers-for"]}" (expected: ${Object.keys(WORKLOAD_PROFILES).join(", ")})\n`,
     );
     process.exit(2);
+  }
+  if (opts["workers-for"] === "pg-integration" && poolMax !== null && maxConnections === null) {
+    process.stderr.write(
+      `Warning: --pool-max (${poolMax}) has no effect without --max-connections\n`,
+    );
   }
   const probe = await probeHostResources({ repoDir, sampleSec });
   const sizing = computeWorkers(probe, {

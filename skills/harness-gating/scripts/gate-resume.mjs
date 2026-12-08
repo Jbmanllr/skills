@@ -58,6 +58,7 @@ Options:
   --config <path>                 Optional .gate-plan.json config path
   --config-ref <ref>              Load .gate-plan.json strictly from a trusted git ref (<ref>:<path>)
   --resume                        Check --stamp-dir and/or --state-file for reuse status
+  --no-resume                     Disable --resume stamp reuse and Stage 2 step reuse checks
   --resume-plan                   Emit Stage 1 failed-first runner commands from .gate-state.json
   --lpt-plan, --shard-plan        Build balanced Graham LPT shards with break-even & straggler gates
   --update-durations              Update durations file via clamped EWMA with stale-key pruning
@@ -72,6 +73,10 @@ Options:
   --runner <name>                 auto|vitest|playwright|jest|nextest|pytest|go|xcodebuild|ctest
   --parser <kind>                 auto|node|vitest|jest|playwright|pytest|nextest|go|swift|ctest|none (default: auto)
   --min-tests <n>                 Minimum executed tests required for Stage 2 reuse (default: 1)
+  --baseline-coverage <pct>       Baseline coverage percentage (0-100) folded into Stage 2 reuse policy
+  --coverage-metric <kind>        Coverage metric: line | branch (default: line)
+  --max-drop-pp <n>               Max allowed coverage drop in pp (default: 0.5, --freshbrew: 2.5, max: 5.0)
+  --freshbrew                     Use FreshBrew coverage tolerance preset (default --max-drop-pp 2.5)
   --vitest-version <semver>       Installed Vitest version (enables --last-failed on >= 5.1 with --vitest-cache)
   --vitest-cache                  Indicate Vitest failure cache is present
   --last-failed-file <path>       Playwright last-run JSON file (verified non-empty before --last-failed)
@@ -151,12 +156,17 @@ const DOCS_DENY_BASENAMES = new Set([
 ]);
 
 const DOCS_DENY_EXT_RE =
-  /\.(?:[cm]?[jt]sx?|py|rs|go|swift|sh|bash|zsh|json|ya?ml|toml|sql|lock|mdx|xml|c|cc|cpp|h|hpp|java|kt|rb|php|gradle|dockerfile)$/i;
+  /\.(?:[cm]?[jt]sx?|py|rs|go|swift|sh|bash|zsh|ps1|bat|cmd|mk|tf|hcl|nix|json|ya?ml|toml|sql|lock|mdx|xml|c|cc|cpp|h|hpp|java|kt|rb|php|gradle|dockerfile)$/i;
 
 const DOCS_DENY_BASENAME_PATTERNS = [
   /^requirements[^/]*\.txt$/i,
   /^constraints[^/]*\.txt$/i,
+  /^dockerfile\./i,
+  /^\.env/i,
+  /^makefile\./i,
 ];
+
+const DOCS_DENY_PATH_PATTERNS = [/(?:^|\/)skills\/[^/]+\/references\//i];
 
 const DOCS_DENY_DIR_SEGMENTS = new Set([
   "test",
@@ -303,11 +313,12 @@ function parseXmlAttributesLinear(attrText) {
   return attrs;
 }
 
-function finalizeParsedTestcase(attrs, status, failureParts) {
+function finalizeParsedTestcase(attrs, status, failureParts, suiteName = "") {
   const name = (attrs.name ?? "").trim();
   if (!name) return null;
   const classname = (attrs.classname ?? "").trim();
-  const id = classname ? `${classname}::${name}` : name;
+  const qualifier = classname || (typeof suiteName === "string" ? suiteName.trim() : "");
+  const id = qualifier ? `${qualifier}::${name}` : name;
   const rawTime = attrs.time !== undefined && String(attrs.time).trim() !== "" ? Number(attrs.time) : NaN;
   const timeSec = Number.isFinite(rawTime) && rawTime >= 0 ? rawTime : null;
   const failurePayload = failureParts.join("\n").trim();
@@ -326,6 +337,16 @@ function finalizeParsedTestcase(attrs, status, failureParts) {
   };
 }
 
+function getInnermostSuiteName(openContainers) {
+  for (let i = openContainers.length - 1; i >= 0; i -= 1) {
+    const entry = openContainers[i];
+    if (entry.tag === "testsuite" && entry.name) {
+      return entry.name;
+    }
+  }
+  return "";
+}
+
 export function parseJunitXml(rawText) {
   if (typeof rawText !== "string" || !rawText.trim()) {
     throw new Error("JUnit XML is empty");
@@ -338,18 +359,26 @@ export function parseJunitXml(rawText) {
   const openContainers = [];
   let skipElement = null;
   let currentCase = null;
-  let activeFailureTag = null;
+  let activeChildTag = null;
 
   while (pos < len) {
     const lt = rawText.indexOf("<", pos);
     if (lt === -1) {
-      if (currentCase !== null && activeFailureTag !== null) {
+      if (
+        currentCase !== null &&
+        (activeChildTag === "failure" || activeChildTag === "error")
+      ) {
         currentCase.failureParts.push(rawText.slice(pos));
       }
       break;
     }
 
-    if (skipElement === null && currentCase !== null && activeFailureTag !== null && lt > pos) {
+    if (
+      skipElement === null &&
+      currentCase !== null &&
+      (activeChildTag === "failure" || activeChildTag === "error") &&
+      lt > pos
+    ) {
       currentCase.failureParts.push(rawText.slice(pos, lt));
     }
 
@@ -369,7 +398,11 @@ export function parseJunitXml(rawText) {
       if (endCdata === -1) {
         throw new Error("Malformed JUnit XML: unterminated CDATA section");
       }
-      if (skipElement === null && currentCase !== null && activeFailureTag !== null) {
+      if (
+        skipElement === null &&
+        currentCase !== null &&
+        (activeChildTag === "failure" || activeChildTag === "error")
+      ) {
         currentCase.failureParts.push(rawText.slice(lt + 9, endCdata));
       }
       pos = endCdata + 3;
@@ -452,28 +485,29 @@ export function parseJunitXml(rawText) {
       if (closeGt === -1) {
         throw new Error(`Malformed JUnit XML: unterminated </${closeName}> tag`);
       }
-      if (activeFailureTag !== null && closeName === activeFailureTag) {
-        activeFailureTag = null;
+      if (activeChildTag !== null && closeName === activeChildTag) {
+        activeChildTag = null;
       } else if (closeName === "testcase" && currentCase !== null) {
-        if (activeFailureTag !== null) {
-          throw new Error(`Truncated JUnit XML: unclosed <${activeFailureTag}> element`);
+        if (activeChildTag !== null) {
+          throw new Error(`Truncated JUnit XML: unclosed <${activeChildTag}> element`);
         }
         const tc = finalizeParsedTestcase(
           currentCase.attrs,
           currentCase.status,
           currentCase.failureParts,
+          currentCase.suiteName,
         );
         if (tc) cases.push(tc);
         currentCase = null;
-        activeFailureTag = null;
+        activeChildTag = null;
       } else if (closeName === "testsuite" || closeName === "testsuites") {
         if (currentCase !== null) {
           throw new Error("Truncated JUnit XML: unclosed <testcase> element");
         }
-        if (openContainers.length === 0 || openContainers.at(-1) !== closeName) {
+        if (openContainers.length === 0 || openContainers.at(-1).tag !== closeName) {
           throw new Error(
             openContainers.length > 0
-              ? `Truncated JUnit XML: unclosed <${openContainers.at(-1)}> before </${closeName}>`
+              ? `Truncated JUnit XML: unclosed <${openContainers.at(-1).tag}> before </${closeName}>`
               : `Malformed JUnit XML: unexpected closing </${closeName}> tag`,
           );
         }
@@ -532,7 +566,11 @@ export function parseJunitXml(rawText) {
       hasRootMarker = true;
     }
     if ((lowerName === "testsuites" || lowerName === "testsuite") && !selfClosing) {
-      openContainers.push(lowerName);
+      const containerAttrs = lowerName === "testsuite" ? parseXmlAttributesLinear(attrsRaw) : {};
+      openContainers.push({
+        tag: lowerName,
+        name: typeof containerAttrs.name === "string" ? containerAttrs.name.trim() : "",
+      });
     }
 
     if (lowerName === "system-out" || lowerName === "system-err") {
@@ -544,23 +582,25 @@ export function parseJunitXml(rawText) {
         throw new Error("Malformed JUnit XML: unclosed <testcase> element");
       }
       const attrs = parseXmlAttributesLinear(attrsRaw);
+      const suiteName = getInnermostSuiteName(openContainers);
       if (selfClosing) {
-        const tc = finalizeParsedTestcase(attrs, "pass", []);
+        const tc = finalizeParsedTestcase(attrs, "pass", [], suiteName);
         if (tc) cases.push(tc);
       } else {
-        currentCase = { attrs, status: "pass", failureParts: [] };
+        currentCase = { attrs, status: "pass", failureParts: [], suiteName };
       }
-    } else if (currentCase !== null && activeFailureTag === null) {
+    } else if (currentCase !== null && activeChildTag === null) {
       if (lowerName === "failure") {
         currentCase.status = "fail";
         if (attrsRaw.trim()) currentCase.failureParts.push(attrsRaw.trim());
-        if (!selfClosing) activeFailureTag = "failure";
+        if (!selfClosing) activeChildTag = "failure";
       } else if (lowerName === "error") {
         if (currentCase.status !== "fail") currentCase.status = "error";
         if (attrsRaw.trim()) currentCase.failureParts.push(attrsRaw.trim());
-        if (!selfClosing) activeFailureTag = "error";
+        if (!selfClosing) activeChildTag = "error";
       } else if (lowerName === "skipped") {
         if (currentCase.status === "pass") currentCase.status = "skipped";
+        if (!selfClosing) activeChildTag = "skipped";
       }
     }
 
@@ -570,14 +610,14 @@ export function parseJunitXml(rawText) {
   if (skipElement !== null) {
     throw new Error(`Truncated JUnit XML: unclosed <${skipElement}> element`);
   }
-  if (activeFailureTag !== null) {
-    throw new Error(`Truncated JUnit XML: unclosed <${activeFailureTag}> element`);
+  if (activeChildTag !== null) {
+    throw new Error(`Truncated JUnit XML: unclosed <${activeChildTag}> element`);
   }
   if (currentCase !== null) {
     throw new Error("Truncated JUnit XML: unclosed <testcase> element");
   }
   if (openContainers.length > 0) {
-    throw new Error(`Truncated JUnit XML: unclosed <${openContainers.at(-1)}> element`);
+    throw new Error(`Truncated JUnit XML: unclosed <${openContainers.at(-1).tag}> element`);
   }
   if (!hasRootMarker) {
     throw new Error("Invalid JUnit XML: missing <testsuites>, <testsuite>, or <testcase> element");
@@ -620,6 +660,15 @@ export function evaluateStage1Exit(params) {
       widenToFullSuite: true,
       exitCode: 5,
       reason: "pytest_no_tests_collected_exit_5",
+    };
+  }
+  if (normalizedRunner === "nextest" && exitCode === 5) {
+    return {
+      ok: false,
+      action: "widen",
+      widenToFullSuite: true,
+      exitCode: 5,
+      reason: "nextest_rerun_tests_outstanding_exit_5",
     };
   }
   if (
@@ -708,7 +757,7 @@ export function isPlaywrightLastFailedFileNonEmpty(filePath, options = {}) {
           }
         }
       }
-      if (recordedProjects.length > 0 && !recordedProjects.includes(expectedProject)) {
+      if (recordedProjects.length === 0 || !recordedProjects.includes(expectedProject)) {
         return false;
       }
     }
@@ -803,6 +852,71 @@ function extractFileAndName(entry) {
 
 function escapeNextestLiteral(val) {
   return String(val).replaceAll("\\", "\\\\").replaceAll(")", "\\)").replaceAll(",", "\\,");
+}
+
+const PYTEST_K_RESERVED = new Set(["and", "or", "not"]);
+
+function resolveDottedPytestNodeId(repoDir, dottedName, testName) {
+  if (typeof repoDir !== "string" || !repoDir.trim()) return "";
+  if (typeof dottedName !== "string" || !dottedName.trim()) return "";
+  const trimmed = dottedName.trim();
+  if (trimmed.includes("/") || trimmed.includes("\\")) return "";
+  const segments = trimmed.split(".");
+  if (segments.length === 0 || segments.some((s) => !s || s === "." || s === "..")) {
+    return "";
+  }
+  const absRepo = resolve(repoDir);
+  for (let prefixLen = segments.length; prefixLen >= 1; prefixLen -= 1) {
+    const relPy = `${segments.slice(0, prefixLen).join("/")}.py`;
+    const absPy = resolve(absRepo, relPy);
+    if (isPathInsideDir(absPy, absRepo) && existsSync(absPy)) {
+      const classParts = segments.slice(prefixLen);
+      const parts = [relPy, ...classParts];
+      if (testName) parts.push(testName);
+      return parts.join("::");
+    }
+  }
+  return "";
+}
+
+function sanitizePytestKeywordToken(rawName) {
+  if (typeof rawName !== "string") return "";
+  const stripped = rawName.replace(/\[[\s\S]*$/, "").trim();
+  if (!stripped) return "";
+  if (/^[A-Za-z_][A-Za-z0-9_]*$/.test(stripped)) {
+    return PYTEST_K_RESERVED.has(stripped.toLowerCase()) ? "" : stripped;
+  }
+  const tokens = stripped.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? [];
+  const safeTokens = tokens.filter((tok) => !PYTEST_K_RESERVED.has(tok.toLowerCase()));
+  return safeTokens.length > 0 ? safeTokens[safeTokens.length - 1] : "";
+}
+
+function normalizeGoPackageCandidate(raw) {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  const normalized = trimmed.replaceAll("\\", "/");
+  if (/\.go$/i.test(normalized)) {
+    const dir = posix.dirname(normalized);
+    if (!dir || dir === ".") return ".";
+    if (dir.startsWith("./") || dir.startsWith("../") || dir.startsWith("/")) {
+      return dir;
+    }
+    return `./${dir}`;
+  }
+  return trimmed;
+}
+
+function resolveGoPackageTarget(entry) {
+  const testId = typeof entry.testId === "string" ? entry.testId.trim() : "";
+  const sepIdx = testId.indexOf("::");
+  const testIdPrefix = sepIdx > 0 ? testId.slice(0, sepIdx).trim() : "";
+  const candidates = [entry.packageName, entry.classname, entry.file, testIdPrefix];
+  for (const candidate of candidates) {
+    const resolved = normalizeGoPackageCandidate(candidate);
+    if (resolved) return resolved;
+  }
+  return "./...";
 }
 
 export function buildStage1Plan(params) {
@@ -1011,61 +1125,72 @@ export function buildStage1Plan(params) {
       }
       flushBatch();
     } else if (runner === "pytest") {
-      const nodeIds = [];
-      const seenNodes = new Set();
-      const kNames = [];
-      const seenK = new Set();
-      for (const t of group) {
-        const tid = typeof t.testId === "string" ? t.testId.trim() : "";
-        const rawFile = typeof t.file === "string" ? t.file.trim() : "";
-        const { name } = extractFileAndName(t);
-        const tidFilePart = tid.includes("::") ? tid.slice(0, tid.indexOf("::")).trim() : tid;
-
-        let validNodeId = "";
-        if (rawFile && /\.py$/i.test(rawFile)) {
-          validNodeId = tid.startsWith(`${rawFile}::`)
-            ? tid
-            : name
-              ? `${rawFile}::${name}`
-              : rawFile;
-        } else if (tidFilePart && /\.py$/i.test(tidFilePart)) {
-          validNodeId = tid;
-        }
-
-        if (validNodeId) {
-          if (!seenNodes.has(validNodeId)) {
-            seenNodes.add(validNodeId);
-            nodeIds.push(validNodeId);
-          }
-        } else if (name && !seenK.has(name)) {
-          seenK.add(name);
-          kNames.push(name);
-        }
-      }
-      if (nodeIds.length > 0 && kNames.length === 0) {
-        commands = [["pytest", ...nodeIds, "-x"]];
-      } else if (nodeIds.length > 0 && kNames.length > 0) {
-        commands = [
-          ["pytest", ...nodeIds, "-x"],
-          ["pytest", "-k", kNames.join(" or "), "-x"],
-        ];
-      } else if (kNames.length > 0) {
-        mode = "keyword-filter";
-        commands = [["pytest", "-k", kNames.join(" or "), "-x"]];
-      } else if (hasValidPytestCache) {
+      if (hasValidPytestCache) {
         mode = "native-last-failed";
         commands = [["pytest", "--lf", "--lfnf=none", "-x"]];
       } else {
-        minExpectedTests = 0;
-        commands = [];
-        warnings.push("no_valid_pytest_targets_or_cache");
+        const nodeIds = [];
+        const seenNodes = new Set();
+        const kNames = [];
+        const seenK = new Set();
+        for (const t of group) {
+          const tid = typeof t.testId === "string" ? t.testId.trim() : "";
+          const rawFile = typeof t.file === "string" ? t.file.trim() : "";
+          const rawClassname = typeof t.classname === "string" ? t.classname.trim() : "";
+          const { name } = extractFileAndName(t);
+          const tidFilePart = tid.includes("::") ? tid.slice(0, tid.indexOf("::")).trim() : tid;
+
+          let validNodeId = "";
+          if (rawFile && /\.py$/i.test(rawFile)) {
+            validNodeId = tid.startsWith(`${rawFile}::`)
+              ? tid
+              : name
+                ? `${rawFile}::${name}`
+                : rawFile;
+          } else if (tidFilePart && /\.py$/i.test(tidFilePart)) {
+            validNodeId = tid;
+          } else if (repoDir) {
+            const dottedCandidate = rawClassname || (tid.includes("::") ? tidFilePart : "");
+            if (dottedCandidate) {
+              validNodeId = resolveDottedPytestNodeId(repoDir, dottedCandidate, name);
+            }
+          }
+
+          if (validNodeId) {
+            if (!seenNodes.has(validNodeId)) {
+              seenNodes.add(validNodeId);
+              nodeIds.push(validNodeId);
+            }
+          } else {
+            const safeK = sanitizePytestKeywordToken(name);
+            if (safeK && !seenK.has(safeK)) {
+              seenK.add(safeK);
+              kNames.push(safeK);
+            }
+          }
+        }
+        if (nodeIds.length > 0 && kNames.length === 0) {
+          commands = [["pytest", ...nodeIds, "-x"]];
+        } else if (nodeIds.length > 0 && kNames.length > 0) {
+          commands = [
+            ["pytest", ...nodeIds, "-x"],
+            ["pytest", "-k", kNames.join(" or "), "-x"],
+          ];
+        } else if (kNames.length > 0) {
+          mode = "keyword-filter";
+          commands = [["pytest", "-k", kNames.join(" or "), "-x"]];
+        } else {
+          minExpectedTests = 0;
+          commands = [];
+          warnings.push("no_valid_pytest_targets_or_cache");
+        }
       }
     } else if (runner === "go") {
       // Group slash-free top-level tests with | per package; emit per-subtest ^A$/^B$ commands
       const byPkg = new Map();
       for (const t of group) {
-        const { file, name } = extractFileAndName(t);
-        const pkg = (typeof t.packageName === "string" && t.packageName.trim()) || file || "./...";
+        const { name } = extractFileAndName(t);
+        const pkg = resolveGoPackageTarget(t);
         if (!name) continue;
         if (!byPkg.has(pkg)) byPkg.set(pkg, { topLevel: [], subtests: [] });
         const bucket = byPkg.get(pkg);
@@ -1395,6 +1520,152 @@ function collectDirImmediateGlobals(repoDir, dirAbs, collector, excludedAbsList)
   }
 }
 
+function listGitIgnoredGlobalFiles(repoDir, excludedAbsList) {
+  const skipPathspecs = [...DIGEST_SKIP_DIRS].flatMap((d) => [
+    `:(exclude)${d}`,
+    `:(exclude,glob)**/${d}/**`,
+  ]);
+  const res = spawnSync(
+    "git",
+    ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ".", ...skipPathspecs],
+    {
+      cwd: repoDir,
+      encoding: "utf8",
+      env: sanitizedEnv(),
+      maxBuffer: 64 * 1024 * 1024,
+    },
+  );
+  if (res.status !== 0) {
+    return [];
+  }
+  const found = [];
+  for (const raw of res.stdout.split("\0")) {
+    if (!raw) continue;
+    const rel = normalizeRepoPath(raw);
+    if (!rel || rel.startsWith("../")) continue;
+    if (shouldSkipDigestFilename(basename(rel))) continue;
+    if (hasSkippedDirSegment(rel, DIGEST_SKIP_DIRS)) continue;
+    if (!isGlobalInvalidationPath(rel)) continue;
+    const abs = resolve(repoDir, rel);
+    if (isExcludedAbs(abs, excludedAbsList)) continue;
+    try {
+      if (statSync(abs).isFile()) {
+        found.push(rel);
+      }
+    } catch {
+      // Dangling symlink or disappeared file
+    }
+  }
+  return found;
+}
+
+function collectGitSubmoduleEntries(repoDir, excludedAbsList) {
+  const stageRes = spawnSync("git", ["ls-files", "-z", "--stage"], {
+    cwd: repoDir,
+    encoding: "utf8",
+    env: sanitizedEnv(),
+    maxBuffer: 64 * 1024 * 1024,
+  });
+  if (stageRes.status !== 0 || !stageRes.stdout) {
+    return null;
+  }
+  const gitlinks = [];
+  for (const record of stageRes.stdout.split("\0")) {
+    if (!record || !record.startsWith("160000 ")) continue;
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx < 0) continue;
+    const meta = record.slice(0, tabIdx).split(" ");
+    const indexSha = meta[1] ?? "";
+    const rel = normalizeRepoPath(record.slice(tabIdx + 1));
+    if (!rel || rel.startsWith("../")) continue;
+    if (hasSkippedDirSegment(rel, GIT_ALWAYS_SKIP_DIRS)) continue;
+    const abs = resolve(repoDir, rel);
+    if (isExcludedAbs(abs, excludedAbsList)) continue;
+    gitlinks.push({ path: rel, indexSha, abs });
+  }
+  if (gitlinks.length === 0) {
+    return null;
+  }
+  gitlinks.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+  const subStatusRes = spawnSync("git", ["submodule", "status", "--recursive"], {
+    cwd: repoDir,
+    encoding: "utf8",
+    env: sanitizedEnv(),
+    maxBuffer: 16 * 1024 * 1024,
+  });
+  const recursiveStatus = subStatusRes.status === 0 ? subStatusRes.stdout : "";
+  return { gitlinks, recursiveStatus };
+}
+
+function hashGitSubmoduleState(hash, submoduleInfo, chunkBuf) {
+  if (!submoduleInfo || submoduleInfo.gitlinks.length === 0) return;
+  hash.update(`submodules:${submoduleInfo.gitlinks.length}\0`);
+  hashLengthPrefixedString(hash, submoduleInfo.recursiveStatus);
+  for (const link of submoduleInfo.gitlinks) {
+    hashLengthPrefixedString(hash, link.path);
+    hashLengthPrefixedString(hash, link.indexSha);
+    if (!existsSync(link.abs)) {
+      hashLengthPrefixedString(hash, "missing");
+      continue;
+    }
+    const headRes = runGit(link.abs, ["rev-parse", "HEAD"]);
+    hashLengthPrefixedString(hash, headRes.status === 0 ? headRes.stdout.trim() : "uninitialized");
+    const statusRes = spawnSync(
+      "git",
+      ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z"],
+      {
+        cwd: link.abs,
+        encoding: "utf8",
+        env: sanitizedEnv(),
+        maxBuffer: 16 * 1024 * 1024,
+      },
+    );
+    const statusOut = statusRes.status === 0 ? statusRes.stdout : "";
+    hashLengthPrefixedString(hash, statusOut);
+    if (statusOut.length > 0) {
+      const diffRes = spawnSync(
+        "git",
+        ["-c", "core.quotepath=false", "diff", "--no-color", "HEAD"],
+        {
+          cwd: link.abs,
+          encoding: "utf8",
+          env: sanitizedEnv(),
+          maxBuffer: 32 * 1024 * 1024,
+        },
+      );
+      hashLengthPrefixedString(hash, diffRes.status === 0 ? diffRes.stdout : "");
+      const untrackedRes = spawnSync(
+        "git",
+        ["ls-files", "-z", "--others", "--exclude-standard"],
+        {
+          cwd: link.abs,
+          encoding: "utf8",
+          env: sanitizedEnv(),
+          maxBuffer: 16 * 1024 * 1024,
+        },
+      );
+      if (untrackedRes.status === 0 && untrackedRes.stdout) {
+        const untracked = untrackedRes.stdout
+          .split("\0")
+          .map((p) => normalizeRepoPath(p))
+          .filter(Boolean)
+          .sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+        hash.update(`sub-untracked:${untracked.length}\0`);
+        for (const rel of untracked) {
+          const fileAbs = resolve(link.abs, rel);
+          try {
+            if (statSync(fileAbs).isFile()) {
+              hashFileLengthPrefixed(hash, `${link.path}/${rel}`, fileAbs, chunkBuf);
+            }
+          } catch {
+            // Skip vanished file
+          }
+        }
+      }
+    }
+  }
+}
+
 function listGitWorkingTreeFiles(repoDir, excludedAbsList) {
   const inside = runGit(repoDir, ["rev-parse", "--is-inside-work-tree"]);
   if (inside.status !== 0 || inside.stdout.trim() !== "true") {
@@ -1551,6 +1822,8 @@ export function computeWorkingTreeDigest(params) {
   }
 
   const gitFiles = listGitWorkingTreeFiles(repoDir, excludedAbsList);
+  const submoduleInfo =
+    gitFiles !== null ? collectGitSubmoduleEntries(repoDir, excludedAbsList) : null;
 
   // Always fold global invalidation files across repo working tree (incl. gitignored & symlinked .env*)
   const globalSet = new Set();
@@ -1568,6 +1841,9 @@ export function computeWorkingTreeDigest(params) {
           manifestDirs.add(parent);
         }
       }
+    }
+    for (const rel of listGitIgnoredGlobalFiles(repoDir, excludedAbsList)) {
+      globalSet.add(rel);
     }
     for (const dirAbs of manifestDirs) {
       collectDirImmediateGlobals(repoDir, dirAbs, globalSet, excludedAbsList);
@@ -1715,6 +1991,7 @@ export function computeWorkingTreeDigest(params) {
     const abs = resolve(repoDir, rel);
     hashFileLengthPrefixed(hash, rel, abs, chunkBuf);
   }
+  hashGitSubmoduleState(hash, submoduleInfo, chunkBuf);
 
   return {
     digest: hash.digest("hex"),
@@ -1723,6 +2000,87 @@ export function computeWorkingTreeDigest(params) {
     globalFilesIncluded,
     filesHashed,
   };
+}
+
+export function normalizeCoveragePolicy(opts) {
+  if (!opts || typeof opts !== "object") return null;
+  const rawBaseline =
+    opts.baselineCoverage !== undefined
+      ? opts.baselineCoverage
+      : opts.baseline !== undefined
+        ? opts.baseline
+        : opts["baseline-coverage"];
+  if (rawBaseline === undefined || rawBaseline === null) return null;
+  if (typeof rawBaseline === "string" && rawBaseline.trim() === "") return null;
+  const baselineCoverage = Number(rawBaseline);
+  if (!Number.isFinite(baselineCoverage)) return null;
+  const rawMetric = opts.coverageMetric ?? opts.metric ?? opts["coverage-metric"] ?? "line";
+  const coverageMetric = String(rawMetric).trim().toLowerCase() || "line";
+  const freshbrew = Boolean(opts.freshbrew);
+  const rawMaxDrop = opts.maxDropPp !== undefined ? opts.maxDropPp : opts["max-drop-pp"];
+  const maxDropPp =
+    rawMaxDrop === undefined ||
+    rawMaxDrop === null ||
+    (typeof rawMaxDrop === "string" && rawMaxDrop.trim() === "")
+      ? freshbrew
+        ? 2.5
+        : 0.5
+      : Number(rawMaxDrop);
+  if (!Number.isFinite(maxDropPp)) return null;
+  return {
+    baselineCoverage,
+    coverageMetric,
+    maxDropPp,
+    freshbrew,
+  };
+}
+
+function coveragePoliciesEqual(a, b) {
+  if (a === null && b === null) return true;
+  if (a === null || b === null) return false;
+  return (
+    a.baselineCoverage === b.baselineCoverage &&
+    a.coverageMetric === b.coverageMetric &&
+    a.maxDropPp === b.maxDropPp &&
+    a.freshbrew === b.freshbrew
+  );
+}
+
+function validateCliCoverageOptions(opts) {
+  const rawMetric = opts["coverage-metric"] ?? "line";
+  const coverageMetric = typeof rawMetric === "string" ? rawMetric.trim().toLowerCase() : "";
+  if (coverageMetric !== "line" && coverageMetric !== "branch") {
+    return {
+      ok: false,
+      error: `Usage error: --coverage-metric must be "line" or "branch" (got "${rawMetric}")`,
+    };
+  }
+  const rawMaxDrop =
+    typeof opts["max-drop-pp"] === "string"
+      ? opts["max-drop-pp"]
+      : opts.freshbrew
+        ? "2.5"
+        : "0.5";
+  const maxDropPp = parseStrictNumber(rawMaxDrop, { min: 0, max: 5.0 });
+  if (maxDropPp === null) {
+    return { ok: false, error: "Usage error: --max-drop-pp must be between 0 and 5.0" };
+  }
+  if (typeof opts["baseline-coverage"] === "string") {
+    const baselineCoverage = parseStrictNumber(opts["baseline-coverage"], { min: 0, max: 100 });
+    if (baselineCoverage === null) {
+      return { ok: false, error: "Usage error: --baseline-coverage must be a number in [0, 100]" };
+    }
+    return {
+      ok: true,
+      coveragePolicy: {
+        baselineCoverage,
+        coverageMetric,
+        maxDropPp,
+        freshbrew: Boolean(opts.freshbrew),
+      },
+    };
+  }
+  return { ok: true, coveragePolicy: null };
 }
 
 export function evaluateStepReuse(record, options) {
@@ -1736,6 +2094,7 @@ export function evaluateStepReuse(record, options) {
     minTests = null,
     nowMs = Date.now(),
     ttlSeconds = null,
+    coveragePolicy = null,
   } = options ?? {};
   if (record.status !== "pass") return { reusable: false, reason: "status_not_pass" };
   if (record.exitCode !== 0) return { reusable: false, reason: "non_zero_exit" };
@@ -1806,6 +2165,24 @@ export function evaluateStepReuse(record, options) {
   const ageMs = nowMs - cachedAtMs;
   if (!Number.isFinite(ageMs) || ageMs < -60_000 || ageMs > effectiveTtl * 1000) {
     return { reusable: false, reason: "step_expired" };
+  }
+  const expectedCoveragePolicy = normalizeCoveragePolicy(coveragePolicy ?? null);
+  if (expectedCoveragePolicy !== null && !Object.hasOwn(record, "coveragePolicy")) {
+    return { reusable: false, reason: "coverage_policy_mismatch" };
+  }
+  const rawRecordedCoveragePolicy = Object.hasOwn(record, "coveragePolicy")
+    ? record.coveragePolicy
+    : null;
+  const recordedCoveragePolicy = normalizeCoveragePolicy(rawRecordedCoveragePolicy ?? null);
+  if (
+    rawRecordedCoveragePolicy !== null &&
+    rawRecordedCoveragePolicy !== undefined &&
+    recordedCoveragePolicy === null
+  ) {
+    return { reusable: false, reason: "coverage_policy_mismatch" };
+  }
+  if (!coveragePoliciesEqual(recordedCoveragePolicy, expectedCoveragePolicy)) {
+    return { reusable: false, reason: "coverage_policy_mismatch" };
   }
   return { reusable: true, reason: null };
 }
@@ -1879,14 +2256,30 @@ function readStateLockOwner(lockDir) {
   }
 }
 
-function releaseStateLock(lockDir, expectedPid, expectedToken) {
+function releaseStateLock(lockDir, expectedPid, expectedToken, expectedIno = null) {
   try {
+    let curStat;
+    try {
+      curStat = statSync(lockDir, { bigint: true });
+    } catch {
+      return;
+    }
+    if (
+      typeof expectedIno === "bigint" &&
+      expectedIno !== 0n &&
+      curStat.ino !== expectedIno
+    ) {
+      return;
+    }
     const owner = readStateLockOwner(lockDir);
     if (
-      owner &&
-      owner.hostname === hostname() &&
-      Number.isInteger(owner.pid) &&
-      (owner.pid !== expectedPid || (owner.token && owner.token !== expectedToken))
+      !owner ||
+      owner.hostname !== hostname() ||
+      !Number.isInteger(owner.pid) ||
+      owner.pid !== expectedPid ||
+      typeof owner.token !== "string" ||
+      !owner.token ||
+      owner.token !== expectedToken
     ) {
       return;
     }
@@ -1897,7 +2290,7 @@ function releaseStateLock(lockDir, expectedPid, expectedToken) {
 }
 
 export async function withGateStateLock(stateFile, fn, options = {}) {
-  const { timeoutMs = 15_000, staleMs = 30_000 } = options ?? {};
+  const { timeoutMs = 15_000, staleMs = 30_000, allowForeignHostReclaim = false } = options ?? {};
   const parentDir = dirname(resolve(stateFile));
   mkdirSync(parentDir, { recursive: true });
   const lockDir = `${resolve(stateFile)}.lock`;
@@ -1909,17 +2302,35 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
 
   while (true) {
     let acquired = false;
+    let acquiredIno = null;
     try {
       mkdirSync(lockDir);
       acquired = true;
+      acquiredIno = statSync(lockDir, { bigint: true }).ino;
     } catch (err) {
+      if (acquired) {
+        releaseStateLock(lockDir, process.pid, token, acquiredIno);
+      }
       if (!err || err.code !== "EEXIST") {
         throw err;
       }
     }
 
     if (acquired) {
+      const verifyLockInode = () => {
+        if (typeof acquiredIno !== "bigint" || acquiredIno === 0n) return;
+        let curIno;
+        try {
+          curIno = statSync(lockDir, { bigint: true }).ino;
+        } catch {
+          throw new Error(`Lost gate state lock directory before operation: ${lockDir}`);
+        }
+        if (curIno !== acquiredIno) {
+          throw new Error(`Lost gate state lock ownership (inode changed): ${lockDir}`);
+        }
+      };
       const assertLockOwned = () => {
+        verifyLockInode();
         const currentOwner = readStateLockOwner(lockDir);
         if (
           !currentOwner ||
@@ -1954,6 +2365,7 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
         }
       };
       try {
+        verifyLockInode();
         writeFileAtomic(
           ownerPath,
           `${JSON.stringify(
@@ -1969,7 +2381,7 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
         );
         return await fn({ lockDir, token, assertLockOwned, writeAtomicFenced });
       } finally {
-        releaseStateLock(lockDir, process.pid, token);
+        releaseStateLock(lockDir, process.pid, token, acquiredIno);
       }
     }
 
@@ -1987,6 +2399,8 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
     const lockAgeMs = stat ? now - Number(stat.mtimeMs) : 0;
     const ownerAgeMs =
       owner && Number.isFinite(owner.acquiredAtMs) ? now - owner.acquiredAtMs : lockAgeMs;
+    const isForeignHostOwner =
+      owner !== null && typeof owner.hostname === "string" && owner.hostname !== hostname();
     const isAliveLocalPid =
       owner &&
       owner.hostname === hostname() &&
@@ -1997,12 +2411,31 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
       owner.hostname === hostname() &&
       Number.isInteger(owner.pid) &&
       !isPidAlive(owner.pid);
-    const isExpiredByAge =
-      !isAliveLocalPid &&
-      ((owner !== null && ownerAgeMs > effectiveStaleMs) ||
-        (owner === null && lockAgeMs > Math.min(5_000, effectiveStaleMs)));
 
-    if (stat && (isDeadLocalPid || isExpiredByAge)) {
+    if (isForeignHostOwner && !allowForeignHostReclaim && ownerAgeMs > effectiveStaleMs) {
+      throw new Error(
+        `Refusing to reclaim foreign-host gate state lock owned by "${owner.hostname}" (gate state locks are host-local): ${lockDir}`,
+      );
+    }
+
+    const isOrphanEmptyExpired =
+      owner === null && lockAgeMs > Math.min(5_000, effectiveStaleMs);
+    const isForeignReclaimAllowed =
+      isForeignHostOwner && allowForeignHostReclaim && ownerAgeMs > effectiveStaleMs;
+    const isMalformedLocalOwnerExpired =
+      owner !== null &&
+      !isForeignHostOwner &&
+      !isAliveLocalPid &&
+      !isDeadLocalPid &&
+      ownerAgeMs > effectiveStaleMs;
+
+    if (
+      stat &&
+      (isDeadLocalPid ||
+        isOrphanEmptyExpired ||
+        isForeignReclaimAllowed ||
+        isMalformedLocalOwnerExpired)
+    ) {
       const guardDir = `${lockDir}.reclaim-guard-${stat.ino ?? 0n}`;
       let guardHeld = false;
       try {
@@ -2033,9 +2466,15 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
             curOwner.hostname === hostname() &&
             Number.isInteger(curOwner.pid) &&
             isPidAlive(curOwner.pid);
+          const curForeignBlocked =
+            curOwner !== null &&
+            typeof curOwner.hostname === "string" &&
+            curOwner.hostname !== hostname() &&
+            !allowForeignHostReclaim;
           if (
             curIno !== null &&
             !curAliveLocal &&
+            !curForeignBlocked &&
             (stat.ino === 0n || curIno === stat.ino)
           ) {
             reclaimSeq += 1;
@@ -2059,6 +2498,11 @@ export async function withGateStateLock(stateFile, fn, options = {}) {
     }
 
     if (Date.now() >= deadline) {
+      if (isForeignHostOwner) {
+        throw new Error(
+          `Timed out waiting for foreign-host gate state lock owned by "${owner.hostname}" (gate state locks are host-local): ${lockDir}`,
+        );
+      }
       throw new Error(`Timed out waiting for gate state lock: ${lockDir}`);
     }
     await sleep(10 + Math.floor(Math.random() * 20));
@@ -2208,7 +2652,6 @@ export function computeLptShards(params) {
 
   const bootCap =
     safeBootSec > 0 ? Math.floor(totalDuration / (2 * safeBootSec)) : requestedShards;
-  const breakEvenMet = requestedShards <= 1 || safeBootSec <= 0 || bootCap >= 2;
   const maxCandidateK = Math.max(
     1,
     Math.min(requestedShards, Math.max(1, bootCap), Math.max(1, weighted.length)),
@@ -2236,21 +2679,31 @@ export function computeLptShards(params) {
 
   let bestK = 1;
   let bestResult = runLpt(1);
-  let bestWall = bestResult.makespan + safeBootSec;
   for (let k = 2; k <= maxCandidateK; k += 1) {
     const res = runLpt(k);
-    const wall = res.makespan + safeBootSec;
-    if (wall < bestWall - 1e-9) {
+    const reduction = bestResult.makespan - res.makespan;
+    const addedShards = k - bestK;
+    const meetsMarginalGain =
+      safeBootSec > 0
+        ? reduction > 1e-9 && reduction + 1e-9 >= addedShards * safeBootSec
+        : reduction > 1e-9;
+    if (meetsMarginalGain) {
       bestK = k;
       bestResult = res;
-      bestWall = wall;
     }
   }
 
   const effectiveShards = bestK;
   const buckets = bestResult.buckets;
   const makespan = bestResult.makespan;
-  const minBreakEvenDuration = 2 * requestedShards * safeBootSec;
+  const minBreakEvenDuration =
+    effectiveShards > 1
+      ? 2 * effectiveShards * safeBootSec
+      : 2 * requestedShards * safeBootSec;
+  const breakEvenMet =
+    requestedShards <= 1 ||
+    safeBootSec <= 0 ||
+    (effectiveShards > 1 && totalDuration + 1e-9 >= minBreakEvenDuration);
   const stragglerCap = bestK;
   const stragglerCapped = breakEvenMet && bestK < maxCandidateK;
 
@@ -2286,6 +2739,7 @@ export function updateDurationEwma(params) {
     stalled = false,
     criticalPressure = false,
     fullRun = false,
+    partialRun = false,
     pruneAfterMissedFullRuns = 1,
   } = params ?? {};
 
@@ -2359,7 +2813,7 @@ export function updateDurationEwma(params) {
         delete missedFullRuns[key];
       }
     }
-  } else if (Array.isArray(activeTests)) {
+  } else if (!partialRun && Array.isArray(activeTests)) {
     const activeSet = new Set(activeTests.map((t) => String(t).trim()).filter(Boolean));
     for (const key of Object.keys(durations)) {
       const presentNow = observedKeys.has(key) || activeSet.has(key);
@@ -2394,6 +2848,7 @@ export function verifyShardCompleteness(params) {
     junitFiles = [],
     shardExitCodes = null,
     requireShardExitCodes = false,
+    allowEmptyPlan = false,
   } = params ?? {};
   const plannedSet = new Set(
     (Array.isArray(plannedTests) ? plannedTests : [])
@@ -2476,6 +2931,8 @@ export function verifyShardCompleteness(params) {
     reason = "truncated_junit_xml";
   } else if (unreadableFiles.length > 0) {
     reason = "unreadable_junit_xml";
+  } else if (plannedSet.size === 0 && !allowEmptyPlan) {
+    reason = "empty_planned_tests";
   } else if (failedIds.length > 0) {
     reason = "failed_testcases";
   } else if (notRun.length > 0 || runTwice.length > 0 || notSelected.length > 0) {
@@ -2532,14 +2989,15 @@ export function computeProofStampKey(params) {
     declaredEnvDigest = null,
     coveragePolicy = null,
   } = params ?? {};
-  const normalizedCoveragePolicy =
-    coveragePolicy && typeof coveragePolicy === "object"
-      ? {
-          metric: String(coveragePolicy.metric || "line"),
-          baseline: Number(coveragePolicy.baseline),
-          maxDropPp: Number(coveragePolicy.maxDropPp),
-        }
-      : null;
+  const normCov = normalizeCoveragePolicy(coveragePolicy);
+  const normalizedCoveragePolicy = normCov
+    ? {
+        metric: normCov.coverageMetric,
+        baseline: normCov.baselineCoverage,
+        maxDropPp: normCov.maxDropPp,
+        freshbrew: normCov.freshbrew,
+      }
+    : null;
   const payload = JSON.stringify({
     schemaVersion: 2,
     treeHash: String(treeHash),
@@ -2706,9 +3164,23 @@ function compileRegexPatternArray(value, fieldLabel, sourceLabel) {
   return compiled;
 }
 
+const ALLOWED_GATE_PLAN_KEYS = new Set([
+  "baseRef",
+  "docsPatterns",
+  "globalEscalation",
+  "tiers",
+]);
+
 export function validateGatePlanConfig(parsed, sourceLabel = ".gate-plan.json") {
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
     throw new Error(`Gate plan config must be a JSON object: ${sourceLabel}`);
+  }
+  for (const key of Object.keys(parsed)) {
+    if (!ALLOWED_GATE_PLAN_KEYS.has(key)) {
+      throw new Error(
+        `Unknown key "${key}" in ${sourceLabel}: allowed top-level keys are baseRef, docsPatterns, globalEscalation, tiers`,
+      );
+    }
   }
   if (parsed.baseRef !== undefined) {
     if (typeof parsed.baseRef !== "string" || parsed.baseRef.trim().length === 0) {
@@ -2730,8 +3202,14 @@ export function validateGatePlanConfig(parsed, sourceLabel = ".gate-plan.json") 
         `Invalid "tiers" in ${sourceLabel}: must be a plain object mapping tier names to regex arrays`,
       );
     }
+    const tierEntries = Object.entries(parsed.tiers);
+    if (tierEntries.length === 0) {
+      throw new Error(
+        `Invalid "tiers" in ${sourceLabel}: must define at least one tier`,
+      );
+    }
     tiers = [];
-    for (const [tierName, patterns] of Object.entries(parsed.tiers)) {
+    for (const [tierName, patterns] of tierEntries) {
       if (tierName.trim().length === 0) {
         throw new Error(
           `Invalid tier name ${JSON.stringify(tierName)} in "tiers" (${sourceLabel}): must be non-empty`,
@@ -2876,6 +3354,9 @@ export function isDocsPath(filePath, docsPatterns = DEFAULT_DOCS_PATTERNS) {
   if (DOCS_DENY_BASENAME_PATTERNS.some((re) => re.test(baseLower))) {
     return false;
   }
+  if (DOCS_DENY_PATH_PATTERNS.some((re) => re.test(norm))) {
+    return false;
+  }
   if (DOCS_DENY_EXT_RE.test(norm)) {
     return false;
   }
@@ -2888,7 +3369,14 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
   const requestedParser = planCtx.parser ?? opts.parser ?? "auto";
   const minTests = planCtx.minTests ?? 1;
   const stampTtlSec = planCtx.stampTtlSec ?? null;
-  const coveragePolicy = planCtx.coveragePolicy ?? null;
+  const coveragePolicy =
+    planCtx.coveragePolicy !== undefined
+      ? normalizeCoveragePolicy(
+          planCtx.coveragePolicy
+            ? { freshbrew: Boolean(opts.freshbrew), ...planCtx.coveragePolicy }
+            : null,
+        )
+      : normalizeCoveragePolicy(opts);
   const envObj = planCtx.envObj ?? process.env;
   const { compiled, configUsed } = loadGatePlanConfig(
     repoDir,
@@ -2913,33 +3401,44 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
   const baseRef = detectBaseRef(repoDir, opts.base ?? null, compiled?.baseRef ?? null);
   const changedSet = new Set();
   let diffFailed = false;
+  let indeterminateScope = false;
 
   if (baseRef) {
-    let diffRes = runGit(repoDir, [
-      "-c",
-      "core.quotepath=false",
-      "diff",
-      "--name-only",
-      "--no-renames",
-      `${baseRef}...HEAD`,
+    const baseCommitProbe = runGit(repoDir, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "--end-of-options",
+      `${baseRef}^{commit}`,
     ]);
-    if (diffRes.status !== 0) {
-      diffRes = runGit(repoDir, [
-        "-c",
-        "core.quotepath=false",
-        "diff",
-        "--name-only",
-        "--no-renames",
-        `${baseRef}..HEAD`,
-      ]);
-    }
-    if (diffRes.status === 0) {
-      for (const line of diffRes.stdout.split(/\r?\n/)) {
-        const norm = normalizeRepoPath(line);
-        if (norm) changedSet.add(norm);
-      }
-    } else {
+    if (baseCommitProbe.status !== 0) {
       diffFailed = true;
+    } else {
+      const mbRes = runGit(repoDir, ["merge-base", "--end-of-options", baseRef, "HEAD"]);
+      const mergeBaseSha = mbRes.status === 0 ? mbRes.stdout.trim() : "";
+      if (!mergeBaseSha) {
+        indeterminateScope = true;
+      } else {
+        const diffRes = runGit(repoDir, [
+          "-c",
+          "core.quotepath=false",
+          "diff",
+          "--name-only",
+          "--no-renames",
+          "--end-of-options",
+          mergeBaseSha,
+          "HEAD",
+          "--",
+        ]);
+        if (diffRes.status === 0) {
+          for (const line of diffRes.stdout.split(/\r?\n/)) {
+            const norm = normalizeRepoPath(line);
+            if (norm) changedSet.add(norm);
+          }
+        } else {
+          diffFailed = true;
+        }
+      }
     }
   }
 
@@ -2971,7 +3470,7 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
 
   const docsPatterns =
     compiled?.docsPatterns && compiled.docsPatterns.length > 0
-      ? compiled.docsPatterns
+      ? [...DEFAULT_DOCS_PATTERNS, ...compiled.docsPatterns]
       : DEFAULT_DOCS_PATTERNS;
   const globalEscalationRegexes = compiled?.globalEscalation ?? [];
   const escalationMatches =
@@ -2981,6 +3480,7 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
 
   const docsOnly =
     !diffFailed &&
+    !indeterminateScope &&
     changedFiles.length > 0 &&
     escalationMatches.length === 0 &&
     changedFiles.every((filePath) => isDocsPath(filePath, docsPatterns));
@@ -2991,7 +3491,11 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
   if (compiled?.tiers) {
     const compiledTiers = compiled.tiers;
     const allTierNames = compiledTiers.map((t) => t.tierName);
-    if (diffFailed) {
+    if (indeterminateScope) {
+      selectedTiers = allTierNames;
+      escalated = true;
+      escalationReason = "indeterminate_merge_base";
+    } else if (diffFailed) {
       selectedTiers = allTierNames;
       escalated = true;
       escalationReason = "git_diff_failed";
@@ -3026,6 +3530,9 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
         selectedTiers = allTierNames.filter((t) => matchedTiers.has(t));
       }
     }
+  } else if (indeterminateScope) {
+    escalated = true;
+    escalationReason = "indeterminate_merge_base";
   } else if (diffFailed) {
     escalated = true;
     escalationReason = "git_diff_failed";
@@ -3085,10 +3592,13 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
     ? join(stampDir, `${treeHash}-${proofKey.slice(0, 16)}.json`)
     : null;
 
+  const resumeDisabled = Boolean(opts["no-resume"]);
   let resumeHit = false;
   let resumeReason = null;
   if (opts.resume) {
-    if (!cleanTreeVerified) {
+    if (resumeDisabled) {
+      resumeReason = "resume_disabled";
+    } else if (!cleanTreeVerified) {
       resumeReason = cleanTree.reason || "dirty_working_tree";
     } else if (!hasGateCmd || !proofKey) {
       resumeReason = "missing_gate_cmd";
@@ -3126,6 +3636,7 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
     treeHash,
     dirty,
     ...(diffFailed ? { diffFailed: true } : {}),
+    ...(indeterminateScope ? { indeterminateScope: true } : {}),
     changedFiles,
     docsOnly,
     resumeHit,
@@ -3139,59 +3650,85 @@ export function runPlanMode(opts, runnerOpt = null, planCtx = {}) {
     configUsed,
   };
 
+  if (resumeDisabled) {
+    payload.resumeDisabled = true;
+  }
+
   if (opts.resume && (typeof opts["state-file"] === "string" || typeof opts["step-id"] === "string")) {
-    const stateFile = stateFileIfActive ?? resolveStateFilePath(repoDir, opts["state-file"]);
-    const state = loadGateState(stateFile, hostFingerprint);
-    payload.stateFile = stateFile;
-    payload.stage1Plan = buildStage1Plan({
-      failedTests: state.failedTests,
-      runner: runnerOpt,
-      vitestVersion: opts["vitest-version"] ?? null,
-      vitestCachePresent: Boolean(opts["vitest-cache"]),
-      playwrightLastFailedFile: opts["last-failed-file"] ?? null,
-      playwrightProject: opts["playwright-project"] ?? null,
-      pytestLastFailedFile: opts["pytest-last-failed-file"] ?? null,
-      repoDir,
-    });
-    if (typeof opts["step-id"] === "string" && opts["step-id"].trim()) {
-      const stepId = opts["step-id"].trim();
-      const existingRecord = state.steps[stepId] ?? null;
-      if (!hasGateCmd) {
+    if (resumeDisabled) {
+      payload.stateFile = null;
+      payload.stage1Plan = {
+        hasFailedTests: false,
+        widenToFullSuite: false,
+        totalFailedTests: 0,
+        minExpectedTests: 0,
+        plans: [],
+      };
+      if (typeof opts["step-id"] === "string" && opts["step-id"].trim()) {
         payload.stepReuse = {
-          stepId,
+          stepId: opts["step-id"].trim(),
           reusable: false,
-          reason: "missing_gate_cmd",
+          reason: "resume_disabled",
           inputDigest: null,
           failOpen: true,
-          cachedRecord: existingRecord,
+          cachedRecord: null,
         };
-      } else {
-        const digestInfo =
-          computedDigestInfo ??
-          computeWorkingTreeDigest({
-            repoDir,
+      }
+    } else {
+      const stateFile = stateFileIfActive ?? resolveStateFilePath(repoDir, opts["state-file"]);
+      const state = loadGateState(stateFile, hostFingerprint);
+      payload.stateFile = stateFile;
+      payload.stage1Plan = buildStage1Plan({
+        failedTests: state.failedTests,
+        runner: runnerOpt,
+        vitestVersion: opts["vitest-version"] ?? null,
+        vitestCachePresent: Boolean(opts["vitest-cache"]),
+        playwrightLastFailedFile: opts["last-failed-file"] ?? null,
+        playwrightProject: opts["playwright-project"] ?? null,
+        pytestLastFailedFile: opts["pytest-last-failed-file"] ?? null,
+        repoDir,
+      });
+      if (typeof opts["step-id"] === "string" && opts["step-id"].trim()) {
+        const stepId = opts["step-id"].trim();
+        const existingRecord = state.steps[stepId] ?? null;
+        if (!hasGateCmd) {
+          payload.stepReuse = {
             stepId,
-            argv: canonicalArgv,
+            reusable: false,
+            reason: "missing_gate_cmd",
+            inputDigest: null,
+            failOpen: true,
+            cachedRecord: existingRecord,
+          };
+        } else {
+          const digestInfo =
+            computedDigestInfo ??
+            computeWorkingTreeDigest({
+              repoDir,
+              stepId,
+              argv: canonicalArgv,
+              hostFingerprint,
+              inputPaths: stepInputs,
+              declaredEnv: declaredEnvMap,
+              excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile, stampDir),
+            });
+          const reuseCheck = evaluateStepReuse(existingRecord, {
+            inputDigest: digestInfo.digest,
             hostFingerprint,
-            inputPaths: stepInputs,
-            declaredEnv: declaredEnvMap,
-            excludePaths: resolveDigestExcludePaths(repoDir, opts, stateFile, stampDir),
+            requestedParser,
+            minTests,
+            ttlSeconds: stampTtlSec,
+            coveragePolicy,
           });
-        const reuseCheck = evaluateStepReuse(existingRecord, {
-          inputDigest: digestInfo.digest,
-          hostFingerprint,
-          requestedParser,
-          minTests,
-          ttlSeconds: stampTtlSec,
-        });
-        payload.stepReuse = {
-          stepId,
-          reusable: reuseCheck.reusable,
-          reason: reuseCheck.reason,
-          inputDigest: digestInfo.digest,
-          failOpen: digestInfo.failOpen,
-          cachedRecord: existingRecord,
-        };
+          payload.stepReuse = {
+            stepId,
+            reusable: reuseCheck.reusable,
+            reason: reuseCheck.reason,
+            inputDigest: digestInfo.digest,
+            failOpen: digestInfo.failOpen,
+            cachedRecord: existingRecord,
+          };
+        }
       }
     }
   }
@@ -3298,6 +3835,11 @@ export async function persistGateStepState(params) {
     }
   }
 
+  const effectiveCoveragePolicy =
+    params.coveragePolicy !== undefined
+      ? normalizeCoveragePolicy(params.coveragePolicy)
+      : normalizeCoveragePolicy(opts);
+
   await withGateStateLock(stateFile, (lockCtx) => {
     const state = loadGateState(stateFile, hostFingerprint);
     const nowIso = new Date().toISOString();
@@ -3321,6 +3863,7 @@ export async function persistGateStepState(params) {
       cachedAt: nowIso,
       ttlSeconds: effectiveStampTtl ?? state.ttlSeconds ?? DEFAULT_STAMP_TTL_SEC,
       hostFingerprint,
+      coveragePolicy: effectiveCoveragePolicy,
     };
     if (baseResult.ok) {
       state.failedTests = state.failedTests.filter((t) => t && t.stepId !== stepId);
@@ -3474,15 +4017,17 @@ export function handleUpdateDurationsMode(opts, ctx) {
   }
 
   const failedIds = [...failedIdsSet].sort();
+  const isFullRun = Boolean(opts["full-run"]);
   const updated = updateDurationEwma({
     existing,
     observed,
-    activeTests,
+    activeTests: isFullRun ? activeTests : null,
     exitCode: runExitCode,
     failedTestCount: failedIds.length,
     stalled: Boolean(opts.stalled),
     criticalPressure: Boolean(opts["critical-pressure"]),
-    fullRun: Boolean(opts["full-run"]),
+    fullRun: isFullRun,
+    partialRun: !isFullRun,
   });
   if (updated.updated) {
     writeFileAtomic(
@@ -3585,6 +4130,7 @@ export function handleResumePlanMode(opts, ctx) {
     parser: ctxParser = null,
     minTests: ctxMinTests = null,
     stampTtlSec = null,
+    coveragePolicy: ctxCoveragePolicy,
     envObj = process.env,
     format,
     cliName = "gate-resume",
@@ -3610,7 +4156,54 @@ export function handleResumePlanMode(opts, ctx) {
       process.exit(2);
     }
   }
+  let coveragePolicy = null;
+  if (ctxCoveragePolicy !== undefined) {
+    coveragePolicy = normalizeCoveragePolicy(ctxCoveragePolicy);
+  } else {
+    const covCheck = validateCliCoverageOptions(opts);
+    if (!covCheck.ok) {
+      process.stderr.write(`${covCheck.error}\n`);
+      process.exit(2);
+    }
+    coveragePolicy = covCheck.coveragePolicy;
+  }
+  const resumeDisabled = Boolean(opts["no-resume"]);
   const hostFingerprint = computeDefaultHostFingerprint();
+  if (resumeDisabled) {
+    const stepId =
+      typeof opts["step-id"] === "string" && opts["step-id"].trim()
+        ? opts["step-id"].trim()
+        : null;
+    const noResumePayload = {
+      ok: true,
+      exitCode: 0,
+      resumeDisabled: true,
+      stateFile: null,
+      hostFingerprint,
+      ...(regime !== null ? { regime } : {}),
+      stage1Plan: {
+        hasFailedTests: false,
+        widenToFullSuite: false,
+        totalFailedTests: 0,
+        minExpectedTests: 0,
+        plans: [],
+      },
+      stepReuse: stepId
+        ? {
+            stepId,
+            reusable: false,
+            reason: "resume_disabled",
+            inputDigest: null,
+            failOpen: true,
+            cachedRecord: null,
+          }
+        : null,
+    };
+    if (format === "json") {
+      return flushAndExit(`${JSON.stringify(noResumePayload, null, 2)}\n`, 0);
+    }
+    return flushAndExit(`${cliName} --resume-plan: resume disabled via --no-resume\n`, 0);
+  }
   const stateFile = resolveStateFilePath(repoDir, opts["state-file"]);
   const state = loadGateState(stateFile, hostFingerprint);
   const stage1Plan = buildStage1Plan({
@@ -3668,6 +4261,7 @@ export function handleResumePlanMode(opts, ctx) {
         requestedParser,
         minTests,
         ttlSeconds: effectiveTtl,
+        coveragePolicy,
       });
       stepReuse = {
         stepId,
@@ -3709,6 +4303,7 @@ function main() {
         config: { type: "string" },
         "config-ref": { type: "string" },
         resume: { type: "boolean", default: false },
+        "no-resume": { type: "boolean", default: false },
         "resume-plan": { type: "boolean", default: false },
         "lpt-plan": { type: "boolean", default: false },
         "shard-plan": { type: "boolean", default: false },
@@ -3723,6 +4318,10 @@ function main() {
         shell: { type: "boolean", default: false },
         parser: { type: "string", default: "auto" },
         "min-tests": { type: "string", default: "1" },
+        "baseline-coverage": { type: "string" },
+        "coverage-metric": { type: "string", default: "line" },
+        "max-drop-pp": { type: "string" },
+        freshbrew: { type: "boolean", default: false },
         runner: { type: "string" },
         "vitest-version": { type: "string" },
         "vitest-cache": { type: "boolean", default: false },
@@ -3832,12 +4431,20 @@ function main() {
     process.exit(2);
   }
 
+  const covCheck = validateCliCoverageOptions(opts);
+  if (!covCheck.ok) {
+    process.stderr.write(`${covCheck.error}\n`);
+    process.exit(2);
+  }
+  const coveragePolicy = covCheck.coveragePolicy;
+
   const ctx = {
     repoDir,
     runnerOpt,
     regime,
     parser: opts.parser,
     minTests,
+    coveragePolicy,
     format,
     cliName: "gate-resume",
   };
@@ -3868,6 +4475,7 @@ function main() {
         parser: opts.parser,
         minTests,
         stampTtlSec: planStampTtlSec,
+        coveragePolicy,
         cliName: "gate-resume",
       });
     } catch (err) {

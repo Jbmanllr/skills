@@ -1913,13 +1913,13 @@ test("C8: parsers fix fresh --junit-file executedTests, ctest, pytest summary-fi
     executedTests: 12,
   });
 
-  // 2. Pytest summary-first + plural errors + xfailed + xpassed
+  // 2. Pytest summary-first + plural errors + xpassed (xfailed tracked separately, excluded from executedTests)
   assert.deepEqual(
     parseExecutedTests(
       "collected 0 items in sub-plugin\n===== 3 passed, 2 errors, 1 xfailed, 1 xpassed, 4 skipped in 0.4s =====\n",
       "pytest",
     ),
-    { parser: "pytest", executedTests: 7 },
+    { parser: "pytest", executedTests: 6, xfailedCount: 1 },
   );
 
   // 3. Go test log containing "no tests ran" MUST NOT be hijacked by pytest in auto mode!

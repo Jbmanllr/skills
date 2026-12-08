@@ -52,7 +52,7 @@ Keep the inner edit loop tight, then execute the repository's deterministic `V0`
      - `base_sha`, `policy_source` (target repo identity + base ref + immutable SHA), `release_status`,
      - **`candidate_sha`** (`HEAD`) **and** **`head_tree_oid`** (`HEAD^{tree}`),
      - `artifact_revision` (or `ADR: N/A (<issue/criteria ref>)`) + `target_scenario_ids` (when present),
-     - **`v0_tool_runs[]`** matching `evidence-review`'s `pass3-verify-gate.mjs` schema (`{ tool, kind: "test" | "lint" | "typecheck", exit_code, executed_tests, head_sha }`, with `executed_tests >= 1` for `kind: "test"` and `head_sha === candidate_sha`, alongside runner `executed_test_ids[]` and any `skipped_scope` / `UNVERIFIED_RUNTIME` notes).
+     - **`v0_tool_runs[]`** matching `evidence-review`'s `pass3-verify-gate.mjs` schema: `{ tool, kind, exit_code, executed_tests, head_sha }` — always set explicit `kind` (`"test"` requiring `executed_tests >= 1`, vs. non-test `"lint" | "typecheck" | "static" | "build"` requiring `exit_code: 0` with `executed_tests: 0 | null`) and mandatory `head_sha === candidate_sha` (alongside runner `executed_test_ids[]` and any `skipped_scope` / `UNVERIFIED_RUNTIME` notes).
    - **If edits are not yet committed:** Emit **`PENDING_COMMIT_AND_REVIEW`** (recording base/policy metadata, local checks, and explicit uncommitted status — **NEVER** pass an uncommitted tree directly to Git-object-based `diff-intake-and-route.mjs`!).
    - **Independent review handoff:** Hand the committed tree and `v0_tool_runs[]` receipt to `evidence-review`'s `references/risk-routing-t0-t4.md` in a fresh read-only context if installed; else mark **`PENDING_INDEPENDENT_REVIEW`** rather than self-approving.
 

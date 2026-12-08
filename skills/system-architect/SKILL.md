@@ -6,6 +6,7 @@ compatibility: Language-agnostic pure prose workflow; relies on repository manif
 metadata:
   internal: "true"
   layer: "generalist"
+  suite: "software-engineering"
   version: "0.1.0"
 ---
 

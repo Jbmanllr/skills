@@ -6,6 +6,7 @@ compatibility: Deterministic intake, Pass 0, and Pass 3 scripts require Git and 
 metadata:
   internal: "true"
   layer: "generalist"
+  suite: "software-engineering"
   version: "0.1.0"
 ---
 

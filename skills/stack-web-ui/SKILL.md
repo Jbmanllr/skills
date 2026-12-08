@@ -7,6 +7,7 @@ metadata:
   internal: "true"
   layer: "stack"
   slot_schema: "v1"
+  suite: "stack-packs"
   version: "0.1.0"
 ---
 

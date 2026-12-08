@@ -6,6 +6,7 @@ compatibility: Harness- and language-agnostic; requires a live driving surface (
 metadata:
   internal: "true"
   layer: "generalist"
+  suite: "software-testing"
   version: "0.1.0"
 ---
 

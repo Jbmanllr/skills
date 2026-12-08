@@ -6,6 +6,7 @@ compatibility: Language-agnostic; optional weak-assert-scan script requires Node
 metadata:
   internal: "true"
   layer: "generalist"
+  suite: "software-testing"
   version: "0.1.0"
 ---
 

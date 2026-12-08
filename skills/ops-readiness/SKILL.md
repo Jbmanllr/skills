@@ -6,6 +6,7 @@ compatibility: Platform- and language-agnostic; static checks use repository V0 
 metadata:
   internal: "true"
   layer: "generalist"
+  suite: "software-engineering"
   version: "0.1.0"
 ---
 

@@ -97,9 +97,12 @@ const TRUST_BOUNDARY_RE =
   /(?:^|\/)(?:auth|authz|authn|rbac|acl|tenant|rls|middleware|routes?|controllers?|handlers?|api|billing|invoice|payment|charge|ledger|migrations?|crypto|secrets?|webhooks?|outbox|queue|workers?|jobs?|serializers?|contracts?|schemas?|\.github\/workflows)(?:\/|\.|$)/i;
 const NON_CODE_DOC_EXTS = new Set([
   ".md",
+  ".mdx",
   ".markdown",
   ".rst",
   ".adoc",
+  ".asciidoc",
+  ".org",
   ".txt",
   ".json",
   ".yml",
@@ -107,6 +110,35 @@ const NON_CODE_DOC_EXTS = new Set([
   ".toml",
   ".lock",
   ".csv",
+]);
+const KNOWN_CODE_EXTS = new Set([
+  ".js",
+  ".mjs",
+  ".cjs",
+  ".jsx",
+  ".ts",
+  ".mts",
+  ".cts",
+  ".tsx",
+  ".py",
+  ".go",
+  ".rs",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".h",
+  ".hh",
+  ".hpp",
+  ".hxx",
+  ".java",
+  ".kt",
+  ".kts",
+  ".cs",
+  ".rb",
+  ".php",
+  ".swift",
+  ".scala",
 ]);
 const TEST_RUNNER_TOOL_RE =
   /\b(?:test|pytest|vitest|jest|mocha|rspec|phpunit|junit|nextest|ctest)\b/i;
@@ -743,24 +775,458 @@ function mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, { namespaceShardIds
   return { staleErrors: [], collisionErrors: [], merged, ledgerUpdates };
 }
 
-function stripInlineCommentForLang(line, ext) {
-  if (ext === ".py") {
-    return line.replace(/#.*$/, "");
-  }
-  return line.replace(/\/\/.*$/, "").replace(/\/\*[\s\S]*?\*\//g, "");
+function isCodeToNonCodeRename(oldPath, newPath) {
+  const oldExt = extname(oldPath).toLowerCase();
+  const newExt = extname(newPath).toLowerCase();
+  return (
+    (!NON_CODE_DOC_EXTS.has(oldExt) && NON_CODE_DOC_EXTS.has(newExt)) ||
+    (KNOWN_CODE_EXTS.has(oldExt) && !KNOWN_CODE_EXTS.has(newExt))
+  );
 }
 
-function extractDeclaredSymbolsFromLines(relPath, lines) {
+function stripCommentsAndMultilineStrings(sourceText, ext) {
+  const text = sourceText.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+  const len = text.length;
+  const out = [];
+  let i = 0;
+
+  if (ext === ".py") {
+    while (i < len) {
+      const ch = text[i];
+      if (ch === "#") {
+        while (i < len && text[i] !== "\n") {
+          out.push(" ");
+          i += 1;
+        }
+        continue;
+      }
+      if (text.startsWith('"""', i) || text.startsWith("'''", i)) {
+        const quote = text.slice(i, i + 3);
+        out.push("   ");
+        i += 3;
+        while (i < len) {
+          if (text[i] === "\\" && i + 1 < len) {
+            out.push(text[i + 1] === "\n" ? " \n" : "  ");
+            i += 2;
+            continue;
+          }
+          if (text.startsWith(quote, i)) {
+            out.push("   ");
+            i += 3;
+            break;
+          }
+          out.push(text[i] === "\n" ? "\n" : " ");
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        out.push(quote);
+        i += 1;
+        let multiline = false;
+        while (i < len) {
+          if (text[i] === "\\" && i + 1 < len) {
+            if (text[i + 1] === "\n") {
+              multiline = true;
+              out.push(" \n");
+            } else {
+              out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
+            }
+            i += 2;
+            continue;
+          }
+          if (text[i] === "\n") {
+            out.push("\n");
+            i += 1;
+            break;
+          }
+          if (text[i] === quote) {
+            out.push(multiline ? " " : quote);
+            i += 1;
+            break;
+          }
+          out.push(multiline ? " " : text[i]);
+          i += 1;
+        }
+        continue;
+      }
+      out.push(ch);
+      i += 1;
+    }
+    return out.join("");
+  }
+
+  if (ext === ".rs") {
+    while (i < len) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (ch === "/" && next === "/") {
+        while (i < len && text[i] !== "\n") {
+          out.push(" ");
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        let depth = 1;
+        out.push("  ");
+        i += 2;
+        while (i < len && depth > 0) {
+          if (text[i] === "/" && text[i + 1] === "*") {
+            depth += 1;
+            out.push("  ");
+            i += 2;
+            continue;
+          }
+          if (text[i] === "*" && text[i + 1] === "/") {
+            depth -= 1;
+            out.push("  ");
+            i += 2;
+            continue;
+          }
+          out.push(text[i] === "\n" ? "\n" : " ");
+          i += 1;
+        }
+        continue;
+      }
+      // Rust raw strings: r"...", r#"..."#, br#"..."#, cr#"..."#
+      const prevCh = i > 0 ? text[i - 1] : "";
+      if ((ch === "r" || ch === "b" || ch === "c") && !/[a-zA-Z0-9_]/.test(prevCh)) {
+        let j = i;
+        if (text[j] === "b" || text[j] === "c") j += 1;
+        if (text[j] === "r") {
+          j += 1;
+          let hashes = 0;
+          while (j < len && text[j] === "#") {
+            hashes += 1;
+            j += 1;
+          }
+          if (text[j] === '"') {
+            j += 1;
+            out.push(" ".repeat(j - i));
+            i = j;
+            const closer = `"${"#".repeat(hashes)}`;
+            while (i < len) {
+              if (text.startsWith(closer, i)) {
+                out.push(" ".repeat(closer.length));
+                i += closer.length;
+                break;
+              }
+              out.push(text[i] === "\n" ? "\n" : " ");
+              i += 1;
+            }
+            continue;
+          }
+        }
+      }
+      if (ch === '"') {
+        out.push('"');
+        i += 1;
+        let multiline = false;
+        while (i < len) {
+          if (text[i] === "\\" && i + 1 < len) {
+            if (text[i + 1] === "\n") {
+              multiline = true;
+              out.push(" \n");
+            } else {
+              out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
+            }
+            i += 2;
+            continue;
+          }
+          if (text[i] === "\n") {
+            multiline = true;
+            out.push("\n");
+            i += 1;
+            continue;
+          }
+          if (text[i] === '"') {
+            out.push(multiline ? " " : '"');
+            i += 1;
+            break;
+          }
+          out.push(multiline ? " " : text[i]);
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "'") {
+        // Distinguish char literals ('a', '\'', '\u{...}') from lifetimes ('a, 'static)
+        if (next === "\\") {
+          let j = i + 2;
+          while (j < len && j < i + 14 && text[j] !== "'" && text[j] !== "\n") j += 1;
+          if (j < len && text[j] === "'") {
+            out.push(text.slice(i, j + 1));
+            i = j + 1;
+            continue;
+          }
+        } else if (next && next !== "\n" && next !== "'" && text[i + 2] === "'") {
+          out.push(text.slice(i, i + 3));
+          i += 3;
+          continue;
+        }
+      }
+      out.push(ch);
+      i += 1;
+    }
+    return out.join("");
+  }
+
+  if (ext === ".go") {
+    while (i < len) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (ch === "/" && next === "/") {
+        while (i < len && text[i] !== "\n") {
+          out.push(" ");
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        out.push("  ");
+        i += 2;
+        while (i < len) {
+          if (text[i] === "*" && text[i + 1] === "/") {
+            out.push("  ");
+            i += 2;
+            break;
+          }
+          out.push(text[i] === "\n" ? "\n" : " ");
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "`") {
+        out.push(" ");
+        i += 1;
+        while (i < len) {
+          if (text[i] === "`") {
+            out.push(" ");
+            i += 1;
+            break;
+          }
+          out.push(text[i] === "\n" ? "\n" : " ");
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        out.push(quote);
+        i += 1;
+        while (i < len) {
+          if (text[i] === "\\" && i + 1 < len) {
+            out.push(text[i + 1] === "\n" ? " \n" : `${text[i]}${text[i + 1]}`);
+            i += 2;
+            continue;
+          }
+          if (text[i] === "\n") {
+            out.push("\n");
+            i += 1;
+            break;
+          }
+          out.push(text[i]);
+          if (text[i] === quote) {
+            i += 1;
+            break;
+          }
+          i += 1;
+        }
+        continue;
+      }
+      out.push(ch);
+      i += 1;
+    }
+    return out.join("");
+  }
+
+  // JS/TS and generic C-like files
+  let lastSigChar = "";
+  let lastWord = "";
+  const regexAllowedWords = new Set(["return", "throw", "case", "typeof", "void", "delete", "in", "of", "yield", "await"]);
+  while (i < len) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (ch === "/" && next === "/") {
+      while (i < len && text[i] !== "\n") {
+        out.push(" ");
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out.push("  ");
+      i += 2;
+      while (i < len) {
+        if (text[i] === "*" && text[i + 1] === "/") {
+          out.push("  ");
+          i += 2;
+          break;
+        }
+        out.push(text[i] === "\n" ? "\n" : " ");
+        i += 1;
+      }
+      continue;
+    }
+    // Single-line JS/TS regex literal guard (prevents /[/*]/ from opening a fake block comment)
+    if (
+      ch === "/" &&
+      next &&
+      next !== "/" &&
+      next !== "*" &&
+      next !== "\n" &&
+      (lastSigChar === "" ||
+        "=(,:![&|?{};~^+-*%<>".includes(lastSigChar) ||
+        regexAllowedWords.has(lastWord))
+    ) {
+      let j = i + 1;
+      let inClass = false;
+      let foundClose = false;
+      while (j < len && text[j] !== "\n") {
+        if (text[j] === "\\" && j + 1 < len && text[j + 1] !== "\n") {
+          j += 2;
+          continue;
+        }
+        if (text[j] === "[") inClass = true;
+        else if (text[j] === "]" && inClass) inClass = false;
+        else if (text[j] === "/" && !inClass) {
+          foundClose = true;
+          j += 1;
+          while (j < len && /[a-zA-Z]/.test(text[j])) j += 1;
+          break;
+        }
+        j += 1;
+      }
+      if (foundClose) {
+        out.push(text.slice(i, j));
+        i = j;
+        lastSigChar = "/";
+        lastWord = "";
+        continue;
+      }
+    }
+    if (ch === '"' || ch === "'") {
+      const quote = ch;
+      out.push(quote);
+      i += 1;
+      let multiline = false;
+      while (i < len) {
+        if (text[i] === "\\" && i + 1 < len) {
+          if (text[i + 1] === "\n") {
+            multiline = true;
+            out.push(" \n");
+          } else {
+            out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
+          }
+          i += 2;
+          continue;
+        }
+        if (text[i] === "\n") {
+          out.push("\n");
+          i += 1;
+          break;
+        }
+        if (text[i] === quote) {
+          out.push(multiline ? " " : quote);
+          i += 1;
+          break;
+        }
+        out.push(multiline ? " " : text[i]);
+        i += 1;
+      }
+      lastSigChar = quote;
+      lastWord = "";
+      continue;
+    }
+    if (ch === "`") {
+      // Keep single-line template literal intact (e.g. test(`name`, ...)); blank lines 2+ of multiline templates
+      out.push("`");
+      i += 1;
+      let multiline = false;
+      let exprBraceDepth = 0;
+      while (i < len) {
+        if (text[i] === "\\" && i + 1 < len) {
+          if (text[i + 1] === "\n") {
+            multiline = true;
+            out.push(" \n");
+          } else {
+            out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
+          }
+          i += 2;
+          continue;
+        }
+        if (text[i] === "$" && text[i + 1] === "{") {
+          exprBraceDepth += 1;
+          out.push(multiline ? "  " : "${");
+          i += 2;
+          continue;
+        }
+        if (exprBraceDepth > 0 && text[i] === "{") {
+          exprBraceDepth += 1;
+          out.push(multiline ? " " : "{");
+          i += 1;
+          continue;
+        }
+        if (exprBraceDepth > 0 && text[i] === "}") {
+          exprBraceDepth -= 1;
+          out.push(multiline ? " " : "}");
+          i += 1;
+          continue;
+        }
+        if (exprBraceDepth === 0 && text[i] === "`") {
+          out.push(multiline ? " " : "`");
+          i += 1;
+          break;
+        }
+        if (text[i] === "\n") {
+          multiline = true;
+          out.push("\n");
+          i += 1;
+          continue;
+        }
+        out.push(multiline ? " " : text[i]);
+        i += 1;
+      }
+      lastSigChar = "`";
+      lastWord = "";
+      continue;
+    }
+    if (/[a-zA-Z0-9_$]/.test(ch)) {
+      let j = i;
+      while (j < len && /[a-zA-Z0-9_$]/.test(text[j])) j += 1;
+      const word = text.slice(i, j);
+      out.push(word);
+      lastWord = word;
+      lastSigChar = word[word.length - 1];
+      i = j;
+      continue;
+    }
+    if (!/\s/.test(ch)) {
+      lastSigChar = ch;
+      lastWord = "";
+    }
+    out.push(ch);
+    i += 1;
+  }
+
+  return out.join("");
+}
+
+function extractDeclaredSymbolsFromBlob(relPath, blobText) {
   const ext = extname(relPath).toLowerCase();
   const tests = new Set();
   const exportsSet = new Set();
-  if (NON_CODE_DOC_EXTS.has(ext)) {
+  if (NON_CODE_DOC_EXTS.has(ext) || typeof blobText !== "string") {
     return { tests, exportsSet };
   }
 
+  const stripped = stripCommentsAndMultilineStrings(blobText, ext);
+  const lines = stripped.split("\n");
+
   let prevRustTestAttr = false;
-  for (const rawLine of lines) {
-    const clean = stripInlineCommentForLang(rawLine, ext);
+  for (const clean of lines) {
     if (!clean.trim()) continue;
 
     if (ext === ".rs") {
@@ -806,13 +1272,13 @@ function extractDeclaredSymbolsFromLines(relPath, lines) {
     }
 
     if (ext === ".go") {
-      const goTestM = /^func\s+(Test[a-zA-Z0-9_]+)\s*\(/.exec(clean);
+      const goTestM = /^\s*func\s+(Test[a-zA-Z0-9_]+)\s*\(/.exec(clean);
       if (goTestM) {
         tests.add(goTestM[1]);
         continue;
       }
       const goExpM =
-        /^func\s+(?:\([^)]+\)\s+)?([A-Z][a-zA-Z0-9_]*)\s*(?:\[|\()|^type\s+([A-Z][a-zA-Z0-9_]*)\b/.exec(clean);
+        /^\s*func\s+(?:\([^)]+\)\s+)?([A-Z][a-zA-Z0-9_]*)\s*(?:\[|\()|^\s*type\s+([A-Z][a-zA-Z0-9_]*)\b/.exec(clean);
       if (goExpM) {
         exportsSet.add(goExpM[1] ?? goExpM[2]);
       }
@@ -850,93 +1316,42 @@ function extractDeclaredSymbolsFromLines(relPath, lines) {
   return { tests, exportsSet };
 }
 
-function parsePatchWithHunkStateMachine(patchText) {
-  const addedByFile = new Map();
-  const removedByFile = new Map();
-  const renamedOldByNew = new Map();
-
-  let currentFile = null;
-  let pendingRenameFrom = null;
-  let oldRemaining = 0;
-  let newRemaining = 0;
-  let inHunk = false;
-
-  function ensureFile(filePath) {
-    if (!filePath) return;
-    if (!addedByFile.has(filePath)) addedByFile.set(filePath, []);
-    if (!removedByFile.has(filePath)) removedByFile.set(filePath, []);
-  }
-
-  for (const line of patchText.replace(/\r\n/g, "\n").split("\n")) {
-    if (inHunk) {
-      if (line.startsWith("\\ No newline at end of file")) {
-        continue;
-      }
-      if (line.startsWith("+") && newRemaining > 0) {
-        if (currentFile) addedByFile.get(currentFile).push(line.slice(1));
-        newRemaining -= 1;
-        if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
-        continue;
-      }
-      if (line.startsWith("-") && oldRemaining > 0) {
-        if (currentFile) removedByFile.get(currentFile).push(line.slice(1));
-        oldRemaining -= 1;
-        if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
-        continue;
-      }
-      if (line.startsWith(" ") && oldRemaining > 0 && newRemaining > 0) {
-        oldRemaining -= 1;
-        newRemaining -= 1;
-        if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
-        continue;
-      }
-      oldRemaining = 0;
-      newRemaining = 0;
-      inHunk = false;
-    }
-
-    if (line.startsWith("diff --git ")) {
-      pendingRenameFrom = null;
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      currentFile = m ? m[2] : null;
-      ensureFile(currentFile);
-      continue;
-    }
-    if (line.startsWith("rename from ")) {
-      pendingRenameFrom = line.slice(12);
-      continue;
-    }
-    if (line.startsWith("rename to ")) {
-      currentFile = line.slice(10);
-      ensureFile(currentFile);
-      if (pendingRenameFrom) {
-        renamedOldByNew.set(currentFile, pendingRenameFrom);
-      }
-      continue;
-    }
-    if (line.startsWith("+++ b/")) {
-      currentFile = line.slice(6);
-      ensureFile(currentFile);
-      if (pendingRenameFrom && !renamedOldByNew.has(currentFile)) {
-        renamedOldByNew.set(currentFile, pendingRenameFrom);
-      }
-      continue;
-    }
-    if (line.startsWith("@@ ")) {
-      const hm = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
-      if (hm) {
-        oldRemaining = hm[2] !== undefined ? Number.parseInt(hm[2], 10) : 1;
-        newRemaining = hm[4] !== undefined ? Number.parseInt(hm[4], 10) : 1;
-        inHunk = oldRemaining > 0 || newRemaining > 0;
+function batchTreeEntriesAtRev(repoDir, rev, paths) {
+  const result = new Map();
+  const uniquePaths = Array.from(new Set(paths.filter(Boolean)));
+  for (let offset = 0; offset < uniquePaths.length; offset += 200) {
+    const chunk = uniquePaths.slice(offset, offset + 200);
+    const res = runGit(repoDir, ["-c", "core.quotepath=false", "ls-tree", "-z", rev, "--", ...chunk], {
+      allowFail: true,
+    });
+    if (!res.ok) continue;
+    for (const rec of res.stdout.split("\0")) {
+      if (!rec) continue;
+      const tabIdx = rec.indexOf("\t");
+      if (tabIdx === -1) continue;
+      const meta = rec.slice(0, tabIdx).split(/\s+/);
+      const path = rec.slice(tabIdx + 1);
+      if (meta.length >= 3) {
+        result.set(path, { mode: meta[0], type: meta[1], oid: meta[2] });
       }
     }
   }
+  return result;
+}
 
-  return { addedByFile, removedByFile, renamedOldByNew };
+function readRegularBlobByEntry(repoDir, entry) {
+  if (!entry || entry.type !== "blob" || (entry.mode !== "100644" && entry.mode !== "100755")) {
+    return null;
+  }
+  const res = runGit(repoDir, ["cat-file", "-p", entry.oid], { allowFail: true });
+  if (!res.ok) return null;
+  // Skip binary payloads (NUL byte in leading 8 KB)
+  if (res.stdout.slice(0, 8000).includes("\0")) return null;
+  return res.stdout;
 }
 
 function collectPinnedGitDeletions(repoDir, diffBaseSha, liveHeadSha) {
-  const deletedFilesRes = runGit(
+  const statusRes = runGit(
     repoDir,
     [
       ...SAFE_GIT_DIFF_PREFIX_ARGS,
@@ -944,78 +1359,140 @@ function collectPinnedGitDeletions(repoDir, diffBaseSha, liveHeadSha) {
       "--no-ext-diff",
       "--no-textconv",
       "--no-color",
-      "--diff-filter=D",
-      "--name-only",
+      "--name-status",
       "-z",
+      "-M",
       diffBaseSha,
       liveHeadSha,
     ],
     { allowFail: true },
   );
-  if (!deletedFilesRes.ok) {
+  if (!statusRes.ok) {
     throw {
       exitCode: 1,
-      message: `git diff --diff-filter=D failed between ${diffBaseSha} and ${liveHeadSha}: ${deletedFilesRes.stderr}`,
+      message: `git diff --name-status failed between ${diffBaseSha} and ${liveHeadSha}: ${statusRes.stderr}`,
     };
   }
-  const deletedFiles = deletedFilesRes.stdout.split("\0").filter(Boolean);
 
-  // Detect removed exported symbols/tests in BOTH modified AND renamed non-doc files (--diff-filter=MR -M)
-  const patchRes = runGit(
-    repoDir,
-    [
-      ...SAFE_GIT_DIFF_PREFIX_ARGS,
-      "diff",
-      "--no-ext-diff",
-      "--no-textconv",
-      "--no-color",
-      "--src-prefix=a/",
-      "--dst-prefix=b/",
-      "--diff-filter=MR",
-      "-M",
-      "--unified=0",
-      diffBaseSha,
-      liveHeadSha,
-    ],
-    { allowFail: true },
-  );
-  if (!patchRes.ok) {
-    throw {
-      exitCode: 1,
-      message: `git diff --diff-filter=MR failed between ${diffBaseSha} and ${liveHeadSha}: ${patchRes.stderr}`,
-    };
+  const deletedFiles = [];
+  const modifiedCodePairs = [];
+  const addedCodeFiles = [];
+  const typeChangedCodeFiles = [];
+
+  const tokens = statusRes.stdout.split("\0");
+  let idx = 0;
+  while (idx < tokens.length) {
+    const status = tokens[idx];
+    if (!status) break;
+    idx += 1;
+
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const oldPath = tokens[idx++] ?? "";
+      const newPath = tokens[idx++] ?? "";
+      if (!oldPath || !newPath) continue;
+      if (status.startsWith("R")) {
+        if (isCodeToNonCodeRename(oldPath, newPath)) {
+          // Code-to-doc/non-code rename removes the executable module from the live codebase
+          deletedFiles.push(oldPath);
+        } else if (!NON_CODE_DOC_EXTS.has(extname(oldPath).toLowerCase())) {
+          modifiedCodePairs.push({ oldPath, newPath, renamed: true });
+        }
+      } else if (!NON_CODE_DOC_EXTS.has(extname(newPath).toLowerCase())) {
+        addedCodeFiles.push(newPath);
+      }
+      continue;
+    }
+
+    const relPath = tokens[idx++] ?? "";
+    if (!relPath) continue;
+    if (status === "D") {
+      deletedFiles.push(relPath);
+    } else if (status === "M") {
+      if (!NON_CODE_DOC_EXTS.has(extname(relPath).toLowerCase())) {
+        modifiedCodePairs.push({ oldPath: relPath, newPath: relPath, renamed: false });
+      }
+    } else if (status === "A") {
+      if (!NON_CODE_DOC_EXTS.has(extname(relPath).toLowerCase())) {
+        addedCodeFiles.push(relPath);
+      }
+    } else if (status === "T") {
+      if (!NON_CODE_DOC_EXTS.has(extname(relPath).toLowerCase())) {
+        typeChangedCodeFiles.push(relPath);
+      }
+    }
+  }
+
+  const basePathsToFetch = [
+    ...modifiedCodePairs.map((p) => p.oldPath),
+    ...typeChangedCodeFiles,
+  ];
+  const headPathsToFetch = [
+    ...modifiedCodePairs.map((p) => p.newPath),
+    ...addedCodeFiles,
+    ...typeChangedCodeFiles,
+  ];
+  const baseTreeMap = batchTreeEntriesAtRev(repoDir, diffBaseSha, basePathsToFetch);
+  const headTreeMap = batchTreeEntriesAtRev(repoDir, liveHeadSha, headPathsToFetch);
+
+  for (const relPath of typeChangedCodeFiles) {
+    const baseEntry = baseTreeMap.get(relPath);
+    const headEntry = headTreeMap.get(relPath);
+    const wasRegular = baseEntry?.type === "blob" && (baseEntry.mode === "100644" || baseEntry.mode === "100755");
+    const isRegular = headEntry?.type === "blob" && (headEntry.mode === "100644" || headEntry.mode === "100755");
+    if (wasRegular && !isRegular) {
+      deletedFiles.push(relPath);
+    }
+  }
+
+  const newlyAddedTests = new Set();
+  const newlyAddedExports = new Set();
+  const pairSnapshots = [];
+
+  for (const pair of modifiedCodePairs) {
+    const baseBlob = readRegularBlobByEntry(repoDir, baseTreeMap.get(pair.oldPath));
+    const headBlob = readRegularBlobByEntry(repoDir, headTreeMap.get(pair.newPath));
+    const baseDecls = extractDeclaredSymbolsFromBlob(pair.oldPath, baseBlob);
+    const headDecls = extractDeclaredSymbolsFromBlob(pair.newPath, headBlob);
+    pairSnapshots.push({ ...pair, baseDecls, headDecls });
+
+    for (const sym of headDecls.tests) {
+      if (!baseDecls.tests.has(sym)) newlyAddedTests.add(sym);
+    }
+    for (const sym of headDecls.exportsSet) {
+      if (!baseDecls.exportsSet.has(sym)) newlyAddedExports.add(sym);
+    }
+  }
+
+  for (const newPath of addedCodeFiles) {
+    const headBlob = readRegularBlobByEntry(repoDir, headTreeMap.get(newPath));
+    const headDecls = extractDeclaredSymbolsFromBlob(newPath, headBlob);
+    for (const sym of headDecls.tests) newlyAddedTests.add(sym);
+    for (const sym of headDecls.exportsSet) newlyAddedExports.add(sym);
   }
 
   const deletedSymbols = [];
-  if (patchRes.stdout) {
-    const { addedByFile, removedByFile, renamedOldByNew } = parsePatchWithHunkStateMachine(patchRes.stdout);
-
-    // Collect ONLY added code declarations across non-doc source files (NEVER CHANGELOG.md / comments / raw text!)
-    const allAddedTests = new Set();
-    const allAddedExports = new Set();
-    for (const [relPath, addedLines] of addedByFile.entries()) {
-      const { tests, exportsSet } = extractDeclaredSymbolsFromLines(relPath, addedLines);
-      for (const t of tests) allAddedTests.add(t);
-      for (const e of exportsSet) allAddedExports.add(e);
-    }
-
-    for (const [relPath, removedLines] of removedByFile.entries()) {
-      if (NON_CODE_DOC_EXTS.has(extname(relPath).toLowerCase())) continue;
-      const { tests, exportsSet } = extractDeclaredSymbolsFromLines(relPath, removedLines);
-      const oldPath = renamedOldByNew.get(relPath) ?? null;
-      const seenSyms = new Set();
-
-      for (const sym of tests) {
-        if (!allAddedTests.has(sym) && !seenSyms.has(sym)) {
-          seenSyms.add(sym);
-          deletedSymbols.push({ path: relPath, oldPath, symbol: sym, id: `${relPath}::${sym}` });
-        }
+  for (const snap of pairSnapshots) {
+    const seenSyms = new Set();
+    for (const sym of snap.baseDecls.tests) {
+      if (!snap.headDecls.tests.has(sym) && !newlyAddedTests.has(sym) && !seenSyms.has(sym)) {
+        seenSyms.add(sym);
+        deletedSymbols.push({
+          path: snap.newPath,
+          oldPath: snap.renamed ? snap.oldPath : null,
+          symbol: sym,
+          id: `${snap.newPath}::${sym}`,
+        });
       }
-      for (const sym of exportsSet) {
-        if (!allAddedExports.has(sym) && !seenSyms.has(sym)) {
-          seenSyms.add(sym);
-          deletedSymbols.push({ path: relPath, oldPath, symbol: sym, id: `${relPath}::${sym}` });
-        }
+    }
+    for (const sym of snap.baseDecls.exportsSet) {
+      if (!snap.headDecls.exportsSet.has(sym) && !newlyAddedExports.has(sym) && !seenSyms.has(sym)) {
+        seenSyms.add(sym);
+        deletedSymbols.push({
+          path: snap.newPath,
+          oldPath: snap.renamed ? snap.oldPath : null,
+          symbol: sym,
+          id: `${snap.newPath}::${sym}`,
+        });
       }
     }
   }

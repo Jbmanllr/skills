@@ -4116,3 +4116,175 @@ test("pass3-verify-gate (positive controls): passes bilateral seam/ABI receipts,
     assert.equal(naOut.non_functional_gates_passed, null);
   });
 });
+
+test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-comment (same-hunk, pre-existing /* above hunk, in-place wrap), Python docstring, template string, and code-to-doc rename bypasses", () => {
+  withTempDir("er-t4-adv-", (dir) => {
+    const repoDir = join(dir, "repo");
+    const runDir = join(dir, "run");
+    mkdirSync(repoDir, { recursive: true });
+    git(repoDir, ["init", "-b", "main"]);
+    git(repoDir, ["config", "user.name", "Test Author"]);
+    git(repoDir, ["config", "user.email", "author@example.invalid"]);
+    git(repoDir, ["config", "commit.gpgsign", "false"]);
+
+    const commentPad = Array.from({ length: 12 }, (_, i) => ` * doc line ${i}`).join("\n");
+    writeTree(repoDir, {
+      "src/same-hunk.ts": "export function keepSame() { return 1; }\nexport function enforceTenant() { return true; }\n",
+      "src/pre-comment.ts": `/*\n${commentPad}\n */\nexport function keepPre() { return 1; }\nexport function checkPolicy() { return true; }\n`,
+      "src/wrap-inplace.ts": "export function keepWrap() { return 1; }\nexport function verifySignature() { return true; }\n",
+      "src/quota.py": "def keep_quota():\n    return 1\n\ndef enforce_quota():\n    return True\n",
+      "src/tpl.ts": "export function keepTpl() { return 1; }\nexport function enforceLimit() { return true; }\n",
+      "src/moved-auth.ts": "export function keepMoved() { return 1; }\nexport function keepMoved2() { return 2; }\nexport function keepMoved3() { return 3; }\nexport function secretGuard() { return true; }\n",
+      "src/pure-rename.ts": "export function pureSecret() { return 42; }\n",
+      "src/clean-refactor.ts": "/*\nexport function deadCommentedOut() { return 0; }\n*/\nconst url = \"https://example.com\";\n/* inline */ export function liveAfterComment() { return url.length; }\nexport function movedExport() { return 7; }\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "chore: base"], "2026-12-02T10:00:00Z");
+    const baseSha = git(repoDir, ["rev-parse", "HEAD"]);
+    git(repoDir, ["update-ref", "refs/remotes/origin/main", baseSha]);
+
+    git(repoDir, ["checkout", "-b", "pr/t4-comment-rename-bypasses"]);
+    mkdirSync(join(repoDir, "docs"), { recursive: true });
+    git(repoDir, ["mv", "src/moved-auth.ts", "docs/moved-auth.md"]);
+    git(repoDir, ["mv", "src/pure-rename.ts", "docs/pure-rename.txt"]);
+    writeTree(repoDir, {
+      // 1. Same-hunk multiline /* ... */ wrapping deleted export
+      "src/same-hunk.ts": "export function keepSame() { return 1; }\n/*\nexport function enforceTenant() { return true; }\n*/\n",
+      // 2. Pre-existing /* starts 12 lines above hunk; hunk inserts removed export inside existing comment
+      "src/pre-comment.ts": `/*\n${commentPad}\nexport function checkPolicy() { return true; }\n */\nexport function keepPre() { return 1; }\n`,
+      // 3. In-place comment-out: verifySignature line itself has ZERO '-' lines in diff!
+      "src/wrap-inplace.ts": "export function keepWrap() { return 1; }\n/*\nexport function verifySignature() { return true; }\n*/\n",
+      // 4. Python triple-quoted docstring smuggling
+      "src/quota.py": "def keep_quota():\n    return 1\n\n\"\"\"\ndef enforce_quota():\n    return True\n\"\"\"\n",
+      // 5. JS multiline template literal smuggling
+      "src/tpl.ts": "export function keepTpl() { return 1; }\nconst dead = `\nexport function enforceLimit() { return true; }\n`;\n",
+      // 6. Code-to-doc rename dropping secretGuard
+      "docs/moved-auth.md": "export function keepMoved() { return 1; }\nexport function keepMoved2() { return 2; }\nexport function keepMoved3() { return 3; }\n",
+      // 7. Positive controls: delete dead commented-out export, keep URL/inline-comment export, legitimately move movedExport to new live file
+      "src/clean-refactor.ts": "const url = \"https://example.com\";\n/* inline */ export function liveAfterComment() { return url.length; }\n",
+      "src/moved-target.ts": "export function movedExport() { return 7; }\n",
+    });
+    git(repoDir, ["add", "-A"]);
+    git(repoDir, ["commit", "-m", "refactor: comment and code-to-doc bypass attempts"], "2026-12-02T10:10:00Z");
+    const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+    const headTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
+
+    mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, "coverage-ledger.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "t4-adv",
+        head_sha: headSha,
+        head_tree_oid: headTree,
+        units: [
+          {
+            unit_id: "file:src/same-hunk.ts",
+            unit_kind: "file",
+            tier: "T1_HOTSPOT",
+            status: "INSPECTED_CLEAN",
+            finding_ids: [],
+            clean_receipt_ids: ["CR-1"],
+          },
+        ],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(runDir, "findings-and-receipts.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "t4-adv",
+        head_sha: headSha,
+        head_tree_oid: headTree,
+        premise_checks: [],
+        findings: [],
+        clean_receipts: [
+          {
+            receipt_id: "CR-1",
+            unit_id: "file:src/same-hunk.ts",
+            tier: "T1_HOTSPOT",
+            security_or_concurrency: true,
+            invariant_id: "INV-T4",
+            guard_anchor: {
+              path: "src/same-hunk.ts",
+              start_line: 1,
+              end_line: 1,
+              verbatim_lines: ["export function keepSame() { return 1; }"],
+            },
+            adversarial_scenario_checked: "Checked keepSame export remains live at line 1",
+            why_guard_holds: "keepSame is exported at line 1 returning 1.",
+            spot_audit_status: "VALID",
+          },
+        ],
+      }),
+      "utf8",
+    );
+    writeFileSync(
+      join(runDir, "refutation-report.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "t4-adv",
+        head_sha: headSha,
+        head_tree_oid: headTree,
+        verdicts: [],
+        dismissal_audit_trail: [],
+        deletion_preservation_audit: [],
+      }),
+      "utf8",
+    );
+
+    const failRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "untangle",
+      "--base", "origin/main", "--expected-delete-sha", headSha, "--format", "json",
+    ]);
+    assert.equal(failRes.status, 6, `Expected exit 6 on Law T4 comment/rename bypasses, got ${failRes.status}: ${failRes.stdout} ${failRes.stderr}`);
+    const failOut = JSON.parse(failRes.stdout);
+    assert.equal(failOut.preservation_passed, false);
+    assert.equal(failOut.preservation_status, "FAILED");
+    const undecl = failOut.undeclared_deletions;
+    assert.ok(undecl.includes("src/same-hunk.ts::enforceTenant"), `Expected same-hunk /* */ caught: ${JSON.stringify(undecl)}`);
+    assert.ok(undecl.includes("src/pre-comment.ts::checkPolicy"), `Expected pre-existing /* above hunk caught: ${JSON.stringify(undecl)}`);
+    assert.ok(undecl.includes("src/wrap-inplace.ts::verifySignature"), `Expected in-place /* */ wrap caught: ${JSON.stringify(undecl)}`);
+    assert.ok(undecl.includes("src/quota.py::enforce_quota"), `Expected Python docstring caught: ${JSON.stringify(undecl)}`);
+    assert.ok(undecl.includes("src/tpl.ts::enforceLimit"), `Expected JS template literal caught: ${JSON.stringify(undecl)}`);
+    assert.ok(undecl.includes("src/moved-auth.ts"), `Expected code->md rename caught: ${JSON.stringify(undecl)}`);
+    assert.ok(undecl.includes("src/pure-rename.ts"), `Expected R100 code->txt rename caught: ${JSON.stringify(undecl)}`);
+    // Positive controls: zero false positives on commented-out deletion, URL/inline-comment kept export, or legitimately moved export
+    assert.ok(!undecl.some((d) => d.includes("deadCommentedOut")), `Unexpected FP on deadCommentedOut: ${JSON.stringify(undecl)}`);
+    assert.ok(!undecl.some((d) => d.includes("liveAfterComment")), `Unexpected FP on liveAfterComment: ${JSON.stringify(undecl)}`);
+    assert.ok(!undecl.some((d) => d.includes("movedExport")), `Unexpected FP on legitimately moved movedExport: ${JSON.stringify(undecl)}`);
+
+    // Positive control: declaring all 7 real deletions explicitly passes exit 0!
+    writeFileSync(
+      join(runDir, "refutation-report.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        run_id: "t4-adv",
+        head_sha: headSha,
+        head_tree_oid: headTree,
+        verdicts: [],
+        dismissal_audit_trail: [],
+        deletion_preservation_audit: [
+          { deleted_item: "src/same-hunk.ts::enforceTenant", path: "src/same-hunk.ts", verdict: "SAFE_DELETE", preservation_evidence: "Replaced by gateway tenant middleware with integration proof." },
+          { deleted_item: "src/pre-comment.ts::checkPolicy", path: "src/pre-comment.ts", verdict: "SAFE_DELETE", preservation_evidence: "Superseded by policy engine v2 covering all routes." },
+          { deleted_item: "src/wrap-inplace.ts::verifySignature", path: "src/wrap-inplace.ts", verdict: "SAFE_DELETE", preservation_evidence: "Consolidated into shared HMAC verifier with parity tests." },
+          { deleted_item: "src/quota.py::enforce_quota", path: "src/quota.py", verdict: "SAFE_DELETE", preservation_evidence: "Quota enforcement migrated to edge rate limiter service." },
+          { deleted_item: "src/tpl.ts::enforceLimit", path: "src/tpl.ts", verdict: "SAFE_DELETE", preservation_evidence: "Limit enforcement migrated to shared limiter module." },
+          { deleted_item: "src/moved-auth.ts", path: "src/moved-auth.ts", verdict: "SAFE_DELETE", preservation_evidence: "Legacy auth module archived to docs after gateway cutover." },
+          { deleted_item: "src/pure-rename.ts", path: "src/pure-rename.ts", verdict: "SAFE_DELETE", preservation_evidence: "Deprecated scratch fixture archived to plain text reference." },
+        ],
+      }),
+      "utf8",
+    );
+    const okRes = runScript(PASS3_SCRIPT, [
+      "--run-dir", runDir, "--repo", repoDir, "--mode", "untangle",
+      "--base", "origin/main", "--expected-delete-sha", headSha, "--format", "json",
+    ]);
+    assert.equal(okRes.status, 0, `Expected exit 0 once all deletions explicitly audited: ${okRes.stdout} ${okRes.stderr}`);
+    const okOut = JSON.parse(okRes.stdout);
+    assert.equal(okOut.preservation_passed, true);
+    assert.equal(okOut.preservation_status, "PASSED");
+    assert.deepEqual(okOut.undeclared_deletions, []);
+  });
+});

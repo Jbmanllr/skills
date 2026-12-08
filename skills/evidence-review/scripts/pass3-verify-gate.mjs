@@ -49,7 +49,29 @@ Exit codes:
      clean receipt, or undeclared / RESCUE_REQUIRED / absent-QUARANTINE_TIER2 deletion
 `;
 
-const GIT_ENV_LEAKS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"];
+const GIT_ENV_EXACT_LEAKS = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_DIFF_OPTS",
+  "GIT_PAGER",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_ASKPASS",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
+]);
 const SAFE_GIT_DIFF_PREFIX_ARGS = [
   "-c",
   "core.quotepath=false",
@@ -65,6 +87,7 @@ const SAFE_GIT_DIFF_PREFIX_ARGS = [
 
 const VALID_VERDICTS = new Set(["CONFIRMED_EVIDENCE", "REFUTED_EVIDENCE", "UNVERIFIED_RUNTIME"]);
 const VALID_PREMISE_STATUSES = new Set(["CONFIRMED", "REFUTED_STALE_DOC", "REFUTED_FALSE_PREMISE"]);
+const VALID_SPOT_AUDIT_STATUSES = new Set(["VALID", "SHALLOW_REJECTED", "INVALID"]);
 const VALID_SEVERITIES = new Set(["P0", "P1", "P2", "P3"]);
 const VALID_PR_TIERS = new Set(["T0", "T1", "T2", "T3"]);
 const VALID_UNIT_STATUSES = new Set([
@@ -140,22 +163,55 @@ const KNOWN_CODE_EXTS = new Set([
   ".swift",
   ".scala",
 ]);
+const CPP_EXTS = new Set([".c", ".cc", ".cpp", ".cxx", ".h", ".hh", ".hpp", ".hxx"]);
+const JS_TS_EXTS = new Set([".js", ".mjs", ".cjs", ".jsx", ".ts", ".mts", ".cts", ".tsx"]);
+const SUPPORTED_SYMBOL_EXTS = new Set([...JS_TS_EXTS, ...CPP_EXTS, ".py", ".go", ".rs"]);
+const CPP_NON_FUNC_KEYWORDS = new Set([
+  "if",
+  "else",
+  "for",
+  "while",
+  "switch",
+  "catch",
+  "return",
+  "sizeof",
+  "alignof",
+  "decltype",
+  "static_assert",
+  "do",
+  "case",
+  "delete",
+  "new",
+  "throw",
+  "co_await",
+  "co_return",
+  "co_yield",
+  "__attribute__",
+  "__declspec",
+]);
 const TEST_RUNNER_TOOL_RE =
-  /\b(?:test|pytest|vitest|jest|mocha|rspec|phpunit|junit|nextest|ctest)\b/i;
+  /\b(?:test|pytest|vitest|jest|mocha|rspec|phpunit|junit|nextest|ctest|playwright|cypress|unittest|gotestsum|ava|tap)\b/i;
 
 function cleanEnv() {
   const env = { ...process.env };
-  for (const key of GIT_ENV_LEAKS) {
-    delete env[key];
+  for (const key of Object.keys(env)) {
+    if (
+      GIT_ENV_EXACT_LEAKS.has(key) ||
+      key.startsWith("GIT_CONFIG_KEY_") ||
+      key.startsWith("GIT_CONFIG_VALUE_")
+    ) {
+      delete env[key];
+    }
   }
   return env;
 }
 
 function runGit(repoDir, args, { allowFail = false } = {}) {
+  const fullArgs = ["-c", "core.fsmonitor=false", ...args];
   try {
     return {
       ok: true,
-      stdout: execFileSync("git", args, {
+      stdout: execFileSync("git", fullArgs, {
         cwd: repoDir,
         env: cleanEnv(),
         encoding: "utf8",
@@ -213,7 +269,7 @@ function assertConfinedRunDir(repoDir, runDir) {
   if (relRun === "") {
     throw { exitCode: 2, message: "--run-dir must not be the repository root itself" };
   }
-  const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", relRun], { allowFail: true });
+  const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", "--", relRun], { allowFail: true });
   if (!ignRes.ok) {
     throw {
       exitCode: 2,
@@ -241,10 +297,15 @@ function assertConfinedRunDir(repoDir, runDir) {
 
 function invalidateStaleReceipt(runDir) {
   const receiptPath = join(runDir, "pass3-gate-receipt.json");
+  if (!existsSync(receiptPath)) return;
   try {
     rmSync(receiptPath, { force: true });
-  } catch {
-    // Ignore if absent
+  } catch (err) {
+    if (err && err.code === "ENOENT") return;
+    throw {
+      exitCode: 1,
+      message: `Unable to invalidate stale receipt at ${receiptPath}: ${err instanceof Error ? err.message : String(err)}`,
+    };
   }
 }
 
@@ -281,6 +342,42 @@ function computeMarkdownFenceLineSet(text) {
   return fencedLines;
 }
 
+function stripInlineCodeSpansContainingReleaseStatus(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let tickLen = 1;
+      while (i + tickLen < text.length && text[i + tickLen] === "`") tickLen += 1;
+      const delim = "`".repeat(tickLen);
+      let closeIdx = text.indexOf(delim, i + tickLen);
+      while (
+        closeIdx !== -1 &&
+        ((closeIdx > 0 && text[closeIdx - 1] === "`") || text[closeIdx + tickLen] === "`")
+      ) {
+        closeIdx = text.indexOf(delim, closeIdx + 1);
+      }
+      if (closeIdx !== -1 && !text.slice(i + tickLen, closeIdx).includes("\n\n")) {
+        const inner = text.slice(i + tickLen, closeIdx);
+        const span = text.slice(i, closeIdx + tickLen);
+        if (/release\s+status\s*[:—-]/i.test(inner)) {
+          out += span.replace(/[^\n]/g, " ");
+        } else {
+          out += span;
+        }
+        i = closeIdx + tickLen;
+        continue;
+      }
+      out += delim;
+      i += tickLen;
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+
 function detectReleaseStatus(repoDir, refForPolicy) {
   const res = runGit(repoDir, ["show", `${refForPolicy}:AGENTS.md`], { allowFail: true });
   if (!res.ok) {
@@ -313,7 +410,8 @@ function detectReleaseStatus(repoDir, refForPolicy) {
     }
     hm = headingRe.exec(text);
   }
-  for (const m of text.matchAll(
+  const inlineScanText = stripInlineCodeSpansContainingReleaseStatus(text);
+  for (const m of inlineScanText.matchAll(
     /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/gi,
   )) {
     declaredValues.add(m[1].toLowerCase());
@@ -447,7 +545,7 @@ function createDiskAnchorVerifier(repoDir, headSha) {
     // Trim a single trailing newline so EOF never invents a phantom empty line
     const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
     const lines = trimmed.length === 0 ? [] : trimmed.split("\n");
-    const info = { ok: true, reason: null, lines, text: normalized };
+    const info = { ok: true, reason: null, lines, text: normalized, oid: matchedEntry.oid, mode: matchedEntry.mode };
     fileInfoCache.set(relPath, info);
     return info;
   }
@@ -460,6 +558,31 @@ function createDiskAnchorVerifier(repoDir, headSha) {
     if (typeof relPath !== "string" || relPath.trim() === "") {
       return `${contextLabel}: anchor.path must be a non-empty string`;
     }
+
+    const blob = getBlobInfo(relPath);
+    if (!blob.ok) {
+      if (blob.reason?.startsWith("non_regular_blob:")) {
+        return `${contextLabel}: "${relPath}" is not a regular git blob (${blob.reason}) at pinned HEAD ${headSha.slice(0, 12)}`;
+      }
+      return `${contextLabel}: file "${relPath}" not found at pinned HEAD ${headSha.slice(0, 12)}`;
+    }
+
+    const isEmptyBlobAnchor =
+      startLine === 0 &&
+      endLine === 0 &&
+      Array.isArray(verbatimLines) &&
+      verbatimLines.length === 0 &&
+      anchor.empty_blob !== false;
+    if (isEmptyBlobAnchor) {
+      if (blob.text.length !== 0) {
+        return `${contextLabel}: empty-blob anchor (0-0) rejected for non-empty file "${relPath}" (${blob.lines.length} lines)`;
+      }
+      if (anchor.blob_oid !== undefined && anchor.blob_oid !== null && anchor.blob_oid !== blob.oid) {
+        return `${contextLabel}: empty-blob anchor blob_oid "${anchor.blob_oid}" !== "${blob.oid}" for "${relPath}"`;
+      }
+      return null;
+    }
+
     if (
       !Number.isInteger(startLine) ||
       !Number.isInteger(endLine) ||
@@ -470,14 +593,6 @@ function createDiskAnchorVerifier(repoDir, headSha) {
     }
     if (!Array.isArray(verbatimLines) || verbatimLines.length === 0) {
       return `${contextLabel}: anchor.verbatim_lines must be a non-empty array for ${relPath}:${startLine}-${endLine}`;
-    }
-
-    const blob = getBlobInfo(relPath);
-    if (!blob.ok) {
-      if (blob.reason?.startsWith("non_regular_blob:")) {
-        return `${contextLabel}: "${relPath}" is not a regular git blob (${blob.reason}) at pinned HEAD ${headSha.slice(0, 12)}`;
-      }
-      return `${contextLabel}: file "${relPath}" not found at pinned HEAD ${headSha.slice(0, 12)}`;
     }
 
     const fileLines = blob.lines;
@@ -672,6 +787,11 @@ function mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, { namespaceShardIds
       const rawCr = rawReceipts[idx];
       if (!rawCr || typeof rawCr !== "object" || typeof rawCr.receipt_id !== "string" || !rawCr.receipt_id.trim()) {
         throw { exitCode: 2, message: `shards/${name}: clean_receipts[${idx}] missing required receipt_id` };
+      }
+      if (rawCr.spot_audit_status !== undefined && rawCr.spot_audit_status !== null) {
+        collisionErrors.push(
+          `shards/${name}: clean_receipt "${rawCr.receipt_id}" must not pre-populate spot_audit_status (${JSON.stringify(rawCr.spot_audit_status)}); independent spot-audit verdicts belong exclusively in refutation-report.json#clean_receipt_spot_audits[]`,
+        );
       }
       const namespacedRid = namespaceShardIds ? prefixIdIfNeeded(workerPrefix, rawCr.receipt_id) : rawCr.receipt_id;
       shardReceiptIdMap.set(rawCr.receipt_id, namespacedRid);
@@ -1042,6 +1162,91 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
     return out.join("");
   }
 
+  if (CPP_EXTS.has(ext)) {
+    while (i < len) {
+      const ch = text[i];
+      const next = text[i + 1];
+      if (ch === "/" && next === "/") {
+        while (i < len && text[i] !== "\n") {
+          out.push(" ");
+          i += 1;
+        }
+        continue;
+      }
+      if (ch === "/" && next === "*") {
+        out.push("  ");
+        i += 2;
+        while (i < len) {
+          if (text[i] === "*" && text[i + 1] === "/") {
+            out.push("  ");
+            i += 2;
+            break;
+          }
+          out.push(text[i] === "\n" ? "\n" : " ");
+          i += 1;
+        }
+        continue;
+      }
+      // C++ raw string literal: R"delim(...)delim"
+      const prevCh = i > 0 ? text[i - 1] : "";
+      if (ch === "R" && next === '"' && !/[a-zA-Z0-9_]/.test(prevCh)) {
+        const parenIdx = text.indexOf("(", i + 2);
+        if (parenIdx !== -1 && parenIdx - (i + 2) <= 16) {
+          const delim = text.slice(i + 2, parenIdx);
+          if (!/[\s()\\]/.test(delim)) {
+            const closer = `)${delim}"`;
+            out.push(" ".repeat(parenIdx + 1 - i));
+            i = parenIdx + 1;
+            while (i < len) {
+              if (text.startsWith(closer, i)) {
+                out.push(" ".repeat(closer.length));
+                i += closer.length;
+                break;
+              }
+              out.push(text[i] === "\n" ? "\n" : " ");
+              i += 1;
+            }
+            continue;
+          }
+        }
+      }
+      if (ch === '"' || ch === "'") {
+        const quote = ch;
+        out.push(quote);
+        i += 1;
+        let multiline = false;
+        while (i < len) {
+          if (text[i] === "\\" && i + 1 < len) {
+            if (text[i + 1] === "\n") {
+              multiline = true;
+              out.push(" \n");
+            } else {
+              out.push(multiline ? "  " : `${text[i]}${text[i + 1]}`);
+            }
+            i += 2;
+            continue;
+          }
+          if (text[i] === "\n") {
+            out.push("\n");
+            i += 1;
+            break;
+          }
+          if (text[i] === quote) {
+            out.push(multiline ? " " : quote);
+            i += 1;
+            break;
+          }
+          out.push(multiline ? " " : text[i]);
+          i += 1;
+        }
+        continue;
+      }
+      out.push(ch);
+      i += 1;
+    }
+    return out.join("");
+  }
+
   // JS/TS and generic C-like files (explicit templateStack handles nested ${...}, quotes, comments, and regexes)
   let lastSigChar = "";
   let lastWord = "";
@@ -1255,6 +1460,205 @@ function stripCommentsAndMultilineStrings(sourceText, ext) {
   return out.join("");
 }
 
+function extractDestructuredJsIdentifiers(pattern, exportsSet) {
+  const trimmed = pattern.trim();
+  if (!trimmed) return;
+  const open = trimmed[0];
+  const close = open === "{" ? "}" : open === "[" ? "]" : null;
+  if (!close || trimmed[trimmed.length - 1] !== close) return;
+  const inner = trimmed.slice(1, -1);
+
+  // Split top-level comma-separated elements while respecting nested {}, [], ()
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "{" || ch === "[" || ch === "(") depth += 1;
+    else if (ch === "}" || ch === "]" || ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(inner.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(inner.slice(start));
+
+  for (const rawPart of parts) {
+    let seg = rawPart.trim();
+    if (!seg) continue;
+    if (seg.startsWith("...")) seg = seg.slice(3).trim();
+    // Strip top-level default initializer (`= ...`)
+    let eqDepth = 0;
+    let eqIdx = -1;
+    for (let i = 0; i < seg.length; i += 1) {
+      const ch = seg[i];
+      if (ch === "{" || ch === "[" || ch === "(") eqDepth += 1;
+      else if (ch === "}" || ch === "]" || ch === ")") eqDepth = Math.max(0, eqDepth - 1);
+      else if (ch === "=" && eqDepth === 0 && seg[i + 1] !== "=") {
+        eqIdx = i;
+        break;
+      }
+    }
+    if (eqIdx !== -1) seg = seg.slice(0, eqIdx).trim();
+    if (!seg) continue;
+
+    if (open === "{") {
+      // Find top-level colon separating property key from binding target (`prop: alias` or `prop: { nested }`)
+      let cDepth = 0;
+      let colonIdx = -1;
+      for (let i = 0; i < seg.length; i += 1) {
+        const ch = seg[i];
+        if (ch === "{" || ch === "[" || ch === "(") cDepth += 1;
+        else if (ch === "}" || ch === "]" || ch === ")") cDepth = Math.max(0, cDepth - 1);
+        else if (ch === ":" && cDepth === 0) {
+          colonIdx = i;
+          break;
+        }
+      }
+      const target = colonIdx !== -1 ? seg.slice(colonIdx + 1).trim() : seg;
+      if (target.startsWith("{") || target.startsWith("[")) {
+        extractDestructuredJsIdentifiers(target, exportsSet);
+      } else if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(target)) {
+        exportsSet.add(target);
+      }
+    } else {
+      if (seg.startsWith("{") || seg.startsWith("[")) {
+        extractDestructuredJsIdentifiers(seg, exportsSet);
+      } else if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(seg)) {
+        exportsSet.add(seg);
+      }
+    }
+  }
+}
+
+function findBalancedBlock(text, openIdx, openCh, closeCh) {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i += 1) {
+    if (text[i] === openCh) depth += 1;
+    else if (text[i] === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function extractCjsObjectExportKeys(objLiteralBody, exportsSet) {
+  let depth = 0;
+  let start = 0;
+  const parts = [];
+  for (let i = 0; i < objLiteralBody.length; i += 1) {
+    const ch = objLiteralBody[i];
+    if (ch === "{" || ch === "[" || ch === "(") depth += 1;
+    else if (ch === "}" || ch === "]" || ch === ")") depth = Math.max(0, depth - 1);
+    else if (ch === "," && depth === 0) {
+      parts.push(objLiteralBody.slice(start, i));
+      start = i + 1;
+    }
+  }
+  parts.push(objLiteralBody.slice(start));
+
+  for (const rawPart of parts) {
+    const seg = rawPart.trim();
+    if (!seg || seg.startsWith("...")) continue;
+    const keyM =
+      /^(?:(?:async|get|set)\s+)?(?:\*\s*)?([a-zA-Z_$][a-zA-Z0-9_$]*)\s*(?::|\(|$)/.exec(seg) ??
+      /^["']([a-zA-Z_$][a-zA-Z0-9_$]*)["']\s*:/.exec(seg);
+    if (keyM) {
+      exportsSet.add(keyM[1]);
+    }
+  }
+}
+
+function extractCppDeclaredSymbols(stripped, tests, exportsSet) {
+  const lines = stripped.split("\n");
+  // Track brace scopes: "transparent" for extern "C" { / named namespace {; "body" for functions/classes/etc.
+  const scopeStack = [];
+  let bodyDepth = 0;
+
+  for (const rawLine of lines) {
+    const clean = rawLine.trim();
+    if (!clean) continue;
+
+    // Extract C/C++ test declarations regardless of namespace nesting
+    const gtestM = /^\s*(?:TEST|TEST_F|TEST_P|TYPED_TEST|TYPED_TEST_P)\s*\(\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*,\s*([a-zA-Z_][a-zA-Z0-9_]*)\s*\)/.exec(clean);
+    if (gtestM) {
+      tests.add(`${gtestM[1]}.${gtestM[2]}`);
+    } else {
+      const catchM = /^\s*(?:TEST_CASE|SCENARIO)\s*\(\s*"([^"]{2,120})"/.exec(clean);
+      if (catchM) tests.add(catchM[1]);
+    }
+
+    const startsTransparentBlock =
+      /^(?:extern\s+"[^"]+"\s*\{|namespace(?:\s+[a-zA-Z_][a-zA-Z0-9_:]*)?\s*\{)/.test(clean);
+
+    if (bodyDepth === 0 && !clean.startsWith("#") && !/^static\b/.test(clean) && !gtestM) {
+      // Remove optional leading extern "C" and export visibility attributes/macros
+      const decl = clean
+        .replace(/^extern\s+"[^"]+"\s+/, "")
+        .replace(/^(?:__attribute__\s*\(\([^)]*\)\)|__declspec\s*\([^)]*\)|\[\[[^\]]*\]\])\s*/g, "")
+        .replace(/^(?:template\s*<[^>]*>\s*)?/, "")
+        .trim();
+
+      if (decl && !/^static\b/.test(decl)) {
+        const usingM = /^using\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*=/.exec(decl);
+        if (usingM) {
+          exportsSet.add(usingM[1]);
+        } else {
+          const typeM =
+            /^(?:typedef\s+)?(?:struct|class|union|enum(?:\s+class|\s+struct)?)\s+(?:(?:__attribute__\s*\(\([^)]*\)\)|__declspec\s*\([^)]*\)|[A-Z][A-Z0-9_]*(?:EXPORT|API)[A-Z0-9_]*)\s+)*([a-zA-Z_][a-zA-Z0-9_]*)\s*(?::|\{|;|final\b)/.exec(
+              decl,
+            );
+          if (typeM) {
+            exportsSet.add(typeM[1]);
+          } else {
+            const typedefTailM = /^typedef\b[^;]*?\b([a-zA-Z_][a-zA-Z0-9_]*)\s*;/.exec(decl);
+            if (typedefTailM) {
+              exportsSet.add(typedefTailM[1]);
+            } else {
+              // Function declaration or definition: <return-type> <name>(...)
+              const fnM =
+                /^(?:(?:inline|constexpr|consteval|extern|virtual|explicit|const|volatile|unsigned|signed|long|short|struct|enum|class|typename|auto|[a-zA-Z_][a-zA-Z0-9_:<>]*)\s*[*&\s]+)+([a-zA-Z_][a-zA-Z0-9_]*)\s*\(/.exec(
+                  decl,
+                );
+              if (fnM && !CPP_NON_FUNC_KEYWORDS.has(fnM[1])) {
+                exportsSet.add(fnM[1]);
+              } else {
+                const extVarM =
+                  /^extern\s+(?:(?:const|volatile|unsigned|signed|long|short|struct|enum|[a-zA-Z_][a-zA-Z0-9_:<>]*)\s*[*&\s]+)+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:\[[^\]]*\])?\s*;/.exec(
+                    decl,
+                  );
+                if (extVarM && !CPP_NON_FUNC_KEYWORDS.has(extVarM[1])) {
+                  exportsSet.add(extVarM[1]);
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    // Update brace scope stack after inspecting the line
+    let transparentUsed = false;
+    for (let idx = 0; idx < clean.length; idx += 1) {
+      if (clean[idx] === "{") {
+        if (startsTransparentBlock && !transparentUsed && bodyDepth === 0) {
+          scopeStack.push("transparent");
+          transparentUsed = true;
+        } else {
+          scopeStack.push("body");
+          bodyDepth += 1;
+        }
+      } else if (clean[idx] === "}") {
+        const popped = scopeStack.pop();
+        if (popped === "body") {
+          bodyDepth = Math.max(0, bodyDepth - 1);
+        }
+      }
+    }
+  }
+}
+
 function extractDeclaredSymbolsFromBlob(relPath, blobText) {
   const ext = extname(relPath).toLowerCase();
   const tests = new Set();
@@ -1264,6 +1668,12 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
   }
 
   const stripped = stripCommentsAndMultilineStrings(blobText, ext);
+
+  if (CPP_EXTS.has(ext)) {
+    extractCppDeclaredSymbols(stripped, tests, exportsSet);
+    return { tests, exportsSet };
+  }
+
   const lines = stripped.split("\n");
 
   let prevRustTestAttr = false;
@@ -1287,7 +1697,7 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
         }
       }
       const pubM =
-        /^\s*pub(?:\s*\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]+"\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/.exec(
+        /^\s*pub(?:\s*\([^)]*\))?\s+(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]+"\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/.exec(
           clean,
         );
       if (pubM) exportsSet.add(pubM[1]);
@@ -1326,7 +1736,7 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
       continue;
     }
 
-    // JS/TS and generic C-like files
+    // JS/TS and generic files
     const testM =
       /(?:^|\s)(?:test|it)(?:\.(?:only|skip|concurrent|todo))?\(\s*["'`]([^"'`]{3,120})["'`]/.exec(clean) ??
       /(?:^|\s)(?:test|it)\.each\b[\s\S]*?\(\s*["'`]([^"'`]{3,120})["'`]/.exec(clean);
@@ -1336,20 +1746,67 @@ function extractDeclaredSymbolsFromBlob(relPath, blobText) {
     }
 
     const expDeclM =
-      /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/.exec(
+      /^\s*export\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:abstract\s+)?(?:function\*?|class|const|let|var|type|interface|enum|namespace)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/.exec(
         clean,
       );
     if (expDeclM) {
       exportsSet.add(expDeclM[1]);
       continue;
     }
+  }
 
-    const expListM = /^\s*export\s*\{([^}]+)\}/.exec(clean);
-    if (expListM) {
-      for (const spec of expListM[1].split(",")) {
-        const parts = spec.trim().split(/\s+as\s+/i);
+  // Whole-blob JS/TS & CommonJS multi-line export forms (safe because comments & multiline strings are stripped)
+  if (JS_TS_EXTS.has(ext) || !SUPPORTED_SYMBOL_EXTS.has(ext)) {
+    // 1. Named & type export lists: `export { a, type B as C }` / `export type { Foo, Bar as Baz }` (single or multiline)
+    for (const m of stripped.matchAll(/(?:^|\n)[ \t]*export[ \t]+(?:type[ \t]+)?\{([^}]+)\}/g)) {
+      for (const spec of m[1].split(",")) {
+        const cleanedSpec = spec.trim().replace(/^type\s+/, "");
+        if (!cleanedSpec) continue;
+        const parts = cleanedSpec.split(/\s+as\s+/i);
         const sym = (parts[1] ?? parts[0] ?? "").trim();
         if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(sym)) exportsSet.add(sym);
+      }
+    }
+
+    // 2. Namespace re-export: `export * as ns from "..."`
+    for (const m of stripped.matchAll(/(?:^|\n)[ \t]*export[ \t]+\*[ \t]+as[ \t]+([a-zA-Z_$][a-zA-Z0-9_$]*)\b/g)) {
+      exportsSet.add(m[1]);
+    }
+
+    // 3. Destructured exports: `export const { a, b: alias } = ...` / `export const [x, y] = ...`
+    for (const m of stripped.matchAll(/(?:^|\n)[ \t]*export[ \t]+(?:const|let|var)[ \t]+([{\[])/g)) {
+      const openIdx = m.index + m[0].length - 1;
+      const openCh = m[1];
+      const closeCh = openCh === "{" ? "}" : "]";
+      const closeIdx = findBalancedBlock(stripped, openIdx, openCh, closeCh);
+      if (closeIdx !== -1) {
+        extractDestructuredJsIdentifiers(stripped.slice(openIdx, closeIdx + 1), exportsSet);
+      }
+    }
+
+    // 4. CommonJS property exports: `module.exports.foo = ...` / `exports.foo = ...`
+    for (const m of stripped.matchAll(/(?:^|[;\n])[ \t]*(?:module\.)?exports\.([a-zA-Z_$][a-zA-Z0-9_$]*)[ \t]*=/g)) {
+      exportsSet.add(m[1]);
+    }
+
+    // 5. CommonJS Object.defineProperty(exports / module.exports, "foo", ...)
+    for (const m of stripped.matchAll(
+      /\bObject\.defineProperty\s*\(\s*(?:module\.)?exports\s*,\s*["']([a-zA-Z_$][a-zA-Z0-9_$]*)["']/g,
+    )) {
+      exportsSet.add(m[1]);
+    }
+
+    // 6. CommonJS object / named assignment: `module.exports = { ... }` / `module.exports = function foo` / `class Foo`
+    for (const m of stripped.matchAll(/(?:^|[;\n])[ \t]*module\.exports[ \t]*=[ \t]*(\{|(?:async[ \t]+)?function\*?[ \t]+[a-zA-Z_$][a-zA-Z0-9_$]*|class[ \t]+[a-zA-Z_$][a-zA-Z0-9_$]*)/g)) {
+      if (m[1] === "{") {
+        const openIdx = m.index + m[0].length - 1;
+        const closeIdx = findBalancedBlock(stripped, openIdx, "{", "}");
+        if (closeIdx !== -1) {
+          extractCjsObjectExportKeys(stripped.slice(openIdx + 1, closeIdx), exportsSet);
+        }
+      } else {
+        const nameM = /(?:function\*?|class)[ \t]+([a-zA-Z_$][a-zA-Z0-9_$]*)/.exec(m[1]);
+        if (nameM) exportsSet.add(nameM[1]);
       }
     }
   }
@@ -1485,54 +1942,34 @@ function collectPinnedGitDeletions(repoDir, diffBaseSha, liveHeadSha) {
     }
   }
 
-  const newlyAddedTests = new Set();
-  const newlyAddedExports = new Set();
-  const pairSnapshots = [];
-
+  // P0-03(b): Key exports and tests strictly by module/file pair (no cross-file global namesake subtraction).
+  const deletedSymbols = [];
   for (const pair of modifiedCodePairs) {
     const baseBlob = readRegularBlobByEntry(repoDir, baseTreeMap.get(pair.oldPath));
     const headBlob = readRegularBlobByEntry(repoDir, headTreeMap.get(pair.newPath));
     const baseDecls = extractDeclaredSymbolsFromBlob(pair.oldPath, baseBlob);
     const headDecls = extractDeclaredSymbolsFromBlob(pair.newPath, headBlob);
-    pairSnapshots.push({ ...pair, baseDecls, headDecls });
 
-    for (const sym of headDecls.tests) {
-      if (!baseDecls.tests.has(sym)) newlyAddedTests.add(sym);
-    }
-    for (const sym of headDecls.exportsSet) {
-      if (!baseDecls.exportsSet.has(sym)) newlyAddedExports.add(sym);
-    }
-  }
-
-  for (const newPath of addedCodeFiles) {
-    const headBlob = readRegularBlobByEntry(repoDir, headTreeMap.get(newPath));
-    const headDecls = extractDeclaredSymbolsFromBlob(newPath, headBlob);
-    for (const sym of headDecls.tests) newlyAddedTests.add(sym);
-    for (const sym of headDecls.exportsSet) newlyAddedExports.add(sym);
-  }
-
-  const deletedSymbols = [];
-  for (const snap of pairSnapshots) {
     const seenSyms = new Set();
-    for (const sym of snap.baseDecls.tests) {
-      if (!snap.headDecls.tests.has(sym) && !newlyAddedTests.has(sym) && !seenSyms.has(sym)) {
+    for (const sym of baseDecls.tests) {
+      if (!headDecls.tests.has(sym) && !seenSyms.has(sym)) {
         seenSyms.add(sym);
         deletedSymbols.push({
-          path: snap.newPath,
-          oldPath: snap.renamed ? snap.oldPath : null,
+          path: pair.newPath,
+          oldPath: pair.renamed ? pair.oldPath : null,
           symbol: sym,
-          id: `${snap.newPath}::${sym}`,
+          id: `${pair.newPath}::${sym}`,
         });
       }
     }
-    for (const sym of snap.baseDecls.exportsSet) {
-      if (!snap.headDecls.exportsSet.has(sym) && !newlyAddedExports.has(sym) && !seenSyms.has(sym)) {
+    for (const sym of baseDecls.exportsSet) {
+      if (!headDecls.exportsSet.has(sym) && !seenSyms.has(sym)) {
         seenSyms.add(sym);
         deletedSymbols.push({
-          path: snap.newPath,
-          oldPath: snap.renamed ? snap.oldPath : null,
+          path: pair.newPath,
+          oldPath: pair.renamed ? pair.oldPath : null,
           symbol: sym,
-          id: `${snap.newPath}::${sym}`,
+          id: `${pair.newPath}::${sym}`,
         });
       }
     }
@@ -1547,18 +1984,17 @@ function isDeletionCovered(targetPath, targetSymbol, deletionAudit, oldPath = nu
     const item = typeof del.deleted_item === "string" ? del.deleted_item.trim() : "";
     const delPath = typeof del.path === "string" ? del.path.trim() : "";
     if (targetSymbol) {
+      // P0-03(c): File-level entries MUST NEVER silence symbol-level deletions in a modified file.
+      // Bare symbol names require an explicit matching delPath.
       const pathMatches = !delPath || delPath === targetPath || (oldPath && delPath === oldPath);
+      const explicitPathMatches = delPath === targetPath || (oldPath && delPath === oldPath);
       const isExactSymbolMatch =
-        pathMatches &&
-        (item === `${targetPath}::${targetSymbol}` ||
-          item === `${targetPath}:${targetSymbol}` ||
-          (oldPath && (item === `${oldPath}::${targetSymbol}` || item === `${oldPath}:${targetSymbol}`)) ||
-          item === targetSymbol);
-      const isExplicitFileLevel =
-        ((delPath === targetPath || (oldPath && delPath === oldPath)) &&
-          (item === "" || item === targetPath || (oldPath && item === oldPath))) ||
-        (!delPath && (item === targetPath || (oldPath && item === oldPath)));
-      if (isExactSymbolMatch || isExplicitFileLevel) {
+        (pathMatches &&
+          (item === `${targetPath}::${targetSymbol}` ||
+            item === `${targetPath}:${targetSymbol}` ||
+            (oldPath && (item === `${oldPath}::${targetSymbol}` || item === `${oldPath}:${targetSymbol}`)))) ||
+        (explicitPathMatches && item === targetSymbol);
+      if (isExactSymbolMatch) {
         return true;
       }
     } else {
@@ -1575,6 +2011,40 @@ function isDeletionCovered(targetPath, targetSymbol, deletionAudit, oldPath = nu
     }
   }
   return false;
+}
+
+function parseQuarantineTarget(del) {
+  const rawItem = typeof del?.deleted_item === "string" ? del.deleted_item.trim() : "";
+  const delPath = typeof del?.path === "string" ? del.path.trim() : "";
+  let targetFile = delPath;
+  let targetSym = null;
+
+  if (rawItem.includes("::")) {
+    const sepIdx = rawItem.indexOf("::");
+    const left = rawItem.slice(0, sepIdx).trim();
+    const right = rawItem.slice(sepIdx + 2).trim();
+    if (!targetFile) targetFile = left;
+    targetSym = right || null;
+  } else if (rawItem.includes(":") && rawItem !== delPath) {
+    const sepIdx = rawItem.lastIndexOf(":");
+    const left = rawItem.slice(0, sepIdx).trim();
+    const right = rawItem.slice(sepIdx + 1).trim();
+    if (left && right && (!targetFile || left === targetFile)) {
+      if (!targetFile) targetFile = left;
+      targetSym = right;
+    } else if (targetFile) {
+      targetSym = rawItem;
+    } else {
+      targetFile = rawItem;
+    }
+  } else if (targetFile && rawItem && rawItem !== targetFile) {
+    // Bare symbol name paired with explicit path (e.g., deleted_item: "legacyAuth", path: "src/auth.ts")
+    targetSym = rawItem;
+  } else if (!targetFile) {
+    targetFile = rawItem;
+  }
+
+  return { rawItem, targetFile, targetSym };
 }
 
 function evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc, liveHeadSha) {
@@ -1604,17 +2074,27 @@ function evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc, liveHeadS
       allOk = false;
       continue;
     }
-    if (typeof r.head_sha === "string" && r.head_sha.trim() !== "" && r.head_sha !== liveHeadSha) {
-      allOk = false;
-      continue;
-    }
     if (r.status === "NOT_APPLICABLE") {
       if (typeof r.reason !== "string" || r.reason.trim().length === 0) {
+        allOk = false;
+      }
+      if (typeof r.head_sha === "string" && r.head_sha.trim() !== "" && r.head_sha.trim() !== liveHeadSha) {
         allOk = false;
       }
       continue;
     }
     applicableCount += 1;
+
+    // P0-05 / ER-08: Applicable V0 runs MUST bind non-empty head_sha === liveHeadSha and a named tool
+    if (typeof r.head_sha !== "string" || r.head_sha.trim() === "" || r.head_sha.trim() !== liveHeadSha) {
+      allOk = false;
+      continue;
+    }
+    const toolName = String(r.tool ?? r.name ?? "").trim();
+    if (!toolName) {
+      allOk = false;
+      continue;
+    }
 
     if (r.status !== undefined && r.status !== "PASS") {
       allOk = false;
@@ -1625,7 +2105,6 @@ function evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc, liveHeadS
       continue;
     }
 
-    const toolName = String(r.tool ?? r.name ?? "");
     const isTestRunner =
       r.executed_tests !== undefined ||
       r.kind === "test" ||
@@ -1633,7 +2112,7 @@ function evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc, liveHeadS
     if (isTestRunner) {
       if (
         typeof r.executed_tests !== "number" ||
-        !Number.isFinite(r.executed_tests) ||
+        !Number.isInteger(r.executed_tests) ||
         r.executed_tests < 1
       ) {
         allOk = false;
@@ -1788,6 +2267,57 @@ function checkUnitAnchorCoverage(u, anchorPaths, scope, gateErrors, label) {
   return true;
 }
 
+function collectLiveDiffPaths(repoDir, diffBaseSha, liveHeadSha) {
+  const statusRes = runGit(
+    repoDir,
+    [
+      ...SAFE_GIT_DIFF_PREFIX_ARGS,
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--name-status",
+      "-z",
+      "-M",
+      diffBaseSha,
+      liveHeadSha,
+    ],
+    { allowFail: true },
+  );
+  if (!statusRes.ok) {
+    throw {
+      exitCode: 1,
+      message: `git diff --name-status failed between ${diffBaseSha} and ${liveHeadSha}: ${statusRes.stderr}`,
+    };
+  }
+  const paths = new Set();
+  const tokens = statusRes.stdout.split("\0");
+  let idx = 0;
+  while (idx < tokens.length) {
+    const status = tokens[idx];
+    if (!status) break;
+    idx += 1;
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const oldPath = tokens[idx++] ?? "";
+      const newPath = tokens[idx++] ?? "";
+      if (newPath) paths.add(toPosix(newPath));
+      else if (oldPath) paths.add(toPosix(oldPath));
+    } else {
+      const relPath = tokens[idx++] ?? "";
+      if (relPath) paths.add(toPosix(relPath));
+    }
+  }
+  return paths;
+}
+
+function countLiveTrackedEntries(repoDir, liveTreeOid) {
+  const res = runGit(repoDir, ["-c", "core.quotepath=false", "ls-tree", "-r", "-z", "--full-tree", liveTreeOid], {
+    allowFail: true,
+  });
+  if (!res.ok) return 0;
+  return res.stdout.split("\0").filter(Boolean).length;
+}
+
 function main() {
   let parsed;
   try {
@@ -1824,20 +2354,6 @@ function main() {
     process.stderr.write("ERROR: --run-dir <dir> is required.\n");
     process.exit(2);
   }
-  if (!["pr", "codebase", "untangle"].includes(opts.mode)) {
-    process.stderr.write(`ERROR: Invalid --mode "${opts.mode}". Expected pr, codebase, or untangle.\n`);
-    process.exit(2);
-  }
-  if (opts.format !== "json" && opts.format !== "text") {
-    process.stderr.write(`ERROR: Invalid --format "${opts.format}". Expected json or text.\n`);
-    process.exit(2);
-  }
-  const sampleRate = Number.parseFloat(opts["sample-rate"]);
-  if (!Number.isFinite(sampleRate) || sampleRate < 0 || sampleRate > 1) {
-    process.stderr.write(`ERROR: Invalid --sample-rate "${opts["sample-rate"]}". Expected 0..1.\n`);
-    process.exit(2);
-  }
-
   const runDir = resolve(opts["run-dir"]);
   const repoDir = resolve(opts.repo ?? process.cwd());
   if (!existsSync(runDir) || !statSync(runDir).isDirectory()) {
@@ -1853,10 +2369,23 @@ function main() {
 
   assertConfinedRunDir(repoDir, runDir);
 
-  // A03 / ER-08: Immediately invalidate any pre-existing pass3-gate-receipt.json before attempting validation
-  // so no non-zero failure path (exit 1/2/3/5/6) can ever leave a stale PASS receipt on disk!
-  if (!opts["merge-only"]) {
-    invalidateStaleReceipt(runDir);
+  // P0-05 / A03 / ER-06: Always invalidate any pre-existing pass3-gate-receipt.json immediately
+  // (including during --merge-only and before option validation) so no failure or merge mutation
+  // can ever leave a stale PASS receipt on disk!
+  invalidateStaleReceipt(runDir);
+
+  if (!["pr", "codebase", "untangle"].includes(opts.mode)) {
+    process.stderr.write(`ERROR: Invalid --mode "${opts.mode}". Expected pr, codebase, or untangle.\n`);
+    process.exit(2);
+  }
+  if (opts.format !== "json" && opts.format !== "text") {
+    process.stderr.write(`ERROR: Invalid --format "${opts.format}". Expected json or text.\n`);
+    process.exit(2);
+  }
+  const sampleRate = Number.parseFloat(opts["sample-rate"]);
+  if (!Number.isFinite(sampleRate) || sampleRate < 0 || sampleRate > 1) {
+    process.stderr.write(`ERROR: Invalid --sample-rate "${opts["sample-rate"]}". Expected 0..1.\n`);
+    process.exit(2);
   }
 
   const headRes = runGit(repoDir, ["rev-parse", "--verify", "HEAD^{commit}"], { allowFail: true });
@@ -2012,6 +2541,9 @@ function main() {
   if (opts.mode === "pr" && !existsSync(intakePath)) {
     throw { exitCode: 2, message: `Missing required intake-route.json for mode="pr"` };
   }
+  if ((opts.mode === "codebase" || opts.mode === "untangle") && !existsSync(invPath)) {
+    throw { exitCode: 2, message: `Missing required pass0-inventory.json for mode="${opts.mode}"` };
+  }
   if ((opts.mode === "codebase" || opts.mode === "untangle") && !existsSync(ledgerPath)) {
     throw { exitCode: 2, message: `Missing required coverage-ledger.json for mode="${opts.mode}"` };
   }
@@ -2038,12 +2570,28 @@ function main() {
   if (ledger && !Array.isArray(ledger.units)) {
     throw { exitCode: 2, message: "coverage-ledger.json: units must be an array" };
   }
+  if (inventory) {
+    if (inventory.hotspots !== undefined && !Array.isArray(inventory.hotspots)) {
+      throw { exitCode: 2, message: "pass0-inventory.json: hotspots must be an array" };
+    }
+    if (inventory.slices !== undefined && !Array.isArray(inventory.slices)) {
+      throw { exitCode: 2, message: "pass0-inventory.json: slices must be an array" };
+    }
+  }
   if (intakeDoc) {
     if (!VALID_PR_TIERS.has(intakeDoc.tier)) {
       throw { exitCode: 2, message: `intake-route.json: invalid tier ${JSON.stringify(intakeDoc.tier)}` };
     }
     if (!Array.isArray(intakeDoc.files)) {
       throw { exitCode: 2, message: "intake-route.json: files must be an array" };
+    }
+    if (opts.mode === "pr") {
+      if (typeof intakeDoc.base_sha !== "string" || intakeDoc.base_sha.trim() === "") {
+        throw { exitCode: 2, message: "intake-route.json: missing required base_sha for mode=\"pr\"" };
+      }
+      if (typeof intakeDoc.merge_base_sha !== "string" || intakeDoc.merge_base_sha.trim() === "") {
+        throw { exitCode: 2, message: "intake-route.json: missing required merge_base_sha for mode=\"pr\"" };
+      }
     }
   }
   if (refuteDoc) {
@@ -2057,6 +2605,15 @@ function main() {
       throw {
         exitCode: 2,
         message: "refutation-report.json: deletion_preservation_audit must be an array",
+      };
+    }
+    if (
+      refuteDoc.clean_receipt_spot_audits !== undefined &&
+      !Array.isArray(refuteDoc.clean_receipt_spot_audits)
+    ) {
+      throw {
+        exitCode: 2,
+        message: "refutation-report.json: clean_receipt_spot_audits must be an array",
       };
     }
   }
@@ -2135,6 +2692,49 @@ function main() {
     const drift = checkToctou(doc, label, liveHeadSha, liveTreeOid);
     if (drift) staleArtifacts.push(drift);
   }
+
+  // P0-04: In --mode pr, strictly reconcile intake-route.json base_sha, merge_base_sha, and files[] against live git diff!
+  if (opts.mode === "pr" && intakeDoc && staleArtifacts.length === 0) {
+    if (opts.base) {
+      if (intakeDoc.base_sha !== resolvedBaseSha || intakeDoc.merge_base_sha !== diffBaseSha) {
+        staleArtifacts.push({
+          artifact: "intake-route.json",
+          reason: "base_or_merge_base_mismatch",
+          expected_base_sha: resolvedBaseSha,
+          actual_base_sha: intakeDoc.base_sha ?? null,
+          expected_merge_base_sha: diffBaseSha,
+          actual_merge_base_sha: intakeDoc.merge_base_sha ?? null,
+        });
+      }
+    } else if (intakeDoc.base_sha) {
+      const liveMbRes = runGit(repoDir, ["merge-base", intakeDoc.base_sha, liveHeadSha], { allowFail: true });
+      const liveMb = liveMbRes.ok ? liveMbRes.stdout.trim() : null;
+      if (!liveMb || liveMb !== intakeDoc.merge_base_sha) {
+        staleArtifacts.push({
+          artifact: "intake-route.json",
+          reason: "merge_base_drift",
+          expected_merge_base_sha: liveMb,
+          actual_merge_base_sha: intakeDoc.merge_base_sha ?? null,
+        });
+      }
+    }
+
+    if (staleArtifacts.length === 0 && diffBaseSha) {
+      const liveDiffPaths = collectLiveDiffPaths(repoDir, diffBaseSha, liveHeadSha);
+      const intakePaths = new Set(intakeDoc.files.map((f) => (typeof f?.path === "string" ? f.path : "")).filter(Boolean));
+      const missingInIntake = Array.from(liveDiffPaths).filter((p) => !intakePaths.has(p)).sort();
+      const extraInIntake = Array.from(intakePaths).filter((p) => !liveDiffPaths.has(p)).sort();
+      if (missingInIntake.length > 0 || extraInIntake.length > 0) {
+        staleArtifacts.push({
+          artifact: "intake-route.json",
+          reason: "diff_files_mismatch",
+          missing_in_intake: missingInIntake,
+          extra_in_intake: extraInIntake,
+        });
+      }
+    }
+  }
+
   if (staleArtifacts.length > 0) {
     const out = {
       schema_version: "1.0",
@@ -2146,10 +2746,34 @@ function main() {
       process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
     } else {
       process.stdout.write(
-        `STALE_REVIEW: ${staleArtifacts.map((s) => s.artifact).join(", ")} mismatch live HEAD/tree\n`,
+        `STALE_REVIEW: ${staleArtifacts.map((s) => s.artifact).join(", ")} mismatch live HEAD/tree/base diff\n`,
       );
     }
     process.exit(3);
+  }
+
+  // ER-01: In --mode pr, fail closed if pass0-inventory.json conflicts with intake-route.json's base-pinned policy!
+  if (opts.mode === "pr" && intakeDoc && inventory) {
+    if (
+      inventory.release_status &&
+      intakeDoc.release_status &&
+      inventory.release_status !== intakeDoc.release_status
+    ) {
+      throw {
+        exitCode: 2,
+        message: `Conflicting release_status in PR mode: intake-route.json pinned "${intakeDoc.release_status}" (${intakeDoc.policy_source?.sha ?? intakeDoc.base_sha}) vs pass0-inventory.json "${inventory.release_status}" (${inventory.policy_source?.sha ?? "unknown"})`,
+      };
+    }
+    if (
+      inventory.base_sha &&
+      intakeDoc.base_sha &&
+      inventory.base_sha !== intakeDoc.base_sha
+    ) {
+      throw {
+        exitCode: 2,
+        message: `Conflicting base_sha in PR mode: intake-route.json "${intakeDoc.base_sha}" vs pass0-inventory.json "${inventory.base_sha}"`,
+      };
+    }
   }
 
   const { verifyAnchor, getBlobInfo } = createDiskAnchorVerifier(repoDir, liveHeadSha);
@@ -2164,14 +2788,14 @@ function main() {
   const findings = Array.isArray(findingsDoc.findings) ? findingsDoc.findings : [];
   const cleanReceipts = Array.isArray(findingsDoc.clean_receipts) ? findingsDoc.clean_receipts : [];
 
-  // 2. Verbatim disk anchor verification + required finding fields (ER09 / L-02)
+  // 2. Verbatim disk anchor verification + required finding fields (ER09 / L-02 / M-04)
   for (const pc of premiseChecks) {
-    if (pc?.status !== undefined && !VALID_PREMISE_STATUSES.has(pc.status)) {
+    if (!VALID_PREMISE_STATUSES.has(pc?.status)) {
       anchorAndVerdictErrors.push(
-        `premise_checks[${pc.premise_id ?? "?"}]: invalid status "${pc.status}" (expected CONFIRMED, REFUTED_STALE_DOC, or REFUTED_FALSE_PREMISE)`,
+        `premise_checks[${pc?.premise_id ?? "?"}]: missing or invalid status ${JSON.stringify(pc?.status ?? null)} (expected CONFIRMED, REFUTED_STALE_DOC, or REFUTED_FALSE_PREMISE)`,
       );
     }
-    const err = verifyAnchor(pc.live_code_anchor, `premise_checks[${pc.premise_id ?? "?"}]`);
+    const err = verifyAnchor(pc?.live_code_anchor, `premise_checks[${pc?.premise_id ?? "?"}]`);
     if (err) {
       anchorsRejected += 1;
       anchorAndVerdictErrors.push(err);
@@ -2235,7 +2859,19 @@ function main() {
       gateErrors.push("clean_receipts[] entry missing receipt_id");
       continue;
     }
+    if (receiptById.has(cr.receipt_id)) {
+      anchorAndVerdictErrors.push(
+        `clean_receipt ${cr.receipt_id}: duplicate receipt_id in findings-and-receipts.json`,
+      );
+      continue;
+    }
     receiptById.set(cr.receipt_id, cr);
+    // P0-02: Reject pre-filled spot_audit_status in finder shards / findings-and-receipts.json!
+    if (cr.spot_audit_status !== undefined && cr.spot_audit_status !== null) {
+      anchorAndVerdictErrors.push(
+        `clean_receipt ${cr.receipt_id}: pre-filled spot_audit_status (${JSON.stringify(cr.spot_audit_status)}) is forbidden in finder shards; independent spot-audit verdicts belong exclusively in refutation-report.json#clean_receipt_spot_audits[]`,
+      );
+    }
     const err = verifyAnchor(cr.guard_anchor, `clean_receipt ${cr.receipt_id} guard_anchor`);
     if (err) {
       anchorsRejected += 1;
@@ -2264,7 +2900,6 @@ function main() {
       }
     }
     if (
-      cr.spot_audit_status === "SHALLOW_REJECTED" ||
       isShallowText(cr.adversarial_scenario_checked) ||
       isShallowText(cr.why_guard_holds)
     ) {
@@ -2434,8 +3069,8 @@ function main() {
 
     if (v.sibling_sweep && typeof v.sibling_sweep === "object") {
       const ss = v.sibling_sweep;
-      if (typeof ss.depth === "number" && ss.depth > 1) {
-        anchorAndVerdictErrors.push(`verdict ${v.finding_id}: sibling_sweep.depth (${ss.depth}) exceeds max 1`);
+      if (typeof ss.depth === "number" && (!Number.isInteger(ss.depth) || ss.depth < 0 || ss.depth > 1)) {
+        anchorAndVerdictErrors.push(`verdict ${v.finding_id}: sibling_sweep.depth (${ss.depth}) must be integer 0 or 1`);
       }
       if (typeof ss.max_siblings === "number" && ss.max_siblings > 5) {
         anchorAndVerdictErrors.push(
@@ -2443,6 +3078,14 @@ function main() {
         );
       }
       if (Array.isArray(ss.confirmed_siblings)) {
+        if (
+          ss.confirmed_siblings.length > 0 &&
+          !(v.verdict === "CONFIRMED_EVIDENCE" && (v.final_severity === "P0" || v.final_severity === "P1"))
+        ) {
+          anchorAndVerdictErrors.push(
+            `verdict ${v.finding_id}: sibling_sweep.confirmed_siblings is only valid on CONFIRMED_EVIDENCE P0/P1 verdicts (got ${v.verdict}/${v.final_severity ?? "null"})`,
+          );
+        }
         if (ss.confirmed_siblings.length > 5) {
           anchorAndVerdictErrors.push(
             `verdict ${v.finding_id}: sibling_sweep.confirmed_siblings (${ss.confirmed_siblings.length}) exceeds max 5`,
@@ -2573,14 +3216,74 @@ function main() {
   const spotAuditRequired = [];
   let spotAuditedValidCount = 0;
 
+  // P0-02: Independent spot-audit verdicts MUST come exclusively from refutation-report.json#clean_receipt_spot_audits[]
+  const spotAuditEntries = Array.isArray(refuteDoc?.clean_receipt_spot_audits)
+    ? refuteDoc.clean_receipt_spot_audits
+    : [];
+  const spotAuditByReceiptId = new Map();
+  for (let si = 0; si < spotAuditEntries.length; si += 1) {
+    const entry = spotAuditEntries[si];
+    if (!entry || typeof entry !== "object" || typeof entry.receipt_id !== "string" || !entry.receipt_id.trim()) {
+      anchorAndVerdictErrors.push(`clean_receipt_spot_audits[${si}]: missing required receipt_id`);
+      continue;
+    }
+    const rid = entry.receipt_id.trim();
+    if (spotAuditByReceiptId.has(rid)) {
+      anchorAndVerdictErrors.push(
+        `clean_receipt_spot_audits[${rid}]: duplicate receipt_id in refutation-report.json`,
+      );
+      continue;
+    }
+    if (!receiptById.has(rid)) {
+      anchorAndVerdictErrors.push(
+        `clean_receipt_spot_audits[${rid}]: unknown receipt_id not present in findings-and-receipts.json`,
+      );
+      continue;
+    }
+    if (!VALID_SPOT_AUDIT_STATUSES.has(entry.spot_audit_status)) {
+      anchorAndVerdictErrors.push(
+        `clean_receipt_spot_audits[${rid}]: invalid spot_audit_status ${JSON.stringify(entry.spot_audit_status ?? null)} (expected VALID, SHALLOW_REJECTED, or INVALID)`,
+      );
+      continue;
+    }
+    if (Array.isArray(entry.verifier_anchors)) {
+      for (let ai = 0; ai < entry.verifier_anchors.length; ai += 1) {
+        const aErr = verifyAnchor(
+          entry.verifier_anchors[ai],
+          `clean_receipt_spot_audits[${rid}].verifier_anchors[${ai}]`,
+        );
+        if (aErr) {
+          anchorsRejected += 1;
+          anchorAndVerdictErrors.push(aErr);
+        }
+      }
+    }
+    spotAuditByReceiptId.set(rid, entry);
+    if (entry.spot_audit_status === "SHALLOW_REJECTED" || entry.spot_audit_status === "INVALID") {
+      shallowReceiptIds.add(rid);
+      gateErrors.push(
+        `clean_receipt ${rid}: independent spot-audit rejected receipt (status="${entry.spot_audit_status}")`,
+      );
+    }
+  }
+
+  if (selectedForSpotAudit.length > 0 && !refuteDoc) {
+    gateErrors.push(
+      `refutation-report.json with clean_receipt_spot_audits[] is required when ${selectedForSpotAudit.length} clean receipt(s) are selected for mandatory spot-audit`,
+    );
+  }
+
   for (const cr of selectedForSpotAudit) {
-    if (cr.spot_audit_status === "VALID" && !shallowReceiptIds.has(cr.receipt_id)) {
+    const independentAudit = spotAuditByReceiptId.get(cr.receipt_id);
+    if (independentAudit?.spot_audit_status === "VALID" && !shallowReceiptIds.has(cr.receipt_id)) {
       spotAuditedValidCount += 1;
     } else {
       spotAuditRequired.push(cr.receipt_id);
-      gateErrors.push(
-        `clean_receipt ${cr.receipt_id}: selected for mandatory spot-audit (status="${cr.spot_audit_status ?? "MISSING"}")`,
-      );
+      if (!independentAudit || independentAudit.spot_audit_status !== "SHALLOW_REJECTED" && independentAudit.spot_audit_status !== "INVALID") {
+        gateErrors.push(
+          `clean_receipt ${cr.receipt_id}: selected for mandatory spot-audit (status="${independentAudit?.spot_audit_status ?? "MISSING"}" in refutation-report.json#clean_receipt_spot_audits[])`,
+        );
+      }
     }
   }
 
@@ -2613,18 +3316,9 @@ function main() {
           `deletion_preservation_audit[${del.deleted_item ?? del.path ?? "?"}]: QUARANTINE_TIER2 requires substantive preservation_evidence (deprecation/telemetry plan)`,
         );
       }
-      // ER-02: Verify quarantined surface actually still exists at pinned HEAD (never already hard-deleted!)
-      const rawItem = typeof del.deleted_item === "string" ? del.deleted_item.trim() : "";
-      const delPath = typeof del.path === "string" ? del.path.trim() : "";
-      let targetFile = delPath;
-      let targetSym = null;
-      if (rawItem.includes("::")) {
-        const sepIdx = rawItem.indexOf("::");
-        if (!targetFile) targetFile = rawItem.slice(0, sepIdx).trim();
-        targetSym = rawItem.slice(sepIdx + 2).trim();
-      } else if (!targetFile) {
-        targetFile = rawItem;
-      }
+      // P0-03(a) / ER-02: Parse path::sym, path:sym, and bare sym + path uniformly and verify
+      // retained symbol via declared-symbol extraction (NEVER matching comments like `// removed`).
+      const { rawItem, targetFile, targetSym } = parseQuarantineTarget(del);
       const liveBlob = targetFile ? getBlobInfo(targetFile) : { ok: false, text: null };
       if (!liveBlob.ok) {
         unretainedQuarantines += 1;
@@ -2632,12 +3326,20 @@ function main() {
           `deletion_preservation_audit: QUARANTINE_TIER2 target "${targetFile || rawItem}" is already absent at HEAD (quarantined surface must remain retained and deprecated)`,
         );
       } else if (targetSym) {
-        const escSym = targetSym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-        const symPresent = new RegExp(`\\b${escSym}\\b`).test(liveBlob.text ?? "");
+        const ext = extname(targetFile).toLowerCase();
+        let symPresent = false;
+        if (SUPPORTED_SYMBOL_EXTS.has(ext)) {
+          const decls = extractDeclaredSymbolsFromBlob(targetFile, liveBlob.text ?? "");
+          symPresent = decls.exportsSet.has(targetSym) || decls.tests.has(targetSym);
+        } else {
+          const strippedText = stripCommentsAndMultilineStrings(liveBlob.text ?? "", ext);
+          const escSym = targetSym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          symPresent = new RegExp(`\\b${escSym}\\b`).test(strippedText);
+        }
         if (!symPresent) {
           unretainedQuarantines += 1;
           gateErrors.push(
-            `deletion_preservation_audit: QUARANTINE_TIER2 symbol "${rawItem}" is already absent in "${targetFile}" at HEAD`,
+            `deletion_preservation_audit: QUARANTINE_TIER2 symbol "${rawItem}" is not retained as an active declaration in "${targetFile}" at HEAD`,
           );
         }
       }
@@ -2923,16 +3625,36 @@ function main() {
     requiredUnitsTotal = t1Total + seamsTotal + journeysTotal + specialistsTotal;
     requiredUnitsInspected = t1Inspected + seamsInspected + journeysInspected + specialistsInspected;
 
-    // A01 / ER-10: Reject closure on a non-empty codebase with 0 mandatory units
-    if (
-      (opts.mode === "codebase" || opts.mode === "untangle") &&
-      inScopeUnitsCount > 0 &&
-      requiredUnitsTotal === 0 &&
-      !ledger.units.some((u) => u.status === "INSPECTED_CLEAN" || u.status === "INSPECTED_FINDING")
-    ) {
-      gateErrors.push(
-        `coverage-ledger has ${inScopeUnitsCount} in-scope unit(s) but 0 mandatory/inspected units; cannot close with empty inspection`,
-      );
+    // A01 / ER-10 / P0-04: Reject closure on a non-empty codebase with 0 mandatory/inspected units or empty 0/0 ledger
+    if (opts.mode === "codebase" || opts.mode === "untangle") {
+      if (
+        inScopeUnitsCount > 0 &&
+        requiredUnitsTotal === 0 &&
+        !ledger.units.some((u) => u.status === "INSPECTED_CLEAN" || u.status === "INSPECTED_FINDING")
+      ) {
+        gateErrors.push(
+          `coverage-ledger has ${inScopeUnitsCount} in-scope unit(s) but 0 mandatory/inspected units; cannot close with empty inspection`,
+        );
+      }
+      if (ledger.units.length === 0) {
+        const liveTrackedCount = countLiveTrackedEntries(repoDir, liveTreeOid);
+        if (liveTrackedCount > 0) {
+          gateErrors.push(
+            `coverage-ledger has 0 units on a non-empty repository (${liveTrackedCount} tracked file(s) at HEAD^{tree}); cannot emit 0/0 PASS`,
+          );
+        }
+      } else if (inventory && Array.isArray(inventory.slices)) {
+        const ledgerUnitIds = new Set(ledger.units.map((u) => u.unit_id));
+        for (const sl of inventory.slices) {
+          if (!sl || !Array.isArray(sl.files)) continue;
+          for (const slFile of sl.files) {
+            const expectedId = `file:${slFile}`;
+            if (!ledgerUnitIds.has(expectedId)) {
+              gateErrors.push(`coverage-ledger missing pass0-inventory slice file unit "${expectedId}"`);
+            }
+          }
+        }
+      }
     }
 
     const ledgerPassed =
@@ -2979,15 +3701,25 @@ function main() {
           f.status !== "D" &&
           (f.risk_score >= 40 || (f.risk_reasons?.length ?? 0) > 0 || prFiles.length <= 20),
       );
-      // ER-04: Large >20-file test-only T3 PRs must still require grounded inspection of changed tests!
-      if (requiredPrFiles.length === 0) {
+      // H-07 / ER-04: Large >20-file T3 PRs enforce a monotonic minimum inspection floor across non-doc files
+      // even when 1+ runtime file is also present (adding a runtime file never drops the required floor!).
+      if (prFiles.length > 20) {
         const nonDeletedNonDoc = prFiles.filter((f) => f.status !== "D" && !f.is_docs_only);
         if (nonDeletedNonDoc.length > 0) {
           const minRequired = Math.min(
             nonDeletedNonDoc.length,
             Math.max(5, Math.ceil(nonDeletedNonDoc.length * 0.25)),
           );
-          requiredPrFiles = nonDeletedNonDoc.slice(0, minRequired);
+          if (requiredPrFiles.length < minRequired) {
+            const seenReq = new Set(requiredPrFiles.map((f) => f.path));
+            for (const cand of nonDeletedNonDoc) {
+              if (requiredPrFiles.length >= minRequired) break;
+              if (!seenReq.has(cand.path)) {
+                seenReq.add(cand.path);
+                requiredPrFiles.push(cand);
+              }
+            }
+          }
         }
       }
     } else {
@@ -3088,6 +3820,71 @@ function main() {
     }
   }
 
+  // P0-05: Validate and resolve refuter_context_isolated & refutation_mode (fail exit 6 in untangle if false!)
+  const needsIndependentVerifier =
+    findings.length > 0 ||
+    selectedForSpotAudit.length > 0 ||
+    (preservationEvaluated && deletionAudit.length > 0);
+  let resolvedRefuterContextIsolated = null;
+  let resolvedRefutationMode = "no_candidates";
+
+  if (refuteDoc) {
+    const rawIso = refuteDoc.refuter_context_isolated;
+    if (rawIso !== undefined && rawIso !== null && typeof rawIso !== "boolean") {
+      anchorAndVerdictErrors.push(
+        `refutation-report.json: refuter_context_isolated must be boolean or null (got ${JSON.stringify(rawIso)})`,
+      );
+    } else if (rawIso === true) {
+      resolvedRefuterContextIsolated = true;
+      resolvedRefutationMode =
+        typeof refuteDoc.refutation_mode === "string" && refuteDoc.refutation_mode.trim().length > 0
+          ? refuteDoc.refutation_mode.trim()
+          : "independent_fresh_context";
+    } else if (rawIso === false) {
+      resolvedRefuterContextIsolated = false;
+      resolvedRefutationMode =
+        typeof refuteDoc.refutation_mode === "string" && refuteDoc.refutation_mode.trim().length > 0
+          ? refuteDoc.refutation_mode.trim()
+          : "single_context_unisolated";
+      if (opts.mode === "untangle") {
+        gateErrors.push(
+          "untangle mode requires independent fresh-context verification (refutation-report.json#refuter_context_isolated is false)",
+        );
+      }
+    } else {
+      // rawIso is undefined or null
+      resolvedRefuterContextIsolated = null;
+      if (needsIndependentVerifier) {
+        resolvedRefutationMode =
+          typeof refuteDoc.refutation_mode === "string" && refuteDoc.refutation_mode.trim().length > 0
+            ? refuteDoc.refutation_mode.trim()
+            : "unspecified_isolation";
+        if (opts.mode === "untangle") {
+          gateErrors.push(
+            "untangle mode requires explicit refuter_context_isolated: true in refutation-report.json",
+          );
+        } else {
+          anchorAndVerdictErrors.push(
+            "refutation-report.json: refuter_context_isolated must be an explicit boolean (true or false) when findings, spot-audits, or deletion audits are present",
+          );
+        }
+      } else {
+        resolvedRefutationMode =
+          typeof refuteDoc.refutation_mode === "string" && refuteDoc.refutation_mode.trim().length > 0
+            ? refuteDoc.refutation_mode.trim()
+            : "no_candidates";
+      }
+    }
+  } else {
+    resolvedRefuterContextIsolated = null;
+    resolvedRefutationMode = "no_candidates";
+    if (opts.mode === "untangle" && needsIndependentVerifier) {
+      gateErrors.push(
+        "untangle mode requires refutation-report.json with refuter_context_isolated: true",
+      );
+    }
+  }
+
   // 7. Write deterministic_counters into refutation-report.json & emit canonical handoff receipt
   const deterministicCounters = {
     computed_by: "pass3-verify-gate.mjs",
@@ -3117,7 +3914,7 @@ function main() {
   if (refuteDoc) {
     refuteDoc.deterministic_counters = deterministicCounters;
     writeAtomic(refutePath, `${JSON.stringify(refuteDoc, null, 2)}\n`);
-  } else if (exitCode === 0 && findings.length === 0) {
+  } else if (exitCode === 0 && findings.length === 0 && selectedForSpotAudit.length === 0) {
     // ER-09: Represent absence of an independent refuter honestly (refuter_context_isolated: null, refutation_mode: "no_candidates")
     const minimalRefute = {
       schema_version: "1.0",
@@ -3130,6 +3927,7 @@ function main() {
       verdicts: [],
       dismissal_audit_trail: [],
       deletion_preservation_audit: [],
+      clean_receipt_spot_audits: [],
       deterministic_counters: deterministicCounters,
     };
     writeAtomic(refutePath, `${JSON.stringify(minimalRefute, null, 2)}\n`);
@@ -3162,8 +3960,15 @@ function main() {
   const nonFuncGates = evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc, liveHeadSha);
 
   // Resolve release_status & policy_source canonically for downstream ops-readiness / untangle-evolve consumers
-  let resolvedReleaseStatus = inventory?.release_status ?? intakeDoc?.release_status ?? null;
-  let resolvedPolicySource = inventory?.policy_source ?? ledger?.policy_source ?? intakeDoc?.policy_source ?? null;
+  // ER-01: In PR mode, intake-route.json (pinned to trusted base_ref) takes strict precedence over standalone Pass 0!
+  let resolvedReleaseStatus =
+    opts.mode === "pr"
+      ? intakeDoc?.release_status ?? inventory?.release_status ?? null
+      : inventory?.release_status ?? intakeDoc?.release_status ?? null;
+  let resolvedPolicySource =
+    opts.mode === "pr"
+      ? intakeDoc?.policy_source ?? inventory?.policy_source ?? ledger?.policy_source ?? null
+      : inventory?.policy_source ?? ledger?.policy_source ?? intakeDoc?.policy_source ?? null;
   if (!resolvedReleaseStatus || !resolvedPolicySource) {
     const policyRefSha = resolvedBaseSha ?? liveHeadSha;
     const detected = detectReleaseStatus(repoDir, policyRefSha);
@@ -3189,6 +3994,7 @@ function main() {
         deletionsRescued === 0 &&
         unretainedQuarantines === 0 &&
         requiredUnitsInspected === requiredUnitsTotal &&
+        resolvedRefuterContextIsolated !== false &&
         exitCode === 0
       : null;
 
@@ -3220,6 +4026,8 @@ function main() {
     merge_base_sha: diffBaseSha,
     release_status: resolvedReleaseStatus,
     policy_source: resolvedPolicySource,
+    refuter_context_isolated: resolvedRefuterContextIsolated,
+    refutation_mode: resolvedRefutationMode,
     unverified_scope_manifest: combinedUnverifiedManifest,
     preservation_passed: preservationPassed,
     preservation_status: preservationStatus,

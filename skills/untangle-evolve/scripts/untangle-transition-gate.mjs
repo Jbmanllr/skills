@@ -1161,12 +1161,62 @@ function skipJsTemplate(src, pos) {
   return src.length;
 }
 
+function skipJsRegexLiteral(src, pos) {
+  let i = pos + 1;
+  let inClass = false;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "\n") return pos + 1;
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      i += 1;
+      while (i < src.length && /[a-z]/i.test(src[i])) i += 1;
+      return i;
+    }
+    i += 1;
+  }
+  return pos + 1;
+}
+
+const JS_REGEX_PREFIX_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "await",
+  "yield",
+  "else",
+  "do",
+]);
+
 function skipJsBalanced(src, pos, openChar, closeChar) {
   if (src[pos] !== openChar) return pos;
   let depth = 0;
+  let canStartRegex = true;
   let i = pos;
   while (i < src.length) {
     const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
     if (ch === "/" && src[i + 1] === "/") {
       i += 2;
       while (i < src.length && src[i] !== "\n") i += 1;
@@ -1178,20 +1228,46 @@ function skipJsBalanced(src, pos, openChar, closeChar) {
       if (i < src.length) i += 2;
       continue;
     }
+    if (ch === "/" && canStartRegex) {
+      i = skipJsRegexLiteral(src, i);
+      canStartRegex = false;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       i = skipJsString(src, i);
+      canStartRegex = false;
       continue;
     }
     if (ch === "`") {
       i = skipJsTemplate(src, i);
+      canStartRegex = false;
       continue;
     }
     if (ch === openChar) {
       depth += 1;
-    } else if (ch === closeChar) {
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (ch === closeChar) {
       depth -= 1;
       if (depth === 0) return i + 1;
+      canStartRegex = closeChar === "}";
+      i += 1;
+      continue;
     }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < src.length && /[A-Za-z0-9_$]/.test(src[i])) i += 1;
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(src.slice(start, i));
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      while (i < src.length && /[0-9._a-fA-FxXoObBn]/.test(src[i])) i += 1;
+      canStartRegex = false;
+      continue;
+    }
+    canStartRegex = ch !== ")" && ch !== "]";
     i += 1;
   }
   return src.length;
@@ -1254,6 +1330,7 @@ function findJsArrowExprEnd(src, startPos) {
   let bracketDepth = 0;
   let braceDepth = 0;
   let lastToken = "";
+  let canStartRegex = true;
 
   const CONTINUATION_END_TOKENS = new Set([
     "=>",
@@ -1290,14 +1367,22 @@ function findJsArrowExprEnd(src, startPos) {
       if (p < src.length) p += 2;
       continue;
     }
+    if (ch === "/" && canStartRegex) {
+      p = skipJsRegexLiteral(src, p);
+      lastToken = "lit";
+      canStartRegex = false;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       p = skipJsString(src, p);
       lastToken = "lit";
+      canStartRegex = false;
       continue;
     }
     if (ch === "`") {
       p = skipJsTemplate(src, p);
       lastToken = "lit";
+      canStartRegex = false;
       continue;
     }
     if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
@@ -1326,46 +1411,68 @@ function findJsArrowExprEnd(src, startPos) {
     if (ch === "(") {
       parenDepth += 1;
       lastToken = "(";
+      canStartRegex = true;
       p += 1;
       continue;
     }
     if (ch === ")") {
       parenDepth = Math.max(0, parenDepth - 1);
       lastToken = ")";
+      canStartRegex = false;
       p += 1;
       continue;
     }
     if (ch === "[") {
       bracketDepth += 1;
       lastToken = "[";
+      canStartRegex = true;
       p += 1;
       continue;
     }
     if (ch === "]") {
       bracketDepth = Math.max(0, bracketDepth - 1);
       lastToken = "]";
+      canStartRegex = false;
       p += 1;
       continue;
     }
     if (ch === "{") {
       braceDepth += 1;
       lastToken = "{";
+      canStartRegex = true;
       p += 1;
       continue;
     }
     if (ch === "}") {
       braceDepth = Math.max(0, braceDepth - 1);
       lastToken = "}";
+      canStartRegex = true;
       p += 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = p;
+      while (p < src.length && /[A-Za-z0-9_$]/.test(src[p])) p += 1;
+      const ident = src.slice(start, p);
+      lastToken = ident;
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(ident);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      while (p < src.length && /[0-9._a-fA-FxXoObBn]/.test(src[p])) p += 1;
+      lastToken = "num";
+      canStartRegex = false;
       continue;
     }
     const two = src.slice(p, p + 2);
     if (two === "=>" || two === "?." || two === "&&" || two === "||" || two === "??") {
       lastToken = two;
+      canStartRegex = true;
       p += 2;
       continue;
     }
     lastToken = ch;
+    canStartRegex = true;
     p += 1;
   }
   return src.length;
@@ -1478,51 +1585,6 @@ function maskRangePreservingNewlines(chars, start, end) {
     if (chars[i] !== "\n") chars[i] = " ";
   }
 }
-
-function skipJsRegexLiteral(src, pos) {
-  let i = pos + 1;
-  let inClass = false;
-  while (i < src.length) {
-    const ch = src[i];
-    if (ch === "\\") {
-      i += 2;
-      continue;
-    }
-    if (ch === "\n") return pos + 1;
-    if (inClass) {
-      if (ch === "]") inClass = false;
-      i += 1;
-      continue;
-    }
-    if (ch === "[") {
-      inClass = true;
-      i += 1;
-      continue;
-    }
-    if (ch === "/") {
-      i += 1;
-      while (i < src.length && /[a-z]/i.test(src[i])) i += 1;
-      return i;
-    }
-    i += 1;
-  }
-  return pos + 1;
-}
-
-const JS_REGEX_PREFIX_KEYWORDS = new Set([
-  "return",
-  "throw",
-  "case",
-  "in",
-  "of",
-  "typeof",
-  "void",
-  "delete",
-  "await",
-  "yield",
-  "else",
-  "do",
-]);
 
 function maskJsTsDowngradeSpans(lines) {
   const src = lines.join("\n");
@@ -1668,7 +1730,27 @@ function maskRubyDowngradeSpans(lines) {
   const stack = [];
   const pendingHeredocs = [];
   let atStmtStart = true;
+  let canStartRegex = true;
   let i = 0;
+  const RUBY_REGEX_PREFIX_KEYWORDS = new Set([
+    "return",
+    "when",
+    "if",
+    "unless",
+    "while",
+    "until",
+    "and",
+    "or",
+    "not",
+    "in",
+    "then",
+    "else",
+    "elsif",
+    "do",
+    "begin",
+    "rescue",
+    "ensure",
+  ]);
 
   const isPrevDotOrColon = (idx) => {
     let k = idx - 1;
@@ -1706,6 +1788,7 @@ function maskRubyDowngradeSpans(lines) {
     }
     if (ch === "\n") {
       atStmtStart = true;
+      canStartRegex = true;
       i += 1;
       if (pendingHeredocs.length > 0) {
         const queue = pendingHeredocs.splice(0, pendingHeredocs.length);
@@ -1724,6 +1807,7 @@ function maskRubyDowngradeSpans(lines) {
     }
     if (ch === ";") {
       atStmtStart = true;
+      canStartRegex = true;
       i += 1;
       continue;
     }
@@ -1733,11 +1817,18 @@ function maskRubyDowngradeSpans(lines) {
         pendingHeredocs.push({ term: hdMatch[3], allowIndent: Boolean(hdMatch[1]) });
         i += hdMatch[0].length;
         atStmtStart = false;
+        canStartRegex = false;
         continue;
       }
     }
     if (ch === "#") {
       while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && canStartRegex) {
+      i = skipJsRegexLiteral(src, i);
+      atStmtStart = false;
+      canStartRegex = false;
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -1755,11 +1846,13 @@ function maskRubyDowngradeSpans(lines) {
         i += 1;
       }
       atStmtStart = false;
+      canStartRegex = false;
       continue;
     }
     if (ch === "{") {
       stack.push({ kind: "other", isBrace: true, maskStart: null, dirParam: null });
       atStmtStart = true;
+      canStartRegex = true;
       i += 1;
       continue;
     }
@@ -1769,11 +1862,13 @@ function maskRubyDowngradeSpans(lines) {
         maskRangePreservingNewlines(chars, popped.maskStart, i + 1);
       }
       atStmtStart = false;
+      canStartRegex = false;
       i += 1;
       continue;
     }
     if (ch === "(" || ch === "=" || ch === "|") {
       atStmtStart = true;
+      canStartRegex = true;
       i += 1;
       continue;
     }
@@ -1788,14 +1883,212 @@ function maskRubyDowngradeSpans(lines) {
         if (word === "def") {
           const namePos = skipRubyWs(i);
           const nameMatch = /^(?:(self)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_?!]*)/.exec(src.slice(namePos));
-          const methodName = nameMatch ? nameMatch[2] : "";
+          const rawMethodName = nameMatch ? nameMatch[2] : "";
+          const nameEnd = nameMatch ? namePos + nameMatch[0].length : i;
+          // Setter method `def down=(val)` has `=` immediately attached to method name (no space)
+          const isSetter = nameMatch !== null && src[nameEnd] === "=" && src[nameEnd + 1] !== "=" && src[nameEnd + 1] !== ">" && src[nameEnd + 1] !== "~";
+          const methodName = isSetter ? `${rawMethodName}=` : rawMethodName;
+          let sigPos = isSetter ? nameEnd + 1 : nameEnd;
+          const afterNameWs = skipRubyWs(sigPos);
+          let hadParens = false;
+          if (src[afterNameWs] === "(") {
+            hadParens = true;
+            let pDepth = 0;
+            let k = afterNameWs;
+            while (k < src.length) {
+              const c = src[k];
+              if (c === "'" || c === '"') {
+                const q = c;
+                k += 1;
+                while (k < src.length) {
+                  if (src[k] === "\\") {
+                    k += 2;
+                    continue;
+                  }
+                  if (src[k] === q) {
+                    k += 1;
+                    break;
+                  }
+                  k += 1;
+                }
+                continue;
+              }
+              if (c === "(") pDepth += 1;
+              else if (c === ")") {
+                pDepth -= 1;
+                if (pDepth === 0) {
+                  sigPos = k + 1;
+                  break;
+                }
+              }
+              k += 1;
+            }
+          }
+          const eqPos = skipRubyWs(sigPos);
+          const isEndless =
+            !isSetter &&
+            (hadParens || eqPos > nameEnd) &&
+            src[eqPos] === "=" &&
+            src[eqPos + 1] !== "=" &&
+            src[eqPos + 1] !== ">" &&
+            src[eqPos + 1] !== "~";
+
           const insideForwardDef = stack.some((s) => s.kind === "forward_def");
+          if (isEndless) {
+            let p = skipRubyWs(eqPos + 1);
+            let pDepth = 0;
+            let bDepth = 0;
+            let brDepth = 0;
+            let kwDepth = 0;
+            let endlessStmtStart = true;
+            let endlessCanStartRegex = true;
+            let lastTok = "";
+            const RUBY_CONT_TOKENS = new Set(["\\", ",", ".", "+", "-", "*", "/", "&&", "||", "="]);
+            while (p < src.length) {
+              const c = src[p];
+              if (c === " " || c === "\t" || c === "\r") {
+                p += 1;
+                continue;
+              }
+              if (c === "#") {
+                while (p < src.length && src[p] !== "\n") p += 1;
+                continue;
+              }
+              if (c === "/" && endlessCanStartRegex) {
+                p = skipJsRegexLiteral(src, p);
+                lastTok = "lit";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                continue;
+              }
+              if (c === "'" || c === '"') {
+                const q = c;
+                p += 1;
+                while (p < src.length) {
+                  if (src[p] === "\\") {
+                    p += 2;
+                    continue;
+                  }
+                  if (src[p] === q) {
+                    p += 1;
+                    break;
+                  }
+                  p += 1;
+                }
+                lastTok = "lit";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                continue;
+              }
+              if (pDepth === 0 && bDepth === 0 && brDepth === 0 && kwDepth === 0) {
+                if (c === ";") break;
+                if (c === "\n") {
+                  if (!RUBY_CONT_TOKENS.has(lastTok)) break;
+                  p += 1;
+                  continue;
+                }
+              }
+              if (c === "(") {
+                pDepth += 1;
+                lastTok = "(";
+                endlessStmtStart = true;
+                endlessCanStartRegex = true;
+                p += 1;
+                continue;
+              }
+              if (c === ")") {
+                pDepth = Math.max(0, pDepth - 1);
+                lastTok = ")";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                p += 1;
+                continue;
+              }
+              if (c === "[") {
+                bDepth += 1;
+                lastTok = "[";
+                endlessStmtStart = true;
+                endlessCanStartRegex = true;
+                p += 1;
+                continue;
+              }
+              if (c === "]") {
+                bDepth = Math.max(0, bDepth - 1);
+                lastTok = "]";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                p += 1;
+                continue;
+              }
+              if (c === "{") {
+                brDepth += 1;
+                lastTok = "{";
+                endlessStmtStart = true;
+                endlessCanStartRegex = true;
+                p += 1;
+                continue;
+              }
+              if (c === "}") {
+                brDepth = Math.max(0, brDepth - 1);
+                lastTok = "}";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                p += 1;
+                continue;
+              }
+              if (/[A-Za-z_]/.test(c)) {
+                const ws = p;
+                while (p < src.length && /[A-Za-z0-9_?!]/.test(src[p])) p += 1;
+                const w = src.slice(ws, p);
+                if (!isPrevDotOrColon(ws)) {
+                  if (w === "begin" || w === "case" || w === "for" || w === "do" || w === "class" || w === "module") {
+                    kwDepth += 1;
+                  } else if ((w === "if" || w === "unless" || w === "while" || w === "until") && endlessStmtStart) {
+                    kwDepth += 1;
+                  } else if (w === "end" && kwDepth > 0) {
+                    kwDepth -= 1;
+                  }
+                }
+                lastTok = w;
+                endlessStmtStart = w === "then" || w === "else" || w === "do";
+                endlessCanStartRegex = RUBY_REGEX_PREFIX_KEYWORDS.has(w);
+                continue;
+              }
+              if (/[0-9]/.test(c)) {
+                while (p < src.length && /[0-9._a-fA-FxXoObB]/.test(src[p])) p += 1;
+                lastTok = "num";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                continue;
+              }
+              const two = src.slice(p, p + 2);
+              if (two === "&&" || two === "||") {
+                lastTok = two;
+                endlessStmtStart = true;
+                endlessCanStartRegex = true;
+                p += 2;
+                continue;
+              }
+              lastTok = c;
+              endlessStmtStart = c === ";" || c === "=" || c === "|";
+              endlessCanStartRegex = true;
+              p += 1;
+            }
+            if (methodName === "down" && !insideForwardDef) {
+              maskRangePreservingNewlines(chars, wordStart, p);
+            }
+            i = p;
+            atStmtStart = false;
+            canStartRegex = false;
+            continue;
+          }
+
           if (methodName === "down" && !insideForwardDef) {
             stack.push({ kind: "down_def", isBrace: false, maskStart: wordStart, dirParam: null });
           } else {
             stack.push({ kind: "forward_def", isBrace: false, maskStart: null, dirParam: null });
           }
-          if (nameMatch) i = namePos + nameMatch[0].length;
+          i = isSetter ? nameEnd + 1 : nameEnd;
           atStmtStart = false;
           continue;
         }
@@ -1874,15 +2167,25 @@ function maskRubyDowngradeSpans(lines) {
 
         if (word === "then" || word === "else") {
           atStmtStart = true;
+          canStartRegex = true;
           continue;
         }
       }
 
       atStmtStart = false;
+      canStartRegex = !precededByDotOrColon && RUBY_REGEX_PREFIX_KEYWORDS.has(word);
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      while (i < src.length && /[0-9._a-fA-FxXoObB]/.test(src[i])) i += 1;
+      atStmtStart = false;
+      canStartRegex = false;
       continue;
     }
 
     atStmtStart = false;
+    canStartRegex = ch !== ")" && ch !== "]";
     i += 1;
   }
 
@@ -1943,9 +2246,14 @@ function isOffsetInsideLineComment(text, offset, lang) {
 function findMatchingCallCloseParen(text, openParenIdx, lang) {
   const limit = Math.min(text.length, openParenIdx + 32768);
   let depth = 0;
+  let canStartRegex = true;
   let i = openParenIdx;
   while (i < limit) {
     const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
     if ((lang === "py" || lang === "rb") && ch === "#") {
       while (i < limit && text[i] !== "\n") i += 1;
       continue;
@@ -1958,6 +2266,11 @@ function findMatchingCallCloseParen(text, openParenIdx, lang) {
       i += 2;
       while (i < limit && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
       if (i < limit) i += 2;
+      continue;
+    }
+    if (lang === "js" && ch === "/" && canStartRegex) {
+      i = skipJsRegexLiteral(text, i);
+      canStartRegex = false;
       continue;
     }
     if (lang === "py" && (text.startsWith('"""', i) || text.startsWith("'''", i))) {
@@ -1974,10 +2287,12 @@ function findMatchingCallCloseParen(text, openParenIdx, lang) {
         }
         i += 1;
       }
+      canStartRegex = false;
       continue;
     }
     if (lang === "js" && ch === "`") {
       i = skipJsTemplate(text, i);
+      canStartRegex = false;
       continue;
     }
     if (ch === "'" || ch === '"') {
@@ -1994,14 +2309,34 @@ function findMatchingCallCloseParen(text, openParenIdx, lang) {
         }
         i += 1;
       }
+      canStartRegex = false;
       continue;
     }
     if (ch === "(") {
       depth += 1;
-    } else if (ch === ")") {
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
       depth -= 1;
       if (depth === 0) return i;
+      canStartRegex = false;
+      i += 1;
+      continue;
     }
+    if (lang === "js" && /[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < limit && /[A-Za-z0-9_$]/.test(text[i])) i += 1;
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(text.slice(start, i));
+      continue;
+    }
+    if (lang === "js" && /[0-9]/.test(ch)) {
+      while (i < limit && /[0-9._a-fA-FxXoObBn]/.test(text[i])) i += 1;
+      canStartRegex = false;
+      continue;
+    }
+    canStartRegex = ch !== ")" && ch !== "]";
     i += 1;
   }
   return -1;
@@ -2081,10 +2416,20 @@ function extractSqlStringsFromCallArgs(argsText, lang, isRunSql) {
   args.push(argsText.slice(start));
 
   const sqlTexts = [];
+  let positionalIdx = 0;
   for (const rawArg of args) {
     const trimmedArg = rawArg.trim();
     if (!trimmedArg) continue;
-    if (isRunSql && /^reverse_sql\s*=/.test(trimmedArg)) continue;
+    if (isRunSql) {
+      const kwMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/.exec(trimmedArg);
+      if (kwMatch) {
+        if (kwMatch[1] === "reverse_sql") continue;
+      } else {
+        const thisPos = positionalIdx;
+        positionalIdx += 1;
+        if (thisPos === 1) continue;
+      }
+    }
     const pieces = [];
     let p = 0;
     while (p < rawArg.length) {

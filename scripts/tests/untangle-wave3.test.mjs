@@ -2906,3 +2906,222 @@ test("W3-10 (#13 / #14 / #15 / #16): fixes inline-code release_status FP, quoted
     );
   });
 });
+
+// ---------------------------------------------------------------------------
+// W3-11 (Adversarial Round 2: R2-1..R2-4): JS regex literals inside down() /
+// arrow down, Django RunSQL 2nd positional reverse_sql, and Ruby 3.0+ endless
+// methods (`def down = ...`)
+// ---------------------------------------------------------------------------
+
+test("W3-11 (R2-1..R2-4): handles JS regex literals in down blocks/arrows, Django RunSQL positional reverse_sql, and Ruby 3.0+ endless methods", () => {
+  withTempDir("untangle-w3-11-", (dir) => {
+    const cases = [
+      {
+        name: "r2-1-js-regex-open-brace-in-down-block",
+        file: "migrations/20261208_r2_1_brace.js",
+        content: [
+          "export function down() { const r = /\\{/; }",
+          "export async function up(knex) { await knex.schema.dropTable('users'); }",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+      {
+        name: "r2-1-js-regex-charclass-brace-in-down-block",
+        file: "migrations/20261208_r2_1_class.js",
+        content: [
+          "export function down() { return /[{]/; }",
+          "export async function up(knex) { await knex.schema.dropTable('users'); }",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+      {
+        name: "r2-2-js-regex-open-paren-in-arrow-down",
+        file: "migrations/20261208_r2_2_arrow.js",
+        content: [
+          "export const down = () => /\\(/",
+          "export async function up(knex) { await knex.schema.dropTable('users'); }",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+      {
+        name: "r2-3-django-runsql-positional-reverse-sql-ok",
+        file: "migrations/0042_runsql_pos.py",
+        content: [
+          "from django.db import migrations",
+          "",
+          "class Migration(migrations.Migration):",
+          "    operations = [",
+          '        migrations.RunSQL("CREATE TABLE new_t (id int);", "DROP TABLE new_t;"),',
+          "    ]",
+          "",
+        ].join("\n"),
+        expectExit: 0,
+      },
+      {
+        name: "r2-3-django-runsql-positional-forward-drop-blocked",
+        file: "migrations/0043_runsql_pos_drop.py",
+        content: [
+          "from django.db import migrations",
+          "",
+          "class Migration(migrations.Migration):",
+          "    operations = [",
+          '        migrations.RunSQL("DROP TABLE users;", "CREATE TABLE users (id int);"),',
+          "    ]",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+      {
+        name: "r2-3-django-runsql-kwarg-sql-after-reverse-blocked",
+        file: "migrations/0044_runsql_kw_drop.py",
+        content: [
+          "from django.db import migrations",
+          "",
+          "class Migration(migrations.Migration):",
+          "    operations = [",
+          '        migrations.RunSQL(reverse_sql="DROP TABLE new_t;", sql="DROP TABLE users;"),',
+          "    ]",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+      {
+        name: "r2-4-ruby-endless-def-down-followed-by-up-drop",
+        file: "db/migrate/20261208_r2_4_endless.rb",
+        content: [
+          "class M < ActiveRecord::Migration[7.1]",
+          "  def down = drop_table(:tmp)",
+          "  def up",
+          "    drop_table :users",
+          "  end",
+          "end",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+      {
+        name: "r2-4-ruby-endless-def-down-same-line-drop",
+        file: "db/migrate/20261208_r2_4_sameline.rb",
+        content: [
+          "class M < ActiveRecord::Migration[7.1]",
+          "  def down = drop_table(:tmp); drop_table :users",
+          "end",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+      {
+        name: "r2-4-ruby-endless-up-and-down-additive-ok",
+        file: "db/migrate/20261208_r2_4_ok.rb",
+        content: [
+          "class M < ActiveRecord::Migration[7.1]",
+          "  def up = add_column(:orders, :new_col, :string)",
+          "  def down = remove_column(:orders, :new_col)",
+          "end",
+          "",
+        ].join("\n"),
+        expectExit: 0,
+      },
+      {
+        name: "r2-extra-ruby-regex-brace-in-dir-down",
+        file: "db/migrate/20261208_r2_rb_regex_brace.rb",
+        content: [
+          "class M < ActiveRecord::Migration[7.1]",
+          "  def change",
+          "    reversible do |dir|",
+          "      dir.down { r = /\\{/ }",
+          "      drop_table :users",
+          "    end",
+          "  end",
+          "end",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+      {
+        name: "r2-extra-ruby-regex-paren-in-endless-down",
+        file: "db/migrate/20261208_r2_rb_regex_endless.rb",
+        content: [
+          "class M < ActiveRecord::Migration[7.1]",
+          "  def down = /\\(/",
+          "  def up",
+          "    drop_table :users",
+          "  end",
+          "end",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+      {
+        name: "r2-extra-js-regex-paren-in-knex-raw",
+        file: "migrations/20261208_r2_js_regex_raw.js",
+        content: [
+          "export async function up(knex) {",
+          '  await knex.raw("SELECT 1;".replace(/\\)/, "") + "DROP TABLE users");',
+          "}",
+          "",
+        ].join("\n"),
+        expectExit: 13,
+      },
+    ];
+
+    for (const tc of cases) {
+      const repoDir = join(dir, `repo-${tc.name}`);
+      const { mainSha, mainTree } = initRepo(repoDir, { releaseStatus: "released" });
+      git(repoDir, ["checkout", "-b", `feat/${tc.name}`]);
+      writeTree(repoDir, { [tc.file]: tc.content });
+      git(repoDir, ["add", "-A"]);
+      git(repoDir, ["commit", "-m", `feat: ${tc.name}`], "2026-12-08T05:10:00Z");
+      const headSha = git(repoDir, ["rev-parse", "HEAD"]);
+
+      const p3 = join(dir, `p3-${tc.name}.json`);
+      writeFileSync(
+        p3,
+        JSON.stringify(makePass3Receipt(repoDir, { headSha, baseSha: mainSha, mergeBaseSha: mainSha })),
+        "utf8",
+      );
+      const ledgerPath = join(dir, `ledger-${tc.name}.json`);
+      writeFileSync(
+        ledgerPath,
+        JSON.stringify(
+          makeLedger({
+            baselineSha: mainSha,
+            baselineTree: mainTree,
+            migrateSha: headSha,
+            deleteSha: headSha,
+            releaseStatus: "released",
+            stage: "expand",
+          }),
+        ),
+        "utf8",
+      );
+      const res = runGate([
+        "--ledger",
+        ledgerPath,
+        "--batch",
+        "BATCH-01",
+        "--repo",
+        repoDir,
+        "--pass3-receipt",
+        p3,
+        "--now-utc",
+        "2026-12-08T06:00:00Z",
+      ]);
+      assert.equal(
+        res.status,
+        tc.expectExit,
+        `case "${tc.name}" expected exit ${tc.expectExit}, got ${res.status}: ${res.stdout} ${res.stderr}`,
+      );
+      if (tc.expectExit === 13) {
+        const parsed = JSON.parse(res.stdout);
+        assert.ok(
+          parsed.violations.some((v) => v.check === "released_destructive_ddl_in_expand"),
+          `case "${tc.name}" expected released_destructive_ddl_in_expand, got ${JSON.stringify(parsed.violations)}`,
+        );
+      }
+    }
+  });
+});

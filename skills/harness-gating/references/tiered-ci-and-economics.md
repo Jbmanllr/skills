@@ -40,14 +40,14 @@ Apply two empirical sizing boundaries before adding test selection: **never appl
   ```
 - **Positive docs-only classification:** Classify `docsOnly: true` ONLY when every changed path matches a strict positive allowlist of passive prose extensions (`.md`, `.rst`, `.adoc`) AND clears an explicit deny-list — **excluding** executable, contract, build, dependency, or fixture paths (`TESTING.md`, `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, `requirements*.txt`, `constraints*.txt`, `CMakeLists.txt`, `*.txt`, `*.mdx`, and any path under `test/`, `tests/`, `fixture/`, `fixtures/`, `__fixtures__/`, or `testdata/`). Only when `docsOnly: true` may heavy DB, browser, and full-build gates be skipped in favor of fast docs/link/parity checks. On mixed code + passive-doc PRs, passive `isDocsPath()` files are ignored during `hasUnmatched` tier matching so adding docs never causes false full escalation.
 - **Fail-open on uncertainty, renames, and `git diff` failure:** Diff with `--no-renames` so file moves preserve both source and destination paths (preventing silent escapes out of sensitive directories). Any edit to `globalEscalation` paths (shared configs, dependency lockfiles, build scripts, CI workflows, harness helpers), missing/non-ancestor base SHAs, non-zero `git diff` failures (`docsOnly: false`, select all tiers), or non-doc paths unmatched by `.gate-plan.json` MUST escalate to full verification scope rather than skipping checks.
-- **Mandatory full backstop:** Pair scoped PR selection with a nightly/weekly `main` backstop and untargeted full release runs (`TURBO_FORCE=true`, `--no-resume`); pin any scope escape as a unit test in the scope classifier suite.
+- **Mandatory full backstop:** Pair scoped PR selection with a nightly/weekly `main` backstop and untargeted full release runs (`TURBO_FORCE=true`, and `--no-resume` on `harness-gate.mjs` / `gate-resume.mjs` as the explicit override disabling Stage 1/2 resume and proof-stamp reuse); pin any scope escape as a unit test in the scope classifier suite.
 
 ## 3. Resumable Gates (`> 10 min`) and Attention Budgets
 
 Long unresumable gates (`30–120+ min`) drive bypasses and developer fatigue (`Law T8`).
 
 - **Clean `HEAD^{tree}` stamps & 2-stage post-fix resume:** Write clean-tree pass stamps keyed by the unified proof identity (`HEAD^{tree}` + working-tree `inputDigest` + `--declared-env` + coverage policy) via `--stamp-dir`, and pair with 2-stage post-fix resumption (Stage 1 `failed-first` + Stage 2 working-tree `inputDigest` in [adaptive-execution-and-resume.md](adaptive-execution-and-resume.md)) so edits after a failure re-verify failed IDs first without false greens.
-- **Ternary host signaling & exit `5` handling:** Distinguish real test failures (`exit 1`), empty-collection `pytest NO_TESTS_COLLECTED` (`exit 5` — widen Stage 1 scope, never treat as pass), gate floor violations (`exit 7/8/9/11`), timeouts (`exit 124`), signal teardown (`exit 129/130/143`), and temporary host admission deferral or active narrowing env (`exit 75` from `--preflight`, `--heavy-slot` busy, free disk below `--min-disk-gb`, or `NARROWING_ENV_VARS`).
+- **Ternary host signaling & exit `5` handling:** Distinguish real test failures (`exit 1`), empty-collection or partial-rerun `exit 5` (`pytest NO_TESTS_COLLECTED` — widen Stage 1 scope, never treat as pass; `cargo-nextest -R latest` `RERUN_TESTS_OUTSTANDING` — continue running remaining outstanding tests), gate floor violations (`exit 7/8/9/11`), timeouts (`exit 124`), signal teardown (`exit 129/130/143`), and temporary host admission deferral or active narrowing env (`exit 75` from `--preflight`, `--heavy-slot` busy, free disk below `--min-disk-gb`, or `NARROWING_ENV_VARS`).
 - **Scope and ETA contract:** Before starting any verification step expected to exceed 2 minutes, state exact scope and ETA. Never start unsolicited multi-minute stress, soak, or fuzz loops.
 
 ## 4. Single-Location Heavy Verification and CI Economics
@@ -72,18 +72,41 @@ Long unresumable gates (`30–120+ min`) drive bypasses and developer fatigue (`
   1. Trigger **one main workflow** on both pull-request and merge-queue (`merge_group`) events with no workflow-level `paths:` filter.
   2. Run a fast **`plan` job** (`harness-gate.mjs --plan --base origin/<base> --config-ref origin/<base> --format json`) emitting `docsOnly` and `selectedTiers`.
   3. Gate downstream tier jobs conditionally on `plan` outputs (`needs.plan.outputs.*`).
-  4. Require **one single aggregate check** in branch protection with `if: always()` that explicitly verifies `needs.plan.result == 'success'` and fails closed whenever any downstream job finishes `failure` or `cancelled`:
+  4. Require **one single aggregate check** in branch protection with `if: always()` that verifies `needs.plan.result == 'success'`, parses `needs.plan.outputs.selectedTiers` against the exact known tier map (failing closed on invalid JSON or unknown tier names), requires **`success`** for every selected tier (rejecting selected-but-skipped jobs), allows **`skipped` ONLY for deselected tiers**, and fails closed on `failure` or `cancelled` in any job:
 
   ```yaml
   gate:
     needs: [plan, unit, integration, e2e]
     if: always()
     runs-on: ubuntu-latest
+    env:
+      PLAN_RESULT: ${{ needs.plan.result }}
+      SELECTED_TIERS: ${{ needs.plan.outputs.selectedTiers }}
+      UNIT_RESULT: ${{ needs.unit.result }}
+      INTEGRATION_RESULT: ${{ needs.integration.result }}
+      E2E_RESULT: ${{ needs.e2e.result }}
     steps:
       - name: Enforce fail-closed aggregate status
         run: |
-          test "${{ needs.plan.result }}" = "success" || exit 1
-          for r in "${{ needs.unit.result }}" "${{ needs.integration.result }}" "${{ needs.e2e.result }}"; do
-            case "$r" in success|skipped) ;; *) exit 1 ;; esac
-          done
+          node -e '
+            if (process.env.PLAN_RESULT !== "success") process.exit(1);
+            const results = {
+              unit: process.env.UNIT_RESULT,
+              integration: process.env.INTEGRATION_RESULT,
+              e2e: process.env.E2E_RESULT,
+            };
+            const selected = JSON.parse(process.env.SELECTED_TIERS || "null");
+            if (!Array.isArray(selected) || !selected.every((t) => typeof t === "string" && Object.hasOwn(results, t))) {
+              console.error("Invalid or unknown selectedTiers:", selected);
+              process.exit(1);
+            }
+            const selectedSet = new Set(selected);
+            for (const [tier, res] of Object.entries(results)) {
+              const ok = selectedSet.has(tier) ? res === "success" : (res === "skipped" || res === "success");
+              if (!ok) {
+                console.error(`Fail-closed: tier=${tier} selected=${selectedSet.has(tier)} result=${res}`);
+                process.exit(1);
+              }
+            }
+          '
   ```

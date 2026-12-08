@@ -33,6 +33,8 @@
     ],
     "harness-gating": [
       "references/adaptive-execution-and-resume.md",
+      "references/adaptive-workers-and-teardown.md",
+      "references/archetype-tier-design.md",
       "references/db-isolation-teardown.md",
       "references/real-browser-harnesses.md",
       "references/replay-dst-harnesses.md",
@@ -40,6 +42,8 @@
       "references/flakiness-and-ratchets.md",
       "references/counted-work-and-load.md",
       "scripts/floor-guard.mjs",
+      "scripts/gate-probe.mjs",
+      "scripts/gate-resume.mjs",
       "scripts/harness-gate.mjs"
     ],
     "proof-pruning": [

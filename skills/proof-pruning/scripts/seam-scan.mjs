@@ -42,17 +42,27 @@ const EXT_TO_LANG = new Map([
 const IGNORED_DIRS = new Set([
   ".git",
   "node_modules",
-  "dist",
-  "build",
-  "coverage",
-  "target",
   ".venv",
   "venv",
   "__pycache__",
-  "vendor",
   ".next",
   ".turbo",
   ".scratch",
+  ".pytest_cache",
+  ".mypy_cache",
+  ".tox",
+  ".gradle",
+  ".svelte-kit",
+  ".nuxt",
+  "out",
+]);
+
+const ROOT_ONLY_IGNORED_DIRS = new Set([
+  "build",
+  "dist",
+  "target",
+  "coverage",
+  "vendor",
 ]);
 
 const TEST_DIR_NAMES = new Set([
@@ -64,6 +74,16 @@ const TEST_DIR_NAMES = new Set([
   "e2e",
   "fixtures",
   "test-fixtures",
+  "__mocks__",
+]);
+
+const NON_CODE_FILENAMES = new Set([
+  "license",
+  "licence",
+  "dockerfile",
+  "makefile",
+  "procfile",
+  "codeowners",
 ]);
 
 const NON_CODE_ASSET_EXTENSIONS = new Set([
@@ -122,10 +142,10 @@ Scan production source files for leaked test-only seams and discover orphan test
 on disk that are not matched by configured runner globs.
 
 Options:
-  --root <dir>         Repository or project root directory (default: current directory).
+  --root, --repo <dir> Repository or project root directory (default: current directory).
   --src-dirs <csv>     Comma-separated production source directories relative to --root.
   --test-globs <csv>   Comma-separated glob patterns for configured test files (brace-aware).
-  --config <path>      Optional JSON/JS/TS/TOML runner config file (resolved vs --root first).
+  --config <path>      Optional JSON/JS/TS/TOML runner config file (repeatable; resolved vs --root first).
   --allowlist <path>   Optional JSON or line-based allowlist (resolved vs --root first;
                        JSON entries require { file, reason, rule?, line? | maxCount? }).
   --format json|text   Output format on stdout (default: json). Warnings go to stderr.
@@ -224,7 +244,7 @@ function parseArgs(argv) {
   let root = ".";
   let srcDirs = [];
   let testGlobs = [];
-  let configPath = null;
+  let configPaths = [];
   let allowlistPath = null;
   let format = "json";
   let help = false;
@@ -251,8 +271,8 @@ function parseArgs(argv) {
       help = true;
       continue;
     }
-    if (arg === "--root") {
-      const r = takeValue(i, "--root");
+    if (arg === "--root" || arg === "--repo") {
+      const r = takeValue(i, arg);
       if (r.err) return { error: r.err };
       root = r.val;
       i += 1;
@@ -260,6 +280,12 @@ function parseArgs(argv) {
     }
     if (arg.startsWith("--root=")) {
       const r = takeEqualsValue(arg, "--root");
+      if (r.err) return { error: r.err };
+      root = r.val;
+      continue;
+    }
+    if (arg.startsWith("--repo=")) {
+      const r = takeEqualsValue(arg, "--repo");
       if (r.err) return { error: r.err };
       root = r.val;
       continue;
@@ -301,14 +327,14 @@ function parseArgs(argv) {
     if (arg === "--config") {
       const r = takeValue(i, "--config");
       if (r.err) return { error: r.err };
-      configPath = r.val;
+      configPaths.push(r.val);
       i += 1;
       continue;
     }
     if (arg.startsWith("--config=")) {
       const r = takeEqualsValue(arg, "--config");
       if (r.err) return { error: r.err };
-      configPath = r.val;
+      configPaths.push(r.val);
       continue;
     }
     if (arg === "--allowlist") {
@@ -346,7 +372,14 @@ function parseArgs(argv) {
     return { error: `Unknown argument: ${arg}` };
   }
 
-  return { help, root, srcDirs, testGlobs, configPath, allowlistPath, format, error: null };
+  return { help, root, srcDirs, testGlobs, configPaths, allowlistPath, format, error: null };
+}
+
+const NON_TEST_DISCOVERY_DIRS = new Set(["fixtures", "test-fixtures", "__mocks__"]);
+
+function isInsideNonDiscoveryDir(relPosix) {
+  const parts = relPosix.split("/");
+  return parts.slice(0, -1).some((seg) => NON_TEST_DISCOVERY_DIRS.has(seg.toLowerCase()));
 }
 
 function isTestFileName(relPosix, options = {}) {
@@ -356,10 +389,29 @@ function isTestFileName(relPosix, options = {}) {
   if (/\.(?:test|spec)\.[a-z0-9]+$/i.test(base)) return true;
   if (/_test\.[a-z0-9]+$/i.test(base)) return true;
   if (/^test_.*\.py$/i.test(base)) return true;
-  if (options.hasCargoToml && ext === ".rs" && /(?:^|\/)tests\/[^/]+\.rs$/i.test(relPosix)) {
+  if (
+    options.hasCargoToml &&
+    ext === ".rs" &&
+    /(?:^|\/)tests\/(?:[^/]+\.rs|[^/]+\/main\.rs)$/i.test(relPosix)
+  ) {
+    return true;
+  }
+  if (
+    /(?:^|\/)__tests__\/.+\.(?:[cm]?[jt]s|[jt]sx)$/i.test(relPosix) &&
+    !/\.d\.[cm]?ts$/i.test(base) &&
+    !/\.test-d\.[cm]?tsx?$/i.test(base) &&
+    !isInsideNonDiscoveryDir(relPosix)
+  ) {
     return true;
   }
   return false;
+}
+
+function isNonProdFileName(relPosix, options = {}) {
+  const base = basename(relPosix);
+  if (base.toLowerCase() === "conftest.py") return true;
+  if (/\.test-d\.[cm]?tsx?$/i.test(base)) return true;
+  return isTestFileName(relPosix, options);
 }
 
 function isInsideTestDir(relPosix) {
@@ -460,6 +512,46 @@ function translateGlobPattern(glob) {
       re += escapeRegExpChar(glob[i + 1]);
       i += 2;
       continue;
+    }
+    // Negated extglob: !(a|b)
+    if (ch === "!" && glob[i + 1] === "(") {
+      const close = findMatchingDelim(glob, i + 1, "(", ")");
+      if (close !== -1) {
+        const inner = glob.slice(i + 2, close);
+        const alts = splitTopLevelInGroup(inner, "|").map(translateGlobPattern);
+        // Find remaining characters in the same path segment so !(foo).test.ts allows foobar.test.ts
+        let segEnd = close + 1;
+        let bDepth = 0;
+        let pDepth = 0;
+        let inBr = false;
+        while (segEnd < glob.length) {
+          const sc = glob[segEnd];
+          if (sc === "\\" && segEnd + 1 < glob.length) {
+            segEnd += 2;
+            continue;
+          }
+          if (inBr) {
+            if (sc === "]") inBr = false;
+            segEnd += 1;
+            continue;
+          }
+          if (sc === "[") inBr = true;
+          else if (sc === "{") bDepth += 1;
+          else if (sc === "}" && bDepth > 0) bDepth -= 1;
+          else if (sc === "(") pDepth += 1;
+          else if (sc === ")" && pDepth > 0) pDepth -= 1;
+          else if (sc === "/" && bDepth === 0 && pDepth === 0) break;
+          segEnd += 1;
+        }
+        const rawSegTail = glob.slice(close + 1, segEnd);
+        const segTailRe =
+          rawSegTail && !rawSegTail.includes("!(") ? translateGlobPattern(rawSegTail) : "";
+        const wholeSegment = (i === 0 || glob[i - 1] === "/") && rawSegTail === "";
+        const bodyClass = wholeSegment ? "[^/]+" : "[^/]*";
+        re += `(?:(?!(?:${alts.join("|")})${segTailRe}(?=/|$))${bodyClass})`;
+        i = close + 1;
+        continue;
+      }
     }
     // Extglob: ?(...), @(...), +(...), *(...)
     if (
@@ -566,29 +658,90 @@ function globToRegExp(rawGlob) {
   }
 }
 
-function compileExcludePattern(entry) {
-  const { pattern, kind } = entry;
-  if (kind === "jest-regex") {
-    let raw = String(pattern).trim();
-    const anchoredRoot = raw.startsWith("<rootDir>/");
-    if (anchoredRoot) {
-      raw = raw.slice("<rootDir>/".length);
+function isNegatedGlobPrefix(pattern) {
+  return pattern.startsWith("!") && !pattern.startsWith("!(");
+}
+
+function normalizeRootDirRegex(pattern) {
+  let raw = String(pattern).trim();
+  let anchoredRoot = false;
+  if (raw.startsWith("^<rootDir>/")) {
+    anchoredRoot = true;
+    raw = raw.slice("^<rootDir>/".length);
+  } else if (raw.startsWith("<rootDir>/")) {
+    anchoredRoot = true;
+    raw = raw.slice("<rootDir>/".length);
+  }
+  return { raw, anchoredRoot };
+}
+
+function compileIncludePattern(entry) {
+  const { pattern, kind = "glob", flags = "", dirPrefix = "" } = entry;
+  if (kind === "jest-regex" || kind === "regex") {
+    const { raw, anchoredRoot } = normalizeRootDirRegex(pattern);
+    try {
+      const re = new RegExp(anchoredRoot ? `^${raw}` : raw, flags);
+      return {
+        matcher: (rel) => {
+          if (dirPrefix && !rel.startsWith(`${dirPrefix}/`)) return false;
+          return re.test(rel) || (!anchoredRoot && re.test(`/${rel}`));
+        },
+        error: null,
+      };
+    } catch (err) {
+      return {
+        matcher: null,
+        error: `Invalid test regex "${pattern}": ${err.message}`,
+      };
     }
+  }
+  const compiled = globToRegExp(pattern);
+  if (compiled.error) return { matcher: null, error: compiled.error };
+  return {
+    matcher: (rel) => {
+      if (dirPrefix && !rel.startsWith(`${dirPrefix}/`)) return false;
+      return compiled.regex.test(rel);
+    },
+    error: null,
+  };
+}
+
+function compileExcludePattern(entry) {
+  const { pattern, kind, flags = "", dirPrefix = "" } = entry;
+  if (kind === "jest-regex") {
+    const { raw, anchoredRoot } = normalizeRootDirRegex(pattern);
     if (raw.includes("**") || raw.startsWith("*")) {
-      const compiled = globToRegExp(pattern);
+      const compiled = globToRegExp(raw);
       if (compiled.error) return { matcher: null, error: compiled.error };
       return { matcher: (rel) => compiled.regex.test(rel), error: null };
     }
     try {
-      const re = new RegExp(anchoredRoot ? `^${raw}` : raw);
+      const re = new RegExp(anchoredRoot ? `^${raw}` : raw, flags);
       return {
-        matcher: (rel) => re.test(rel) || re.test(`/${rel}`),
+        matcher: (rel) => re.test(rel) || (!anchoredRoot && re.test(`/${rel}`)),
         error: null,
       };
     } catch (err) {
       return {
         matcher: null,
         error: `Invalid testPathIgnorePatterns regex "${pattern}": ${err.message}`,
+      };
+    }
+  }
+  if (kind === "regex") {
+    try {
+      const re = new RegExp(String(pattern), flags);
+      return {
+        matcher: (rel) => {
+          if (dirPrefix && !rel.startsWith(`${dirPrefix}/`)) return false;
+          return re.test(rel) || re.test(`/${rel}`);
+        },
+        error: null,
+      };
+    } catch (err) {
+      return {
+        matcher: null,
+        error: `Invalid exclude regex "${pattern}": ${err.message}`,
       };
     }
   }
@@ -680,15 +833,99 @@ function readQuotedString(text, startIdx) {
   return null;
 }
 
-function extractBracketedArrayStrings(text, openBracketIdx) {
+function readRegexLiteral(text, startIdx) {
+  if (text[startIdx] !== "/") return null;
+  let i = startIdx + 1;
+  let inClass = false;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "\n") return null;
+    if (ch === "\\" && i + 1 < text.length && text[i + 1] !== "\n") {
+      i += 2;
+      continue;
+    }
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      const body = text.slice(startIdx + 1, i);
+      let f = i + 1;
+      while (f < text.length && /[a-zA-Z]/.test(text[f])) f += 1;
+      return { pattern: body, flags: text.slice(i + 1, f), endIdx: f };
+    }
+    i += 1;
+  }
+  return null;
+}
+
+function readTomlString(text, startIdx) {
+  const q = text[startIdx];
+  if (q !== "'" && q !== '"') return null;
+  const isTriple = text[startIdx + 1] === q && text[startIdx + 2] === q;
+  if (isTriple) {
+    let i = startIdx + 3;
+    if (text[i] === "\n") i += 1;
+    let value = "";
+    while (i < text.length && !(text[i] === q && text[i + 1] === q && text[i + 2] === q)) {
+      if (q === '"' && text[i] === "\\" && i + 1 < text.length) {
+        const nxt = text[i + 1];
+        if (nxt === "\n" || nxt === " " || nxt === "\t") {
+          // TOML line-ending backslash trims whitespace and newlines
+          let k = i + 1;
+          while (k < text.length && (text[k] === " " || text[k] === "\t")) k += 1;
+          if (text[k] === "\n") {
+            k += 1;
+            while (k < text.length && (text[k] === " " || text[k] === "\t" || text[k] === "\n")) k += 1;
+            i = k;
+            continue;
+          }
+        }
+        if (nxt === "n") value += "\n";
+        else if (nxt === "t") value += "\t";
+        else if (nxt === "r") value += "\r";
+        else value += nxt;
+        i += 2;
+        continue;
+      }
+      value += text[i];
+      i += 1;
+    }
+    if (i + 2 < text.length && text[i] === q && text[i + 1] === q && text[i + 2] === q) {
+      return { value, endIdx: i + 3 };
+    }
+    return null;
+  }
+  if (q === "'") {
+    let i = startIdx + 1;
+    let value = "";
+    while (i < text.length && text[i] !== "'" && text[i] !== "\n") {
+      value += text[i];
+      i += 1;
+    }
+    if (i < text.length && text[i] === "'") {
+      return { value, endIdx: i + 1 };
+    }
+    return null;
+  }
+  return readQuotedString(text, startIdx);
+}
+
+function extractTomlArrayStrings(text, openBracketIdx) {
   if (text[openBracketIdx] !== "[") return { strings: [], endIdx: openBracketIdx };
   const strings = [];
   let depth = 1;
   let i = openBracketIdx + 1;
   while (i < text.length && depth > 0) {
     const ch = text[i];
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const parsed = readQuotedString(text, i);
+    if (ch === "'" || ch === '"') {
+      const parsed = readTomlString(text, i);
       if (parsed) {
         if (depth === 1 && parsed.value.trim()) {
           strings.push(parsed.value.trim());
@@ -704,6 +941,74 @@ function extractBracketedArrayStrings(text, openBracketIdx) {
   return { strings, endIdx: i };
 }
 
+function extractJsArrayItems(codeOnly, noComments, openBracketIdx) {
+  if (codeOnly[openBracketIdx] !== "[") {
+    return { items: [], hasObjects: false, endIdx: openBracketIdx };
+  }
+  const items = [];
+  let hasObjects = false;
+  let depth = 1;
+  let braceDepth = 0;
+  let i = openBracketIdx + 1;
+  while (i < codeOnly.length && depth > 0) {
+    const ch = codeOnly[i];
+    if (ch === "'" || ch === '"' || ch === "`") {
+      const parsed = readQuotedString(noComments, i);
+      if (parsed) {
+        if (depth === 1 && braceDepth === 0 && parsed.value.trim()) {
+          items.push({ value: parsed.value.trim(), isRegex: false });
+        }
+        i = parsed.endIdx;
+        continue;
+      }
+    }
+    if (ch === "/" && depth === 1 && braceDepth === 0) {
+      const rx = readRegexLiteral(noComments, i);
+      if (rx) {
+        items.push({ value: rx.pattern, flags: rx.flags, isRegex: true });
+        i = rx.endIdx;
+        continue;
+      }
+    }
+    if (ch === "{") {
+      hasObjects = true;
+      braceDepth += 1;
+    } else if (ch === "}" && braceDepth > 0) {
+      braceDepth -= 1;
+    } else if (ch === "[") {
+      depth += 1;
+    } else if (ch === "]") {
+      depth -= 1;
+    }
+    i += 1;
+  }
+  return { items, hasObjects, endIdx: i };
+}
+
+function normalizeTestDir(rawDir) {
+  if (!rawDir) return "";
+  let clean = toPosix(String(rawDir).trim()).replace(/^(?:\.\/|<rootDir>\/)+/, "");
+  clean = clean.replace(/^\/+|\/+$/g, "");
+  if (clean === ".") return "";
+  return clean;
+}
+
+function applyTestDirToGlob(glob, dirPrefix) {
+  if (!dirPrefix) return glob;
+  const clean = toPosix(glob.trim()).replace(/^(?:\.\/|<rootDir>\/)+/, "");
+  if (!clean) return "";
+  if (clean.startsWith(`${dirPrefix}/`) || clean.startsWith(`**/${dirPrefix}/`)) {
+    return clean;
+  }
+  if (clean.startsWith("**/")) {
+    return `${dirPrefix}/${clean}`;
+  }
+  if (!clean.includes("/")) {
+    return `${dirPrefix}/**/${clean}`;
+  }
+  return `${dirPrefix}/${clean}`;
+}
+
 function normalizePytestPattern(pat) {
   const clean = toPosix(pat.trim());
   if (!clean) return "";
@@ -711,48 +1016,118 @@ function normalizePytestPattern(pat) {
 }
 
 function extractGlobsFromJsConfig(raw) {
-  const { noComments } = lexForSeamScan(raw, "js");
-  const globs = [];
-  const excludes = [];
-  const len = noComments.length;
+  const { noComments, codeOnly } = lexForSeamScan(raw, "js");
+  const len = codeOnly.length;
 
   const isIdentStart = (c) => /[A-Za-z_$]/.test(c);
   const isIdentCont = (c) => /[A-Za-z0-9_$]/.test(c);
 
-  const objectStack = []; // each item: { key: string | null, expectKey: boolean, parenDepth: number, bracketDepth: number }
+  const createScope = () => ({
+    includes: [],
+    testMatchItems: [],
+    excludes: [],
+    testIgnoreItems: [],
+    testDir: null,
+  });
+
+  const rootScope = createScope();
+  const projectScopes = [];
+  // Each frame: { key, expectKey, parenDepth, bracketDepth, projectsBracketDepth, projectScope }
+  const objectStack = [];
   let i = 0;
 
   const skipWs = () => {
-    while (i < len && /\s/.test(noComments[i])) i += 1;
+    while (i < len && /\s/.test(codeOnly[i])) i += 1;
   };
 
   const getKeyPath = () => objectStack.map((f) => f.key).filter(Boolean);
 
-  const recordPropValues = (propName, values, keyPath) => {
+  const getCurrentScope = () => {
+    for (let s = objectStack.length - 1; s >= 0; s -= 1) {
+      if (objectStack[s].projectScope) return objectStack[s].projectScope;
+    }
+    return rootScope;
+  };
+
+  const recordPropItems = (propName, items, keyPath) => {
     if (keyPath.includes("coverage")) return;
+    const scope = getCurrentScope();
     const parentKey = keyPath.length > 0 ? keyPath[keyPath.length - 1] : null;
+    if (propName === "testDir") {
+      const firstStr = items.find((it) => !it.isRegex && it.value);
+      if (firstStr) scope.testDir = normalizeTestDir(firstStr.value);
+      return;
+    }
+    if (propName === "testMatch") {
+      for (const it of items) {
+        if (!it.isRegex && isNegatedGlobPrefix(it.value)) {
+          const neg = it.value.slice(1).trim();
+          if (neg) scope.excludes.push({ pattern: neg, kind: "glob" });
+        } else {
+          scope.testMatchItems.push(it);
+        }
+      }
+      return;
+    }
+    if (propName === "testRegex") {
+      for (const it of items) {
+        scope.includes.push({
+          pattern: it.value,
+          kind: "jest-regex",
+          flags: it.flags || "",
+        });
+      }
+      return;
+    }
     if (
-      propName === "testMatch" ||
       propName === "includeGlob" ||
       propName === "includeGlobs" ||
-      propName === "testGlobs"
+      propName === "testGlobs" ||
+      (propName === "include" && parentKey === "test")
     ) {
-      globs.push(...values);
-    } else if (propName === "include" && parentKey === "test") {
-      globs.push(...values);
-    } else if (propName === "testPathIgnorePatterns") {
-      for (const v of values) excludes.push({ pattern: v, kind: "jest-regex" });
-    } else if (propName === "testIgnore") {
-      for (const v of values) excludes.push({ pattern: v, kind: "glob" });
-    } else if (propName === "exclude" && parentKey === "test") {
-      for (const v of values) excludes.push({ pattern: v, kind: "glob" });
+      for (const it of items) {
+        if (it.isRegex) {
+          scope.includes.push({ pattern: it.value, kind: "regex", flags: it.flags || "" });
+        } else if (isNegatedGlobPrefix(it.value)) {
+          const neg = it.value.slice(1).trim();
+          if (neg) scope.excludes.push({ pattern: neg, kind: "glob" });
+        } else {
+          scope.includes.push({ pattern: it.value, kind: "glob" });
+        }
+      }
+      return;
+    }
+    if (propName === "testPathIgnorePatterns") {
+      for (const it of items) {
+        scope.excludes.push({
+          pattern: it.value,
+          kind: "jest-regex",
+          flags: it.flags || "",
+        });
+      }
+      return;
+    }
+    if (propName === "testIgnore") {
+      for (const it of items) {
+        scope.testIgnoreItems.push(it);
+      }
+      return;
+    }
+    if (propName === "exclude" && parentKey === "test") {
+      for (const it of items) {
+        scope.excludes.push({
+          pattern: it.value,
+          kind: it.isRegex ? "regex" : "glob",
+          flags: it.flags || "",
+        });
+      }
     }
   };
 
   while (i < len) {
     skipWs();
     if (i >= len) break;
-    const ch = noComments[i];
+    const ch = codeOnly[i];
     const top = objectStack.length > 0 ? objectStack[objectStack.length - 1] : null;
 
     // Property key inside an object literal
@@ -767,44 +1142,65 @@ function extractGlobsFromJsConfig(raw) {
         }
       } else if (isIdentStart(ch)) {
         let j = i + 1;
-        while (j < len && isIdentCont(noComments[j])) j += 1;
-        propName = noComments.slice(i, j);
+        while (j < len && isIdentCont(codeOnly[j])) j += 1;
+        propName = codeOnly.slice(i, j);
         afterKeyIdx = j;
       }
 
       if (propName !== null) {
         let k = afterKeyIdx;
-        while (k < len && /\s/.test(noComments[k])) k += 1;
-        if (noComments[k] === ":" && noComments[k + 1] !== ":") {
+        while (k < len && /\s/.test(codeOnly[k])) k += 1;
+        if (codeOnly[k] === ":" && codeOnly[k + 1] !== ":") {
           k += 1;
-          while (k < len && /\s/.test(noComments[k])) k += 1;
+          while (k < len && /\s/.test(codeOnly[k])) k += 1;
           top.expectKey = false;
           const keyPath = getKeyPath();
-          if (noComments[k] === "{") {
-            objectStack.push({ key: propName, expectKey: true, parenDepth: 0, bracketDepth: 0 });
+          if (codeOnly[k] === "{") {
+            objectStack.push({
+              key: propName,
+              expectKey: true,
+              parenDepth: 0,
+              bracketDepth: 0,
+              projectsBracketDepth: null,
+              projectScope: null,
+            });
             i = k + 1;
             continue;
           }
-          if (noComments[k] === "[") {
-            const arr = extractBracketedArrayStrings(noComments, k);
-            recordPropValues(propName, arr.strings, keyPath);
-            // If array contains objects (e.g., projects: [{ test: { include: [...] } }]), still walk inside
-            const slice = noComments.slice(k + 1, arr.endIdx - 1);
-            if (slice.includes("{")) {
+          if (codeOnly[k] === "[") {
+            const arr = extractJsArrayItems(codeOnly, noComments, k);
+            recordPropItems(propName, arr.items, keyPath);
+            // Walk inside arrays that contain objects (e.g. projects: [{ test: { include: [...] } }])
+            if (arr.hasObjects) {
               top.bracketDepth += 1;
+              if (propName === "projects" && !keyPath.includes("coverage")) {
+                top.projectsBracketDepth = top.bracketDepth;
+              }
               i = k + 1;
             } else {
               i = arr.endIdx;
             }
             continue;
           }
-          if (noComments[k] === "'" || noComments[k] === '"' || noComments[k] === "`") {
+          if (codeOnly[k] === "'" || codeOnly[k] === '"' || codeOnly[k] === "`") {
             const strVal = readQuotedString(noComments, k);
             if (strVal) {
               if (strVal.value.trim()) {
-                recordPropValues(propName, [strVal.value.trim()], keyPath);
+                recordPropItems(propName, [{ value: strVal.value.trim(), isRegex: false }], keyPath);
               }
               i = strVal.endIdx;
+              continue;
+            }
+          }
+          if (codeOnly[k] === "/") {
+            const rx = readRegexLiteral(noComments, k);
+            if (rx) {
+              recordPropItems(
+                propName,
+                [{ value: rx.pattern, flags: rx.flags, isRegex: true }],
+                keyPath,
+              );
+              i = rx.endIdx;
               continue;
             }
           }
@@ -820,7 +1216,19 @@ function extractGlobsFromJsConfig(raw) {
       continue;
     }
     if (ch === "{") {
-      objectStack.push({ key: null, expectKey: true, parenDepth: 0, bracketDepth: 0 });
+      let projectScope = null;
+      if (top && top.projectsBracketDepth !== null && top.bracketDepth === top.projectsBracketDepth) {
+        projectScope = createScope();
+        projectScopes.push(projectScope);
+      }
+      objectStack.push({
+        key: null,
+        expectKey: true,
+        parenDepth: 0,
+        bracketDepth: 0,
+        projectsBracketDepth: null,
+        projectScope,
+      });
       i += 1;
       continue;
     }
@@ -845,7 +1253,12 @@ function extractGlobsFromJsConfig(raw) {
       continue;
     }
     if (ch === "]") {
-      if (top && top.bracketDepth > 0) top.bracketDepth -= 1;
+      if (top && top.bracketDepth > 0) {
+        if (top.projectsBracketDepth === top.bracketDepth) {
+          top.projectsBracketDepth = null;
+        }
+        top.bracketDepth -= 1;
+      }
       i += 1;
       continue;
     }
@@ -859,12 +1272,66 @@ function extractGlobsFromJsConfig(raw) {
     i += 1;
   }
 
-  return { globs, excludes };
+  const finalizeScope = (scope, inheritedTestDir = null) => {
+    const dirPrefix = scope.testDir !== null ? scope.testDir : inheritedTestDir || "";
+    const includes = [...scope.includes];
+    const excludes = [...scope.excludes];
+
+    for (const it of scope.testMatchItems) {
+      if (it.isRegex) {
+        includes.push({ pattern: it.value, kind: "regex", flags: it.flags || "", dirPrefix });
+      } else {
+        const pat = applyTestDirToGlob(it.value, dirPrefix);
+        if (pat) includes.push({ pattern: pat, kind: "glob" });
+      }
+    }
+    // Playwright testDir without explicit testMatch defaults to **/*.{test,spec}.?(c|m)[jt]s?(x) under testDir
+    if (includes.length === 0 && scope.testDir !== null) {
+      const defGlob = scope.testDir
+        ? `${scope.testDir}/**/*.{test,spec}.?(c|m)[jt]s?(x)`
+        : "**/*.{test,spec}.?(c|m)[jt]s?(x)";
+      includes.push({ pattern: defGlob, kind: "glob" });
+    }
+    for (const it of scope.testIgnoreItems) {
+      if (it.isRegex) {
+        excludes.push({ pattern: it.value, kind: "regex", flags: it.flags || "", dirPrefix });
+      } else {
+        const pat = applyTestDirToGlob(it.value, dirPrefix);
+        if (pat) excludes.push({ pattern: pat, kind: "glob" });
+      }
+    }
+    return { includes, excludes };
+  };
+
+  const groups = [];
+  if (projectScopes.length > 0) {
+    const rootFinal = finalizeScope(rootScope, null);
+    if (rootFinal.includes.length > 0 && rootScope.testDir === null) {
+      groups.push(rootFinal);
+    }
+    for (const ps of projectScopes) {
+      const finalized = finalizeScope(ps, rootScope.testDir);
+      if (finalized.includes.length > 0) {
+        groups.push(finalized);
+      }
+    }
+    if (groups.length === 0 && rootFinal.includes.length > 0) {
+      groups.push(rootFinal);
+    }
+  } else {
+    const rootFinal = finalizeScope(rootScope, null);
+    if (rootFinal.includes.length > 0 || rootFinal.excludes.length > 0) {
+      groups.push(rootFinal);
+    }
+  }
+
+  return { groups };
 }
 
 function extractGlobsFromTomlConfig(raw) {
   const clean = stripTomlComments(raw);
-  const globs = [];
+  const pythonFiles = [];
+  const testpaths = [];
   const excludes = [];
   let section = "";
   let i = 0;
@@ -872,6 +1339,34 @@ function extractGlobsFromTomlConfig(raw) {
 
   const isPytestSection = (sec) =>
     sec === "" || sec === "pytest" || sec === "tool.pytest" || sec.startsWith("tool.pytest.");
+
+  const recordTomlKeyTokens = (key, tokens) => {
+    if (!isPytestSection(section)) return;
+    if (key === "python_files") {
+      for (const tok of tokens) {
+        if (tok.trim()) pythonFiles.push(tok.trim());
+      }
+    } else if (key === "testpaths") {
+      for (const tok of tokens) {
+        const cleanDir = toPosix(tok.trim()).replace(/^\.\//, "").replace(/^\/+|\/+$/g, "");
+        if (cleanDir) testpaths.push(cleanDir);
+      }
+    } else if (key === "exclude") {
+      for (const tok of tokens) {
+        if (tok.trim()) excludes.push({ pattern: tok.trim(), kind: "glob" });
+      }
+    } else if (key === "norecursedirs") {
+      for (const tok of tokens) {
+        const cleanDir = toPosix(tok.trim()).replace(/^\/+|\/+$/g, "");
+        if (cleanDir) {
+          excludes.push({
+            pattern: cleanDir.includes("/") ? `${cleanDir}/**` : `**/${cleanDir}/**`,
+            kind: "glob",
+          });
+        }
+      }
+    }
+  };
 
   while (i < len) {
     // Move to line start content
@@ -901,56 +1396,16 @@ function extractGlobsFromTomlConfig(raw) {
       while (valIdx < len && (clean[valIdx] === " " || clean[valIdx] === "\t")) valIdx += 1;
 
       if (clean[valIdx] === "[") {
-        const arr = extractBracketedArrayStrings(clean, valIdx);
-        if (isPytestSection(section)) {
-          if (key === "python_files") {
-            for (const s of arr.strings) {
-              const norm = normalizePytestPattern(s);
-              if (norm) globs.push(norm);
-            }
-          } else if (key === "exclude") {
-            for (const s of arr.strings) excludes.push({ pattern: s, kind: "glob" });
-          } else if (key === "norecursedirs") {
-            for (const s of arr.strings) {
-              const cleanDir = toPosix(s.trim()).replace(/^\/+|\/+$/g, "");
-              if (cleanDir) {
-                excludes.push({
-                  pattern: cleanDir.includes("/") ? `${cleanDir}/**` : `**/${cleanDir}/**`,
-                  kind: "glob",
-                });
-              }
-            }
-          }
-        }
+        const arr = extractTomlArrayStrings(clean, valIdx);
+        recordTomlKeyTokens(key, arr.strings);
         i = arr.endIdx;
         continue;
       }
 
       if (clean[valIdx] === '"' || clean[valIdx] === "'") {
-        const q = readQuotedString(clean, valIdx);
+        const q = readTomlString(clean, valIdx);
         if (q) {
-          if (isPytestSection(section)) {
-            if (key === "python_files") {
-              for (const tok of q.value.trim().split(/\s+/).filter(Boolean)) {
-                const norm = normalizePytestPattern(tok);
-                if (norm) globs.push(norm);
-              }
-            } else if (key === "exclude") {
-              for (const tok of q.value.trim().split(/\s+/).filter(Boolean)) {
-                excludes.push({ pattern: tok, kind: "glob" });
-              }
-            } else if (key === "norecursedirs") {
-              for (const tok of q.value.trim().split(/\s+/).filter(Boolean)) {
-                const cleanDir = toPosix(tok).replace(/^\/+|\/+$/g, "");
-                if (cleanDir) {
-                  excludes.push({
-                    pattern: cleanDir.includes("/") ? `${cleanDir}/**` : `**/${cleanDir}/**`,
-                    kind: "glob",
-                  });
-                }
-              }
-            }
-          }
+          recordTomlKeyTokens(key, q.value.trim().split(/\s+/).filter(Boolean));
           i = q.endIdx;
           continue;
         }
@@ -960,7 +1415,33 @@ function extractGlobsFromTomlConfig(raw) {
     i = lineEnd === -1 ? len : lineEnd + 1;
   }
 
-  return { globs, excludes };
+  const includes = [];
+  if (testpaths.length > 0) {
+    const effectiveFiles = pythonFiles.length > 0 ? pythonFiles : ["test_*.py", "*_test.py"];
+    for (const tp of testpaths) {
+      for (const fp of effectiveFiles) {
+        const cleanFp = toPosix(fp).replace(/^\.\//, "");
+        if (!cleanFp) continue;
+        if (tp === ".") {
+          const norm = normalizePytestPattern(cleanFp);
+          if (norm) includes.push({ pattern: norm, kind: "glob" });
+        } else if (cleanFp.startsWith(`${tp}/`)) {
+          includes.push({ pattern: cleanFp, kind: "glob" });
+        } else if (cleanFp.includes("/")) {
+          includes.push({ pattern: `${tp}/${cleanFp}`, kind: "glob" });
+        } else {
+          includes.push({ pattern: `${tp}/**/${cleanFp}`, kind: "glob" });
+        }
+      }
+    }
+  } else {
+    for (const fp of pythonFiles) {
+      const norm = normalizePytestPattern(fp);
+      if (norm) includes.push({ pattern: norm, kind: "glob" });
+    }
+  }
+
+  return { groups: includes.length > 0 || excludes.length > 0 ? [{ includes, excludes }] : [] };
 }
 
 function extractGlobsFromConfig(absConfigPath) {
@@ -970,14 +1451,11 @@ function extractGlobsFromConfig(absConfigPath) {
   } catch (err) {
     return {
       error: `Failed to read --config "${absConfigPath}": ${err.message}`,
-      globs: [],
-      excludes: [],
+      groups: [],
     };
   }
 
   const ext = extname(absConfigPath).toLowerCase();
-  const globs = [];
-  const excludes = [];
 
   if (ext === ".json") {
     let parsed;
@@ -986,11 +1464,10 @@ function extractGlobsFromConfig(absConfigPath) {
     } catch (err) {
       return {
         error: `Invalid JSON in --config "${absConfigPath}": ${err.message}`,
-        globs: [],
-        excludes: [],
+        groups: [],
       };
     }
-    const pushValue = (val, target) => {
+    const pushStrings = (val, target) => {
       if (typeof val === "string" && val.trim()) target.push(val.trim());
       else if (Array.isArray(val)) {
         for (const item of val) {
@@ -998,44 +1475,102 @@ function extractGlobsFromConfig(absConfigPath) {
         }
       }
     };
-    const pushExcludes = (val, kind) => {
-      const tmp = [];
-      pushValue(val, tmp);
-      for (const pattern of tmp) excludes.push({ pattern, kind });
-    };
-    if (parsed && typeof parsed === "object") {
-      pushValue(parsed.includeGlob, globs);
-      pushValue(parsed.includeGlobs, globs);
-      pushValue(parsed.testMatch, globs);
-      pushValue(parsed.testGlobs, globs);
-      pushValue(parsed.include, globs);
-      pushValue(parsed.specs, globs);
-      pushExcludes(parsed.exclude, "glob");
-      pushExcludes(parsed.testIgnore, "glob");
-      pushExcludes(parsed.testPathIgnorePatterns, "jest-regex");
-      if (parsed.test && typeof parsed.test === "object") {
-        pushValue(parsed.test.include, globs);
-        pushValue(parsed.test.includeGlob, globs);
-        pushValue(parsed.test.testMatch, globs);
-        pushExcludes(parsed.test.exclude, "glob");
-        pushExcludes(parsed.test.testIgnore, "glob");
-        pushExcludes(parsed.test.testPathIgnorePatterns, "jest-regex");
+    const extractJsonObjGroup = (obj, inheritedTestDir = "") => {
+      const includes = [];
+      const excludes = [];
+      const dirPrefix =
+        typeof obj.testDir === "string" ? normalizeTestDir(obj.testDir) : inheritedTestDir;
+      const addGlobs = (val, applyDir = false) => {
+        const tmp = [];
+        pushStrings(val, tmp);
+        for (const pat of tmp) {
+          if (isNegatedGlobPrefix(pat)) {
+            const neg = pat.slice(1).trim();
+            if (neg) excludes.push({ pattern: neg, kind: "glob" });
+          } else {
+            const finalPat = applyDir ? applyTestDirToGlob(pat, dirPrefix) : pat;
+            if (finalPat) includes.push({ pattern: finalPat, kind: "glob" });
+          }
+        }
+      };
+      const addRegexIncludes = (val) => {
+        const tmp = [];
+        pushStrings(val, tmp);
+        for (const pat of tmp) includes.push({ pattern: pat, kind: "jest-regex", dirPrefix });
+      };
+      const addExcludes = (val, kind, applyDir = false) => {
+        const tmp = [];
+        pushStrings(val, tmp);
+        for (const pat of tmp) {
+          const finalPat = applyDir && kind === "glob" ? applyTestDirToGlob(pat, dirPrefix) : pat;
+          if (finalPat) excludes.push({ pattern: finalPat, kind });
+        }
+      };
+      addGlobs(obj.includeGlob);
+      addGlobs(obj.includeGlobs);
+      addGlobs(obj.testMatch, Boolean(dirPrefix));
+      addGlobs(obj.testGlobs);
+      addGlobs(obj.include);
+      addGlobs(obj.specs);
+      addRegexIncludes(obj.testRegex);
+      addExcludes(obj.exclude, "glob");
+      addExcludes(obj.testIgnore, "glob", Boolean(dirPrefix));
+      addExcludes(obj.testPathIgnorePatterns, "jest-regex");
+      if (obj.test && typeof obj.test === "object") {
+        addGlobs(obj.test.include);
+        addGlobs(obj.test.includeGlob);
+        addGlobs(obj.test.testMatch, Boolean(dirPrefix));
+        addRegexIncludes(obj.test.testRegex);
+        addExcludes(obj.test.exclude, "glob");
+        addExcludes(obj.test.testIgnore, "glob", Boolean(dirPrefix));
+        addExcludes(obj.test.testPathIgnorePatterns, "jest-regex");
       }
-      if (parsed.jest && typeof parsed.jest === "object") {
-        pushValue(parsed.jest.testMatch, globs);
-        pushExcludes(parsed.jest.testPathIgnorePatterns, "jest-regex");
+      if (obj.jest && typeof obj.jest === "object") {
+        addGlobs(obj.jest.testMatch);
+        addRegexIncludes(obj.jest.testRegex);
+        addExcludes(obj.jest.testPathIgnorePatterns, "jest-regex");
+      }
+      if (includes.length === 0 && typeof obj.testDir === "string") {
+        const defGlob = dirPrefix
+          ? `${dirPrefix}/**/*.{test,spec}.?(c|m)[jt]s?(x)`
+          : "**/*.{test,spec}.?(c|m)[jt]s?(x)";
+        includes.push({ pattern: defGlob, kind: "glob" });
+      }
+      return { includes, excludes, dirPrefix };
+    };
+
+    const groups = [];
+    if (parsed && typeof parsed === "object") {
+      const rootGrp = extractJsonObjGroup(parsed);
+      if (Array.isArray(parsed.projects) && parsed.projects.some((p) => p && typeof p === "object")) {
+        if (rootGrp.includes.length > 0 && typeof parsed.testDir !== "string") {
+          groups.push({ includes: rootGrp.includes, excludes: rootGrp.excludes });
+        }
+        for (const p of parsed.projects) {
+          if (p && typeof p === "object") {
+            const pg = extractJsonObjGroup(p, rootGrp.dirPrefix);
+            if (pg.includes.length > 0) {
+              groups.push({ includes: pg.includes, excludes: pg.excludes });
+            }
+          }
+        }
+        if (groups.length === 0 && rootGrp.includes.length > 0) {
+          groups.push({ includes: rootGrp.includes, excludes: rootGrp.excludes });
+        }
+      } else if (rootGrp.includes.length > 0 || rootGrp.excludes.length > 0) {
+        groups.push({ includes: rootGrp.includes, excludes: rootGrp.excludes });
       }
     }
-    return { error: null, globs, excludes };
+    return { error: null, groups };
   }
 
   if (ext === ".toml") {
     const res = extractGlobsFromTomlConfig(raw);
-    return { error: null, globs: res.globs, excludes: res.excludes };
+    return { error: null, groups: res.groups };
   }
 
   const res = extractGlobsFromJsConfig(raw);
-  return { error: null, globs: res.globs, excludes: res.excludes };
+  return { error: null, groups: res.groups };
 }
 
 const ALLOWED_ALLOWLIST_KEYS = new Set(["file", "rule", "line", "maxCount", "reason"]);
@@ -1143,12 +1678,18 @@ function loadAllowlist(absAllowlistPath) {
         }
         maxCount = item.maxCount;
       }
-      const effectiveMaxCount = line !== null ? (maxCount ?? Infinity) : (maxCount ?? 1);
+      if (line !== null && maxCount !== null) {
+        return {
+          error: `Allowlist entry #${idx + 1} ("${item.file}") cannot specify both "line" and "maxCount" (use either "line" or "maxCount").`,
+          entries: [],
+        };
+      }
+      const effectiveMaxCount = line !== null ? Infinity : (maxCount ?? 1);
       entries.push({
-        file: toPosix(item.file.trim()).replace(/^\.\//, ""),
+        file: item.file.trim().replaceAll("\\", "/").replace(/^\.\//, ""),
         rule,
         line,
-        maxCount: line !== null ? maxCount : effectiveMaxCount,
+        maxCount: line !== null ? null : effectiveMaxCount,
         effectiveMaxCount,
         reason: item.reason.trim(),
         matchedCount: 0,
@@ -1183,7 +1724,7 @@ function loadAllowlist(absAllowlistPath) {
     let rule = null;
     let line = null;
     if (colonIdx > 0) {
-      const left = toPosix(spec.slice(0, colonIdx).trim()).replace(/^\.\//, "");
+      const left = spec.slice(0, colonIdx).trim().replaceAll("\\", "/").replace(/^\.\//, "");
       const right = spec.slice(colonIdx + 1).trim();
       if (/^\d+$/.test(right)) {
         const lineNum = Number(right);
@@ -1200,7 +1741,7 @@ function loadAllowlist(absAllowlistPath) {
         rule = right;
       }
     } else {
-      file = toPosix(spec).replace(/^\.\//, "");
+      file = spec.replaceAll("\\", "/").replace(/^\.\//, "");
     }
     const effectiveMaxCount = line !== null ? Infinity : 1;
     entries.push({
@@ -1265,43 +1806,215 @@ const REGEX_BEFORE_KEYWORDS = new Set([
   "else",
   "do",
   "default",
+  "break",
+  "continue",
+  "debugger",
 ]);
 
-function tryMatchJsxOpenStart(source, idx, inJsxChildren, isJsx) {
+const EXPR_BEFORE_BRACE_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "yield",
+  "await",
+  "in",
+  "of",
+  "instanceof",
+  "typeof",
+  "void",
+  "delete",
+  "new",
+  "default",
+]);
+
+function skipJsTemplateLiteral(source, startIdx) {
+  const len = source.length;
+  let i = startIdx + 1;
+  while (i < len) {
+    const ch = source[i];
+    if (ch === "\\" && i + 1 < len) {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") return i + 1;
+    if (ch === "$" && source[i + 1] === "{") {
+      i += 2;
+      let depth = 1;
+      while (i < len && depth > 0) {
+        const c = source[i];
+        const nxt = source[i + 1];
+        if (c === "/" && nxt === "/") {
+          while (i < len && source[i] !== "\n") i += 1;
+          continue;
+        }
+        if (c === "/" && nxt === "*") {
+          i += 2;
+          while (i < len && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+          if (i < len) i += 2;
+          continue;
+        }
+        if (c === "'" || c === '"') {
+          const q = c;
+          i += 1;
+          while (i < len && source[i] !== q && source[i] !== "\n") {
+            if (source[i] === "\\" && i + 1 < len) {
+              i += 2;
+              continue;
+            }
+            i += 1;
+          }
+          if (i < len && source[i] === q) i += 1;
+          continue;
+        }
+        if (c === "`") {
+          i = skipJsTemplateLiteral(source, i);
+          continue;
+        }
+        if (c === "{") depth += 1;
+        else if (c === "}") depth -= 1;
+        i += 1;
+      }
+      continue;
+    }
+    i += 1;
+  }
+  return len;
+}
+
+function skipTsTypeArguments(source, openAngleIdx) {
+  const len = source.length;
+  if (source[openAngleIdx] !== "<") return -1;
+  let angleDepth = 1;
+  let braceDepth = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let i = openAngleIdx + 1;
+  while (i < len && angleDepth > 0) {
+    const ch = source[i];
+    const nxt = source[i + 1];
+    if (ch === "/" && nxt === "/") {
+      while (i < len && source[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && nxt === "*") {
+      i += 2;
+      while (i < len && !(source[i] === "*" && source[i + 1] === "/")) i += 1;
+      if (i < len) i += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const q = ch;
+      i += 1;
+      while (i < len && source[i] !== q && source[i] !== "\n") {
+        if (source[i] === "\\" && i + 1 < len) {
+          i += 2;
+          continue;
+        }
+        i += 1;
+      }
+      if (i < len && source[i] === q) i += 1;
+      continue;
+    }
+    if (ch === "`") {
+      i = skipJsTemplateLiteral(source, i);
+      continue;
+    }
+    if (ch === "=" && nxt === ">") {
+      i += 2;
+      continue;
+    }
+    if (ch === "{") braceDepth += 1;
+    else if (ch === "}" && braceDepth > 0) braceDepth -= 1;
+    else if (ch === "(") parenDepth += 1;
+    else if (ch === ")" && parenDepth > 0) parenDepth -= 1;
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]" && bracketDepth > 0) bracketDepth -= 1;
+    else if (braceDepth === 0 && parenDepth === 0 && bracketDepth === 0) {
+      if (ch === ";") return -1;
+      if (ch === "<") angleDepth += 1;
+      else if (ch === ">") {
+        angleDepth -= 1;
+        if (angleDepth === 0) return i + 1;
+      }
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function hasClosingJsxTag(source, tagName, fromIdx) {
+  const needle = `</${tagName}`;
+  let pos = source.indexOf(needle, fromIdx);
+  while (pos !== -1) {
+    let k = pos + needle.length;
+    while (k < source.length && /\s/.test(source[k])) k += 1;
+    if (source[k] === ">") return true;
+    pos = source.indexOf(needle, pos + 1);
+  }
+  return false;
+}
+
+function tryMatchJsxOpenStart(source, idx, inJsxChildren) {
   const len = source.length;
   if (source[idx] !== "<") return null;
   if (source[idx + 1] === ">") {
-    return { tagName: "", isFragment: true, tagHeadEnd: idx + 2 };
+    return { tagName: "", isFragment: true, tagHeadEnd: idx + 2, typeArgsStart: idx + 2 };
   }
   const nameMatch = /^<([A-Za-z_$][\w$.:-]*)/.exec(source.slice(idx, idx + 128));
   if (!nameMatch) return null;
   const tagName = nameMatch[1];
   const afterName = idx + nameMatch[0].length;
-  const nextCh = source[afterName];
+  let afterTypeArgs = afterName;
+  if (source[afterName] === "<") {
+    const typeArgsEnd = skipTsTypeArguments(source, afterName);
+    if (typeArgsEnd === -1) return null;
+    afterTypeArgs = typeArgsEnd;
+  }
+  const nextCh = source[afterTypeArgs];
   if (nextCh !== ">" && nextCh !== "/" && !/\s/.test(nextCh || "")) return null;
 
-  let p = afterName;
+  let p = afterTypeArgs;
   while (p < len && /\s/.test(source[p])) p += 1;
-  // Reject TypeScript generic arrow `<T extends Foo>(...) => ...`
+  // Reject TypeScript generic arrows/params (`<T extends Foo>`, `<T = string>`, `<T, U>`)
   if (/^extends(?![\w$])/.test(source.slice(p, p + 12))) return null;
+  if (source[p] === "=" || source[p] === ",") return null;
 
-  // Verify a balanced closing `>` or `/>` exists without stray `;` at brace depth 0
-  let j = afterName;
+  // Verify a balanced closing `>` or `/>` exists without stray `;` or `,` at brace depth 0
+  let j = afterTypeArgs;
   let braceDepth = 0;
   let gtIdx = -1;
   while (j < len) {
     const ch = source[j];
+    const nxt = source[j + 1];
+    if (ch === "/" && nxt === "/") {
+      while (j < len && source[j] !== "\n") j += 1;
+      continue;
+    }
+    if (ch === "/" && nxt === "*") {
+      j += 2;
+      while (j < len && !(source[j] === "*" && source[j + 1] === "/")) j += 1;
+      if (j < len) j += 2;
+      continue;
+    }
     if (ch === "'" || ch === '"') {
       const q = ch;
       j += 1;
-      while (j < len && source[j] !== q && source[j] !== "\n") {
-        if (source[j] === "\\" && j + 1 < len) {
-          j += 2;
-          continue;
+      if (braceDepth === 0) {
+        // Per JSX spec, backslash does NOT escape quotes inside JSX string attributes
+        while (j < len && source[j] !== q) j += 1;
+      } else {
+        while (j < len && source[j] !== q && source[j] !== "\n") {
+          if (source[j] === "\\" && j + 1 < len) {
+            j += 2;
+            continue;
+          }
+          j += 1;
         }
-        j += 1;
       }
-      if (j < len) j += 1;
+      if (j < len && source[j] === q) j += 1;
+      continue;
+    }
+    if (braceDepth > 0 && ch === "`") {
+      j = skipJsTemplateLiteral(source, j);
       continue;
     }
     if (ch === "{") {
@@ -1315,7 +2028,7 @@ function tryMatchJsxOpenStart(source, idx, inJsxChildren, isJsx) {
       continue;
     }
     if (braceDepth === 0) {
-      if (ch === ";") return null;
+      if (ch === ";" || ch === ",") return null;
       if (ch === ">") {
         gtIdx = j;
         break;
@@ -1325,10 +2038,10 @@ function tryMatchJsxOpenStart(source, idx, inJsxChildren, isJsx) {
   }
   if (gtIdx === -1) return null;
   const selfClosing = source[gtIdx - 1] === "/";
-  if (!isJsx && !inJsxChildren && !selfClosing) {
-    if (source.indexOf(`</${tagName}>`, gtIdx + 1) === -1) return null;
+  if (!inJsxChildren && !selfClosing) {
+    if (!hasClosingJsxTag(source, tagName, gtIdx + 1)) return null;
   }
-  return { tagName, isFragment: false, tagHeadEnd: afterName };
+  return { tagName, isFragment: false, tagHeadEnd: afterTypeArgs, typeArgsStart: afterName };
 }
 
 /**
@@ -1359,20 +2072,68 @@ function lexForSeamScan(rawSource, lang, ext = "") {
   };
 
   if (lang === "js") {
-    const isJsx = ext === ".jsx" || ext === ".tsx";
-    const stack = [{ kind: "code", braceDepth: 0 }];
+    const stack = [{ kind: "code", braceKinds: [] }];
     let prevKind = "start"; // "start" | "punct" | "ident" | "close" | "literal"
     const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
     const parenStack = [];
     let prevChar = "";
     let prevWord = "";
     let prevWasArrow = false;
+    let hadNewlineSincePrev = false;
 
     const resetPrev = () => {
       prevKind = "start";
       prevChar = "";
       prevWord = "";
       prevWasArrow = false;
+      hadNewlineSincePrev = false;
+    };
+
+    const blankCommentsAndStringsInRange = (startIdx, endIdx) => {
+      let k = startIdx;
+      while (k < endIdx) {
+        const c = source[k];
+        const nxt = source[k + 1];
+        if (c === "/" && nxt === "/") {
+          while (k < endIdx && source[k] !== "\n") {
+            blankComment(k);
+            k += 1;
+          }
+          continue;
+        }
+        if (c === "/" && nxt === "*") {
+          blankComment(k);
+          blankComment(k + 1);
+          k += 2;
+          while (k < endIdx && !(source[k] === "*" && source[k + 1] === "/")) {
+            blankComment(k);
+            k += 1;
+          }
+          if (k + 1 < endIdx) {
+            blankComment(k);
+            blankComment(k + 1);
+            k += 2;
+          }
+          continue;
+        }
+        if (c === "'" || c === '"') {
+          const q = c;
+          k += 1;
+          while (k < endIdx && source[k] !== q && source[k] !== "\n") {
+            if (source[k] === "\\" && k + 1 < endIdx) {
+              blankString(k);
+              blankString(k + 1);
+              k += 2;
+              continue;
+            }
+            blankString(k);
+            k += 1;
+          }
+          if (k < endIdx && source[k] === q) k += 1;
+          continue;
+        }
+        k += 1;
+      }
     };
 
     const canStartExpr = () => {
@@ -1381,6 +2142,9 @@ function lexForSeamScan(rawSource, lang, ext = "") {
       if (prevKind === "punct") {
         if (prevChar === "<") return false;
         if (prevChar === ">") return prevWasArrow;
+        return true;
+      }
+      if (prevKind === "close" && prevChar === "}" && hadNewlineSincePrev) {
         return true;
       }
       return false;
@@ -1400,7 +2164,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
           continue;
         }
         if (ch === "$" && next === "{") {
-          stack.push({ kind: "code", braceDepth: 0 });
+          stack.push({ kind: "code", braceKinds: [] });
           resetPrev();
           i += 2;
           continue;
@@ -1411,6 +2175,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
           prevChar = "";
           prevWord = "";
           prevWasArrow = false;
+          hadNewlineSincePrev = false;
           i += 1;
           continue;
         }
@@ -1443,15 +2208,10 @@ function lexForSeamScan(rawSource, lang, ext = "") {
           continue;
         }
         if (ch === "'" || ch === '"') {
+          // Per JSX spec, backslash does NOT escape quotes in JSX quoted string attributes
           const q = ch;
           i += 1;
-          while (i < len && source[i] !== q && source[i] !== "\n") {
-            if (source[i] === "\\" && i + 1 < len) {
-              blankString(i);
-              blankString(i + 1);
-              i += 2;
-              continue;
-            }
+          while (i < len && source[i] !== q) {
             blankString(i);
             i += 1;
           }
@@ -1459,7 +2219,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
           continue;
         }
         if (ch === "{") {
-          stack.push({ kind: "code", braceDepth: 0 });
+          stack.push({ kind: "code", braceKinds: [] });
           resetPrev();
           i += 1;
           continue;
@@ -1470,6 +2230,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
           prevChar = ">";
           prevWord = "";
           prevWasArrow = false;
+          hadNewlineSincePrev = false;
           i += 2;
           continue;
         }
@@ -1484,7 +2245,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
 
       if (top.kind === "jsx-children") {
         if (ch === "{") {
-          stack.push({ kind: "code", braceDepth: 0 });
+          stack.push({ kind: "code", braceKinds: [] });
           resetPrev();
           i += 1;
           continue;
@@ -1497,16 +2258,20 @@ function lexForSeamScan(rawSource, lang, ext = "") {
             prevChar = ">";
             prevWord = "";
             prevWasArrow = false;
+            hadNewlineSincePrev = false;
             i = closeGt + 1;
             continue;
           }
         }
         if (ch === "<") {
-          const jsxStart = tryMatchJsxOpenStart(source, i, true, isJsx);
+          const jsxStart = tryMatchJsxOpenStart(source, i, true);
           if (jsxStart) {
             if (jsxStart.isFragment) {
               stack.push({ kind: "jsx-children", tagName: "" });
             } else {
+              if (jsxStart.tagHeadEnd > jsxStart.typeArgsStart) {
+                blankCommentsAndStringsInRange(jsxStart.typeArgsStart, jsxStart.tagHeadEnd);
+              }
               stack.push({ kind: "jsx-tag", tagName: jsxStart.tagName });
             }
             i = jsxStart.tagHeadEnd;
@@ -1531,6 +2296,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         blankComment(i + 1);
         i += 2;
         while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
+          if (source[i] === "\n") hadNewlineSincePrev = true;
           blankComment(i);
           i += 1;
         }
@@ -1559,10 +2325,12 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         prevChar = "";
         prevWord = "";
         prevWasArrow = false;
+        hadNewlineSincePrev = false;
         continue;
       }
       if (ch === "`") {
         stack.push({ kind: "template" });
+        hadNewlineSincePrev = false;
         i += 1;
         continue;
       }
@@ -1602,16 +2370,20 @@ function lexForSeamScan(rawSource, lang, ext = "") {
           prevChar = "";
           prevWord = "";
           prevWasArrow = false;
+          hadNewlineSincePrev = false;
           continue;
         }
       }
       // JSX opening tag in expression position
       if (ch === "<" && canStartExpr()) {
-        const jsxStart = tryMatchJsxOpenStart(source, i, false, isJsx);
+        const jsxStart = tryMatchJsxOpenStart(source, i, false);
         if (jsxStart) {
           if (jsxStart.isFragment) {
             stack.push({ kind: "jsx-children", tagName: "" });
           } else {
+            if (jsxStart.tagHeadEnd > jsxStart.typeArgsStart) {
+              blankCommentsAndStringsInRange(jsxStart.typeArgsStart, jsxStart.tagHeadEnd);
+            }
             stack.push({ kind: "jsx-tag", tagName: jsxStart.tagName });
           }
           i = jsxStart.tagHeadEnd;
@@ -1619,27 +2391,41 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         }
       }
       if (ch === "{") {
-        if (stack.length > 1) top.braceDepth += 1;
+        const enclosingBrace = top.braceKinds.length > 0 ? top.braceKinds[top.braceKinds.length - 1] : "block";
+        const isExprBrace =
+          (prevKind === "punct" &&
+            !prevWasArrow &&
+            prevChar !== ";" &&
+            prevChar !== "{" &&
+            prevChar !== "}" &&
+            (prevChar !== ":" || enclosingBrace === "expr" || parenStack.length > 0)) ||
+          (prevKind === "ident" && EXPR_BEFORE_BRACE_KEYWORDS.has(prevWord));
+        top.braceKinds.push(isExprBrace ? "expr" : "block");
         prevKind = "punct";
         prevChar = "{";
         prevWord = "";
         prevWasArrow = false;
+        hadNewlineSincePrev = false;
         i += 1;
         continue;
       }
       if (ch === "}") {
-        if (stack.length > 1) {
-          if (top.braceDepth === 0) {
-            stack.pop();
-            i += 1;
-            continue;
-          }
-          top.braceDepth -= 1;
+        if (stack.length > 1 && top.braceKinds.length === 0) {
+          stack.pop();
+          i += 1;
+          continue;
         }
-        prevKind = "close";
-        prevChar = "}";
+        const closedKind = top.braceKinds.length > 0 ? top.braceKinds.pop() : "block";
+        if (closedKind === "block") {
+          prevKind = "start";
+          prevChar = "";
+        } else {
+          prevKind = "close";
+          prevChar = "}";
+        }
         prevWord = "";
         prevWasArrow = false;
+        hadNewlineSincePrev = false;
         i += 1;
         continue;
       }
@@ -1648,6 +2434,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         prevChar = ">";
         prevWord = "";
         prevWasArrow = true;
+        hadNewlineSincePrev = false;
         i += 2;
         continue;
       }
@@ -1656,20 +2443,24 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         prevChar = "";
         prevWord = "";
         prevWasArrow = false;
+        hadNewlineSincePrev = false;
         i += 2;
         continue;
       }
       if (/\s/.test(ch)) {
+        if (ch === "\n") hadNewlineSincePrev = true;
         i += 1;
         continue;
       }
       if (/[A-Za-z_$]/.test(ch)) {
         let j = i + 1;
         while (j < len && /[A-Za-z0-9_$]/.test(source[j])) j += 1;
+        const isMemberProp = prevKind === "punct" && prevChar === ".";
         prevKind = "ident";
-        prevWord = source.slice(i, j);
+        prevWord = isMemberProp ? "" : source.slice(i, j);
         prevChar = "";
         prevWasArrow = false;
+        hadNewlineSincePrev = false;
         i = j;
         continue;
       }
@@ -1680,6 +2471,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         prevWord = "";
         prevChar = "";
         prevWasArrow = false;
+        hadNewlineSincePrev = false;
         i = j;
         continue;
       }
@@ -1689,6 +2481,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         prevChar = "(";
         prevWord = "";
         prevWasArrow = false;
+        hadNewlineSincePrev = false;
         i += 1;
         continue;
       }
@@ -1703,6 +2496,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         }
         prevWord = "";
         prevWasArrow = false;
+        hadNewlineSincePrev = false;
         i += 1;
         continue;
       }
@@ -1710,6 +2504,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
       prevChar = ch;
       prevWord = "";
       prevWasArrow = false;
+      hadNewlineSincePrev = false;
       i += 1;
     }
   } else if (lang === "go") {
@@ -1805,7 +2600,7 @@ function lexForSeamScan(rawSource, lang, ext = "") {
           continue;
         }
         if (ch === "{") {
-          pyStack.push({ kind: "code", braceDepth: 0 });
+          pyStack.push({ kind: "fstring-expr", braceDepth: 0, parenDepth: 0, bracketDepth: 0 });
           i += 1;
           continue;
         }
@@ -1814,7 +2609,51 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         continue;
       }
 
-      // top.kind === "code"
+      if (top.kind === "fstring-format") {
+        if (ch === "}") {
+          pyStack.pop();
+          i += 1;
+          continue;
+        }
+        if (ch === "{") {
+          pyStack.push({ kind: "fstring-expr", braceDepth: 0, parenDepth: 0, bracketDepth: 0 });
+          i += 1;
+          continue;
+        }
+        blankString(i);
+        i += 1;
+        continue;
+      }
+
+      // top.kind === "code" or "fstring-expr"
+      if (top.kind === "fstring-expr") {
+        if (ch === ":" && top.braceDepth === 0 && top.parenDepth === 0 && top.bracketDepth === 0 && source[i + 1] !== "=") {
+          top.kind = "fstring-format";
+          blankString(i);
+          i += 1;
+          continue;
+        }
+        if (ch === "(") {
+          top.parenDepth += 1;
+          i += 1;
+          continue;
+        }
+        if (ch === ")" && top.parenDepth > 0) {
+          top.parenDepth -= 1;
+          i += 1;
+          continue;
+        }
+        if (ch === "[") {
+          top.bracketDepth += 1;
+          i += 1;
+          continue;
+        }
+        if (ch === "]" && top.bracketDepth > 0) {
+          top.bracketDepth -= 1;
+          i += 1;
+          continue;
+        }
+      }
       if (ch === "#") {
         while (i < len && source[i] !== "\n") {
           blankComment(i);
@@ -1995,7 +2834,20 @@ function isTokenInCode(codeOnly, idx) {
 
 function findBalancedClose(text, openIdx, openCh, closeCh) {
   let depth = 0;
+  const isAngle = openCh === "<" && closeCh === ">";
   for (let i = openIdx; i < text.length; i += 1) {
+    if (isAngle && i > openIdx) {
+      const ch = text[i];
+      const nxt = text[i + 1];
+      if ((ch === "-" || ch === "=") && nxt === ">") {
+        i += 1;
+        continue;
+      }
+      if ((ch === ">" || ch === "<") && nxt === "=") {
+        i += 1;
+        continue;
+      }
+    }
     if (text[i] === openCh) depth += 1;
     else if (text[i] === closeCh) {
       depth -= 1;
@@ -2005,61 +2857,354 @@ function findBalancedClose(text, openIdx, openCh, closeCh) {
   return -1;
 }
 
+function parseRustCfgPredicate(inner) {
+  const tokens = [];
+  let i = 0;
+  const len = inner.length;
+  while (i < len) {
+    const ch = inner[i];
+    if (/\s/.test(ch)) {
+      i += 1;
+      continue;
+    }
+    if (ch === "(" || ch === ")" || ch === "," || ch === "=") {
+      tokens.push({ type: ch, value: ch });
+      i += 1;
+      continue;
+    }
+    // Raw string literal r"...", r#"..."# (contents may be blanked spaces in codeOnly)
+    if (
+      (ch === "r" || ((ch === "b" || ch === "c") && inner[i + 1] === "r")) &&
+      (i === 0 || !/[A-Za-z0-9_]/.test(inner[i - 1]))
+    ) {
+      let j = ch === "r" ? i + 1 : i + 2;
+      let hashes = 0;
+      while (j < len && inner[j] === "#") {
+        hashes += 1;
+        j += 1;
+      }
+      if (inner[j] === '"') {
+        const endSeq = `"${"#".repeat(hashes)}`;
+        const endPos = inner.indexOf(endSeq, j + 1);
+        if (endPos === -1) return null;
+        tokens.push({ type: "string", value: inner.slice(i, endPos + endSeq.length) });
+        i = endPos + endSeq.length;
+        continue;
+      }
+    }
+    if (ch === '"') {
+      let j = i + 1;
+      while (j < len && inner[j] !== '"') {
+        if (inner[j] === "\\" && j + 1 < len) {
+          j += 2;
+          continue;
+        }
+        j += 1;
+      }
+      if (j >= len) return null;
+      tokens.push({ type: "string", value: inner.slice(i, j + 1) });
+      i = j + 1;
+      continue;
+    }
+    if (/[A-Za-z_]/.test(ch)) {
+      let j = i + 1;
+      while (j < len && /[A-Za-z0-9_:]/.test(inner[j])) j += 1;
+      tokens.push({ type: "ident", value: inner.slice(i, j) });
+      i = j;
+      continue;
+    }
+    return null;
+  }
+
+  let pos = 0;
+  const parseExpr = () => {
+    const tok = tokens[pos];
+    if (!tok || tok.type !== "ident") return null;
+    pos += 1;
+    if ((tok.value === "not" || tok.value === "all" || tok.value === "any") && tokens[pos]?.type === "(") {
+      pos += 1;
+      const args = [];
+      while (pos < tokens.length && tokens[pos].type !== ")") {
+        const arg = parseExpr();
+        if (!arg) return null;
+        args.push(arg);
+        if (tokens[pos]?.type === ",") {
+          pos += 1;
+        } else {
+          break;
+        }
+      }
+      if (tokens[pos]?.type !== ")") return null;
+      pos += 1;
+      if (tok.value === "not") {
+        if (args.length !== 1) return null;
+        return { kind: "not", arg: args[0] };
+      }
+      return { kind: tok.value, args };
+    }
+    if (tokens[pos]?.type === "=") {
+      pos += 1;
+      const val = tokens[pos];
+      if (!val || (val.type !== "string" && val.type !== "ident")) return null;
+      pos += 1;
+      return { kind: "kv", key: tok.value, value: val.value };
+    }
+    return { kind: "flag", name: tok.value };
+  };
+
+  const ast = parseExpr();
+  if (!ast || pos !== tokens.length) return null;
+  return ast;
+}
+
+function cfgMentionsTest(node) {
+  if (!node) return false;
+  if (node.kind === "flag") return node.name === "test";
+  if (node.kind === "kv") return false;
+  if (node.kind === "not") return cfgMentionsTest(node.arg);
+  if (node.kind === "all" || node.kind === "any") return node.args.some(cfgMentionsTest);
+  return false;
+}
+
+function evalCfgWithTest(node, testVal) {
+  if (!node) return "unknown";
+  if (node.kind === "flag") {
+    return node.name === "test" ? (testVal ? "true" : "false") : "unknown";
+  }
+  if (node.kind === "kv") return "unknown";
+  if (node.kind === "not") {
+    const inner = evalCfgWithTest(node.arg, testVal);
+    if (inner === "true") return "false";
+    if (inner === "false") return "true";
+    return "unknown";
+  }
+  if (node.kind === "all") {
+    let allTrue = true;
+    for (const child of node.args) {
+      const v = evalCfgWithTest(child, testVal);
+      if (v === "false") return "false";
+      if (v !== "true") allTrue = false;
+    }
+    return allTrue ? "true" : "unknown";
+  }
+  if (node.kind === "any") {
+    let allFalse = true;
+    for (const child of node.args) {
+      const v = evalCfgWithTest(child, testVal);
+      if (v === "true") return "true";
+      if (v !== "false") allFalse = false;
+    }
+    return allFalse ? "false" : "unknown";
+  }
+  return "unknown";
+}
+
+function isStrictlyTestOnlyCfg(node) {
+  return (
+    Boolean(node) &&
+    cfgMentionsTest(node) &&
+    evalCfgWithTest(node, false) === "false" &&
+    evalCfgWithTest(node, true) !== "false"
+  );
+}
+
+function hasNegatedTest(node, negated = false) {
+  if (!node) return false;
+  if (node.kind === "flag") return node.name === "test" && negated;
+  if (node.kind === "not") return hasNegatedTest(node.arg, !negated);
+  if (node.kind === "all" || node.kind === "any") {
+    return node.args.some((child) => hasNegatedTest(child, negated));
+  }
+  return false;
+}
+
+function isProdNotTestCfg(node) {
+  return (
+    Boolean(node) &&
+    hasNegatedTest(node, false) &&
+    evalCfgWithTest(node, false) !== "false" &&
+    evalCfgWithTest(node, true) !== "true"
+  );
+}
+
+function isCfgActiveInTest(node) {
+  return Boolean(node) && cfgMentionsTest(node) && evalCfgWithTest(node, true) !== "false";
+}
+
+function skipRustFollowingAttrs(code, startIdx) {
+  let p = startIdx;
+  const len = code.length;
+  while (p < len) {
+    while (p < len && /\s/.test(code[p])) p += 1;
+    if (code[p] === "#" && code[p + 1] === "[") {
+      const endBracket = findBalancedClose(code, p + 1, "[", "]");
+      if (endBracket === -1) break;
+      p = endBracket + 1;
+      continue;
+    }
+    break;
+  }
+  return p;
+}
+
+function findRustBlockBody(code, startIdx) {
+  let p = startIdx;
+  const len = code.length;
+  while (p < len) {
+    const ch = code[p];
+    if (ch === ";") return null;
+    if (ch === "{") {
+      const braceEnd = findBalancedClose(code, p, "{", "}");
+      if (braceEnd === -1) return null;
+      return { braceStart: p, braceEnd };
+    }
+    if (ch === "<") {
+      const end = findBalancedClose(code, p, "<", ">");
+      p = end === -1 ? p + 1 : end + 1;
+      continue;
+    }
+    if (ch === "(") {
+      const end = findBalancedClose(code, p, "(", ")");
+      p = end === -1 ? p + 1 : end + 1;
+      continue;
+    }
+    if (ch === "[") {
+      const end = findBalancedClose(code, p, "[", "]");
+      p = end === -1 ? p + 1 : end + 1;
+      continue;
+    }
+    p += 1;
+  }
+  return null;
+}
+
 function blankInlinePrivateRustTestMods(codeOnly) {
   const chars = Array.from(codeOnly);
-  const modRe =
-    /#\[\s*cfg\s*\(\s*(?:test|(?:any|all)\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*(?!pub\b)mod\s+\w+\s*\{/g;
+  const cfgRe = /#\[\s*cfg\s*\(/g;
   let m;
-  while ((m = modRe.exec(codeOnly)) !== null) {
-    const braceStart = m.index + m[0].length - 1;
+  while ((m = cfgRe.exec(codeOnly)) !== null) {
+    if (chars[m.index] === " ") continue;
+    const openParen = m.index + m[0].length - 1;
+    const closeParen = findBalancedClose(codeOnly, openParen, "(", ")");
+    if (closeParen === -1) continue;
+    let afterParen = closeParen + 1;
+    while (afterParen < codeOnly.length && /\s/.test(codeOnly[afterParen])) afterParen += 1;
+    if (codeOnly[afterParen] !== "]") continue;
+
+    const ast = parseRustCfgPredicate(codeOnly.slice(openParen + 1, closeParen));
+    if (!isStrictlyTestOnlyCfg(ast)) continue;
+
+    const itemIdx = skipRustFollowingAttrs(codeOnly, afterParen + 1);
+    const modMatch = /^(?!pub\b)mod\s+\w+\s*\{/.exec(codeOnly.slice(itemIdx, itemIdx + 128));
+    if (!modMatch) continue;
+    const braceStart = itemIdx + modMatch[0].length - 1;
     const braceEnd = findBalancedClose(codeOnly, braceStart, "{", "}");
     if (braceEnd === -1) continue;
     for (let k = m.index; k <= braceEnd; k += 1) {
       if (chars[k] !== "\n") chars[k] = " ";
     }
-    modRe.lastIndex = braceEnd + 1;
+    cfgRe.lastIndex = braceEnd + 1;
   }
   return chars.join("");
 }
 
 function hasPrecedingRustCfgTestAttr(code, itemStartIdx) {
-  // Inspect immediately preceding attributes (skipping whitespace and qualifiers)
-  const prefix = code.slice(Math.max(0, itemStartIdx - 320), itemStartIdx);
-  const attrs = [];
-  let p = prefix.length - 1;
+  // Walk back through arbitrarily long whitespace/blanked doc comments and preceding attributes
+  let p = itemStartIdx - 1;
   while (p >= 0) {
-    while (p >= 0 && /\s/.test(prefix[p])) p -= 1;
-    if (p < 0 || prefix[p] !== "]") break;
+    while (p >= 0 && /\s/.test(code[p])) p -= 1;
+    if (p < 0 || code[p] !== "]") break;
     let depth = 1;
     let q = p - 1;
     while (q >= 0 && depth > 0) {
-      if (prefix[q] === "]") depth += 1;
-      else if (prefix[q] === "[") depth -= 1;
+      if (code[q] === "]") depth += 1;
+      else if (code[q] === "[") depth -= 1;
       q -= 1;
     }
-    if (q >= 0 && prefix[q] === "#") {
-      attrs.push(prefix.slice(q, p + 1));
+    if (q >= 0 && code[q] === "#") {
+      const attr = code.slice(q, p + 1);
+      if (/^#\[\s*(?:[\w:]+::)?test(?:\s*\([\s\S]*\))?\s*\]$/.test(attr)) {
+        return true;
+      }
+      const cfgMatch = /^#\[\s*cfg\s*\(([\s\S]*)\)\s*\]$/.exec(attr);
+      if (cfgMatch) {
+        const ast = parseRustCfgPredicate(cfgMatch[1]);
+        if (isStrictlyTestOnlyCfg(ast)) return true;
+      }
       p = q - 1;
     } else {
       break;
     }
   }
-  return attrs.some(
-    (attr) =>
-      /^#\[\s*test\s*\]$/.test(attr) ||
-      /^#\[\s*cfg\s*\([\s\S]*\btest\b[\s\S]*\)\s*\]$/.test(attr),
+  return false;
+}
+
+function buildBraceScopes(codeOnly) {
+  const root = { start: 0, end: codeOnly.length, parent: null };
+  const scopes = [root];
+  const stack = [root];
+  for (let i = 0; i < codeOnly.length; i += 1) {
+    if (codeOnly[i] === "{") {
+      const node = { start: i, end: codeOnly.length, parent: stack[stack.length - 1] };
+      scopes.push(node);
+      stack.push(node);
+    } else if (codeOnly[i] === "}" && stack.length > 1) {
+      const closed = stack.pop();
+      closed.end = i;
+    }
+  }
+  return {
+    enclosingScope(offset) {
+      let best = root;
+      for (const s of scopes) {
+        if (s.start <= offset && offset <= s.end) {
+          if (s.start >= best.start && s.end <= best.end) {
+            best = s;
+          }
+        }
+      }
+      return best;
+    },
+  };
+}
+
+function isPrecededByDot(codeOnly, idx) {
+  let k = idx - 1;
+  while (k >= 0 && /\s/.test(codeOnly[k])) k -= 1;
+  return k >= 0 && codeOnly[k] === ".";
+}
+
+function isJsTestExportName(name) {
+  return (
+    /^(?:__test\w*|resetForTest\w*|setForTest\w*|setTestOnly\w*|setTestDouble\w*|setTestMock\w*|injectForTest\w*|testOnly\w*)$/i.test(
+      name,
+    ) || /^[A-Za-z_$][\w$]*(?:ForTest|FOR_TEST)$/.test(name)
   );
 }
 
 function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
   const { noComments, codeOnly, lineOf } = lexForSeamScan(rawSource, lang, ext);
-  const seenKey = new Set();
+  const seenSpans = [];
+  const localFindings = [];
 
-  const pushFinding = (line, rule, message, severity = ADVISORY_RULES.has(rule) ? "advisory" : "error") => {
-    const key = `${line}:${rule}`;
-    if (seenKey.has(key)) return;
-    seenKey.add(key);
-    findings.push({ file: relPosix, line, rule, severity, message });
+  const pushFinding = (
+    startOffset,
+    endOffset,
+    rule,
+    message,
+    severity = ADVISORY_RULES.has(rule) ? "advisory" : "error",
+  ) => {
+    const start = Math.max(0, startOffset);
+    const end = Math.max(start + 1, endOffset);
+    // Deduplicate overlapping matches for the same rule, while preserving distinct same-line seams
+    if (seenSpans.some((s) => s.rule === rule && s.start < end && start < s.end)) {
+      return;
+    }
+    seenSpans.push({ start, end, rule });
+    localFindings.push({
+      start,
+      finding: { file: relPosix, line: lineOf(start), rule, severity, message },
+    });
   };
 
   if (lang === "js") {
@@ -2067,7 +3212,7 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
     const envObj =
       "(?:(?:process|Bun)(?:\\?\\.|\\.)env|import\\.meta(?:\\?\\.|\\.)env)";
     const envKeyAccess =
-      `(?:(?:process|Bun)(?:\\?\\.|\\.)env(?:(?:\\?\\.|\\.)NODE_ENV|(?:\\?\\.)?\\[\\s*['"]NODE_ENV['"]\\s*\\])|import\\.meta(?:\\?\\.|\\.)env(?:(?:\\?\\.|\\.)(?:NODE_ENV|MODE)|(?:\\?\\.)?\\[\\s*['"](?:NODE_ENV|MODE)['"]\\s*\\]))`;
+      `(?:(?:process|Bun)(?:\\?\\.|\\.)env(?:(?:\\?\\.|\\.)NODE_ENV|(?:\\?\\.)?\\[\\s*['"]NODE_ENV['"]\\s*\\])|import\\.meta(?:\\?\\.|\\.)env(?:(?:\\?\\.|\\.)(?:NODE_ENV|MODE)|(?:\\?\\.)?\\[\\s*['"](?:NODE_ENV|MODE)['"]\\s*\\])|Deno\\.env\\.get\\s*\\(\\s*['"]NODE_ENV['"]\\s*\\))`;
 
     const jsStringAwareEnvPatterns = [
       {
@@ -2081,17 +3226,10 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         msg: "Production branch checks NODE_ENV/MODE === 'test' instead of injecting a clean boundary seam.",
       },
       {
-        re: /\b(Deno)\.env\.get\s*\(\s*['"]NODE_ENV['"]\s*\)\s*(?:===?|!==?)\s*['"]test['"]/g,
-        probeGroup: 1,
-        msg: "Production branch checks NODE_ENV === 'test' instead of injecting a clean boundary seam.",
-      },
-      {
-        re: /['"]test['"]\s*(?:===?|!==?)\s*(Deno)\.env\.get\s*\(\s*['"]NODE_ENV['"]\s*\)/g,
-        probeGroup: 1,
-        msg: "Production branch checks NODE_ENV === 'test' instead of injecting a clean boundary seam.",
-      },
-      {
-        re: /\b(process|Bun)(?:\?\.|\.)env(?:\?\.)?\[\s*['"](?:VITEST|JEST_WORKER_ID|NODE_TEST_CONTEXT|PLAYWRIGHT_TEST|CYPRESS)['"]\s*\]/g,
+        re: new RegExp(
+          `\\b(${envObj})(?:\\?\\.)?\\[\\s*['"](?:VITEST|JEST_WORKER_ID|NODE_TEST_CONTEXT|PLAYWRIGHT_TEST|CYPRESS)['"]\\s*\\]`,
+          "g",
+        ),
         probeGroup: 1,
         msg: "Production code branches on test runner environment variable.",
       },
@@ -2099,6 +3237,19 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         re: /\b(Deno)\.env\.get\s*\(\s*['"](?:VITEST|JEST_WORKER_ID|NODE_TEST_CONTEXT|PLAYWRIGHT_TEST|CYPRESS)['"]\s*\)/g,
         probeGroup: 1,
         msg: "Production code branches on test runner environment variable.",
+      },
+      {
+        re: new RegExp(
+          `['"](?:VITEST|JEST_WORKER_ID|NODE_TEST_CONTEXT|PLAYWRIGHT_TEST|CYPRESS)['"]\\s+in\\s+(${envObj})\\b`,
+          "g",
+        ),
+        probeGroup: 1,
+        msg: "Production code branches on test runner environment variable via 'in' check.",
+      },
+      {
+        re: /['"]__TEST__['"]\s+in\s+(globalThis|global|window)\b/g,
+        probeGroup: 1,
+        msg: "Production code branches on __TEST__ global flag via 'in' check.",
       },
     ];
 
@@ -2108,47 +3259,72 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         const anchorText = m[probeGroup];
         const anchorIdx = m.index + m[0].indexOf(anchorText);
         if (!isTokenInCode(codeOnly, anchorIdx)) continue;
-        pushFinding(lineOf(m.index), "prod-test-env-branch", msg);
+        pushFinding(m.index, m.index + m[0].length, "prod-test-env-branch", msg);
       }
     }
 
-    // Destructured / aliased env vars: `const { NODE_ENV } = process.env` / `const { NODE_ENV: env } = process.env`
-    const envAliases = new Set();
-    const destructRe = new RegExp(`\\b(?:const|let|var)\\s*\\{([^}]+)\\}\\s*=\\s*${envObj}\\b`, "g");
+    // Lexically scoped destructured / aliased env vars (including TS type annotations)
+    const braceScopes = buildBraceScopes(codeOnly);
+    const envAliasBindings = new Map(); // name -> Array<{ declEnd, scopeEnd }>
+    const addAliasBinding = (name, declStart, declEnd) => {
+      const scope = braceScopes.enclosingScope(declStart);
+      if (!envAliasBindings.has(name)) envAliasBindings.set(name, []);
+      envAliasBindings.get(name).push({ declEnd, scopeEnd: scope.end });
+    };
+    const isAliasInScopeAt = (name, offset) => {
+      const list = envAliasBindings.get(name);
+      if (!list) return false;
+      return list.some((b) => b.declEnd <= offset && offset <= b.scopeEnd);
+    };
+
+    const destructRe = new RegExp(
+      `\\b(?:const|let|var)\\s*\\{([^}]+)\\}(?:\\s*:\\s*[^=;]+)?\\s*=\\s*${envObj}\\b`,
+      "g",
+    );
     let dm;
     while ((dm = destructRe.exec(codeOnly)) !== null) {
+      const bodyStart = dm.index + dm[0].indexOf("{") + 1;
+      let specOffset = 0;
       for (const spec of dm[1].split(",")) {
         const cleanSpec = spec.trim();
         const runnerSpec = /^(?:VITEST|JEST_WORKER_ID|NODE_TEST_CONTEXT|PLAYWRIGHT_TEST|CYPRESS)\b/.exec(
           cleanSpec,
         );
         if (runnerSpec) {
+          const tokStart = bodyStart + specOffset + Math.max(0, spec.indexOf(runnerSpec[0]));
           pushFinding(
-            lineOf(dm.index),
+            tokStart,
+            tokStart + runnerSpec[0].length,
             "prod-test-env-branch",
             "Production code destructures test runner environment variable.",
           );
+          specOffset += spec.length + 1;
           continue;
         }
         const envSpec = /^(?:NODE_ENV|MODE)(?:\s*:\s*([A-Za-z_$][\w$]*))?(?:\s*=.*)?$/.exec(
           cleanSpec,
         );
         if (envSpec) {
-          envAliases.add(envSpec[1] || cleanSpec.split(/[\s=:]/)[0]);
+          const aliasName = envSpec[1] || cleanSpec.split(/[\s=:]/)[0];
+          addAliasBinding(aliasName, dm.index, dm.index + dm[0].length);
         }
+        specOffset += spec.length + 1;
       }
     }
-    const directAliasRe = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*${envKeyAccess}`, "g");
+    const directAliasRe = new RegExp(
+      `\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)(?:\\s*:\\s*[^=;\\n]+)?\\s*=\\s*${envKeyAccess}`,
+      "g",
+    );
     while ((dm = directAliasRe.exec(noComments)) !== null) {
       const aliasOffset = dm.index + dm[0].indexOf(dm[1]);
       if (isTokenInCode(codeOnly, aliasOffset)) {
-        envAliases.add(dm[1]);
+        addAliasBinding(dm[1], dm.index, dm.index + dm[0].length);
       }
     }
-    for (const alias of envAliases) {
+    for (const alias of envAliasBindings.keys()) {
       const escaped = alias.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
       const cmpRe = new RegExp(
-        `(?:\\b(${escaped})\\s*(?:===?|!==?)\\s*['"]test['"]|['"]test['"]\\s*(?:===?|!==?)\\s*\\b(${escaped})\\b)`,
+        `(?:(?<!\\.)\\b(${escaped})\\s*(?:===?|!==?)\\s*['"]test['"]|['"]test['"]\\s*(?:===?|!==?)\\s*(?<!\\.)\\b(${escaped})\\b)`,
         "g",
       );
       let cm;
@@ -2156,18 +3332,64 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         const tok = cm[1] || cm[2];
         const tokIdx = cm.index + (cm[1] ? cm[0].indexOf(tok) : cm[0].lastIndexOf(tok));
         if (!isTokenInCode(codeOnly, tokIdx)) continue;
+        if (isPrecededByDot(codeOnly, tokIdx)) continue;
+        if (!isAliasInScopeAt(alias, tokIdx)) continue;
         pushFinding(
-          lineOf(cm.index),
+          cm.index,
+          cm.index + cm[0].length,
           "prod-test-env-branch",
           `Production branch compares ${alias} (from env) against 'test' instead of injecting a boundary seam.`,
         );
       }
     }
 
+    // Switch statements on NODE_ENV / MODE or an in-scope env alias containing `case 'test':`
+    const envKeyExactRe = new RegExp(`^${envKeyAccess}$`);
+    const switchRe = /\bswitch\s*\(/g;
+    let swm;
+    while ((swm = switchRe.exec(codeOnly)) !== null) {
+      const openParen = swm.index + swm[0].length - 1;
+      const closeParen = findBalancedClose(codeOnly, openParen, "(", ")");
+      if (closeParen === -1) continue;
+      const discRaw = noComments.slice(openParen + 1, closeParen).trim();
+      const discStart = openParen + 1 + noComments.slice(openParen + 1, closeParen).indexOf(discRaw);
+      if (!discRaw || !isTokenInCode(codeOnly, discStart)) continue;
+      let isEnvSwitch = envKeyExactRe.test(discRaw);
+      if (!isEnvSwitch && /^[A-Za-z_$][\w$]*$/.test(discRaw)) {
+        isEnvSwitch = !isPrecededByDot(codeOnly, discStart) && isAliasInScopeAt(discRaw, discStart);
+      }
+      if (!isEnvSwitch) continue;
+      let bIdx = closeParen + 1;
+      while (bIdx < codeOnly.length && /\s/.test(codeOnly[bIdx])) bIdx += 1;
+      if (codeOnly[bIdx] !== "{") continue;
+      const bodyEnd = findBalancedClose(codeOnly, bIdx, "{", "}");
+      if (bodyEnd === -1) continue;
+      const caseRe = /\bcase\s+['"]test['"]\s*:/g;
+      const bodyNoComments = noComments.slice(bIdx + 1, bodyEnd);
+      let csm;
+      while ((csm = caseRe.exec(bodyNoComments)) !== null) {
+        const absIdx = bIdx + 1 + csm.index;
+        if (!isTokenInCode(codeOnly, absIdx)) continue;
+        let depth = 0;
+        for (let k = bIdx + 1; k < absIdx; k += 1) {
+          if (codeOnly[k] === "{") depth += 1;
+          else if (codeOnly[k] === "}" && depth > 0) depth -= 1;
+        }
+        if (depth === 0) {
+          pushFinding(
+            absIdx,
+            absIdx + csm[0].length,
+            "prod-test-env-branch",
+            "Production switch statement branches on NODE_ENV/MODE === 'test' instead of injecting a boundary seam.",
+          );
+        }
+      }
+    }
+
     // Pure code-token patterns (run directly on codeOnly -> 0 FP on string literals!)
     const jsCodeOnlyPatterns = [
       {
-        re: /\b(?:process|Bun)(?:\?\.|\.)env(?:\?\.|\.)(?:VITEST|JEST_WORKER_ID|NODE_TEST_CONTEXT|PLAYWRIGHT_TEST|CYPRESS)\b/g,
+        re: /\b(?:(?:process|Bun)(?:\?\.|\.)env|import\.meta(?:\?\.|\.)env)(?:\?\.|\.)(?:VITEST|JEST_WORKER_ID|NODE_TEST_CONTEXT|PLAYWRIGHT_TEST|CYPRESS)\b/g,
         rule: "prod-test-env-branch",
         msg: "Production code branches on test runner environment variable.",
       },
@@ -2191,7 +3413,7 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
     for (const { re, rule, msg } of jsCodeOnlyPatterns) {
       let m;
       while ((m = re.exec(codeOnly)) !== null) {
-        pushFinding(lineOf(m.index), rule, msg);
+        pushFinding(m.index, m.index + m[0].length, rule, msg);
       }
     }
 
@@ -2203,27 +3425,79 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
       const closeIdx = findBalancedClose(codeOnly, openIdx, "(", ")");
       if (closeIdx === -1) continue;
       const cond = codeOnly.slice(openIdx + 1, closeIdx);
-      const testFlagMatch = /\b(__TEST__|isTestEnv|isTestMode|inTestEnv|IS_TEST_ENV)\b/.exec(cond);
-      if (testFlagMatch) {
+      const testFlagRe = /\b(__TEST__|isTestEnv|isTestMode|inTestEnv|IS_TEST_ENV)\b/g;
+      let testFlagMatch;
+      while ((testFlagMatch = testFlagRe.exec(cond)) !== null) {
         const tokIdx = openIdx + 1 + testFlagMatch.index;
         const msg =
           testFlagMatch[1] === "__TEST__"
             ? "Production code branches on __TEST__ global flag."
             : "Production code branches on test-environment predicate (isTestEnv/isTestMode/IS_TEST_ENV).";
-        pushFinding(lineOf(tokIdx), "prod-test-env-branch", msg);
+        pushFinding(tokIdx, tokIdx + testFlagMatch[0].length, "prod-test-env-branch", msg);
       }
     }
 
-    // Leaked test-only exports: declarations & named export lists `export { resetForTest }`
-    const testExportNameRe =
-      /^(?:__test\w*|resetForTest\w*|setForTest\w*|setTest\w*|injectForTest\w*|testOnly\w*)$/i;
+    // Ternary branches on test flags: `isTestEnv ? a : b` (rejects TS optional `isTestEnv?: boolean`)
+    const ternaryFlagRe = /\b(__TEST__|isTestEnv|isTestMode|inTestEnv|IS_TEST_ENV)\b/g;
+    let tfm;
+    while ((tfm = ternaryFlagRe.exec(codeOnly)) !== null) {
+      if (isPrecededByDot(codeOnly, tfm.index)) continue;
+      let p = tfm.index + tfm[0].length;
+      while (p < codeOnly.length && /\s/.test(codeOnly[p])) p += 1;
+      if (codeOnly[p] === "(") continue;
+      let foundTernaryQ = -1;
+      let pDepth = 0;
+      let bDepth = 0;
+      while (p < codeOnly.length) {
+        const c = codeOnly[p];
+        if (c === ";" || c === "{" || c === "}" || c === ",") break;
+        if (c === "(") {
+          pDepth += 1;
+          p += 1;
+          continue;
+        }
+        if (c === ")") {
+          if (pDepth > 0) pDepth -= 1;
+          p += 1;
+          continue;
+        }
+        if (c === "[") {
+          bDepth += 1;
+          p += 1;
+          continue;
+        }
+        if (c === "]") {
+          if (bDepth > 0) bDepth -= 1;
+          p += 1;
+          continue;
+        }
+        if (c === "?" && pDepth === 0 && bDepth === 0) {
+          const nxt = codeOnly[p + 1];
+          if (nxt !== "." && nxt !== "?" && nxt !== ":") {
+            foundTernaryQ = p;
+          }
+          break;
+        }
+        p += 1;
+      }
+      if (foundTernaryQ !== -1) {
+        const msg =
+          tfm[1] === "__TEST__"
+            ? "Production code branches on __TEST__ global flag."
+            : "Production code branches on test-environment predicate (isTestEnv/isTestMode/IS_TEST_ENV).";
+        pushFinding(tfm.index, tfm.index + tfm[0].length, "prod-test-env-branch", msg);
+      }
+    }
+
+    // Leaked test-only exports: ESM declarations, named export lists, and CommonJS exports
     const helperDeclRe =
       /\bexport\s+(?:default\s+)?(?:declare\s+)?(?:async\s+)?(?:function|const|let|var|class)\s+([A-Za-z_$][\w$]*)\b/g;
     let hm;
     while ((hm = helperDeclRe.exec(codeOnly)) !== null) {
-      if (testExportNameRe.test(hm[1])) {
+      if (isJsTestExportName(hm[1])) {
         pushFinding(
-          lineOf(hm.index),
+          hm.index,
+          hm.index + hm[0].length,
           "leaked-test-only-export",
           `Exported test-only helper symbol "${hm[1]}" in production module.`,
         );
@@ -2238,15 +3512,16 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         const clean = part.replace(/\btype\s+/g, "").trim();
         const asMatch = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(clean);
         if (asMatch) {
-          const matchedSym = testExportNameRe.test(asMatch[1])
+          const matchedSym = isJsTestExportName(asMatch[1])
             ? asMatch[1]
-            : asMatch[2] && testExportNameRe.test(asMatch[2])
+            : asMatch[2] && isJsTestExportName(asMatch[2])
               ? asMatch[2]
               : null;
           if (matchedSym) {
             const symPos = bodyStart + offset + Math.max(0, part.indexOf(matchedSym));
             pushFinding(
-              lineOf(symPos),
+              symPos,
+              symPos + matchedSym.length,
               "leaked-test-only-export",
               `Exported test-only helper symbol "${matchedSym}" in production module.`,
             );
@@ -2255,7 +3530,68 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         offset += part.length + 1;
       }
     }
+    // CommonJS: exports.resetForTest = ... / module.exports.resetForTest = ...
+    const cjsPropExportRe = /\b(?:module\s*\.\s*)?exports\s*\.\s*([A-Za-z_$][\w$]*)\s*=/g;
+    while ((hm = cjsPropExportRe.exec(codeOnly)) !== null) {
+      if (isJsTestExportName(hm[1])) {
+        pushFinding(
+          hm.index,
+          hm.index + hm[0].length,
+          "leaked-test-only-export",
+          `Exported CommonJS test-only helper symbol "${hm[1]}" in production module.`,
+        );
+      }
+    }
+    // CommonJS: module.exports = { resetForTest, clearCacheForTest: fn }
+    const cjsObjExportRe = /\bmodule\s*\.\s*exports\s*=\s*\{/g;
+    while ((hm = cjsObjExportRe.exec(codeOnly)) !== null) {
+      const braceOpen = hm.index + hm[0].length - 1;
+      const braceClose = findBalancedClose(codeOnly, braceOpen, "{", "}");
+      if (braceClose === -1) continue;
+      const body = codeOnly.slice(braceOpen + 1, braceClose);
+      let entryStart = 0;
+      let depth = 0;
+      const entries = [];
+      for (let k = 0; k <= body.length; k += 1) {
+        const c = body[k];
+        if (c === "{" || c === "(" || c === "[") depth += 1;
+        else if ((c === "}" || c === ")" || c === "]") && depth > 0) depth -= 1;
+        else if ((c === "," && depth === 0) || k === body.length) {
+          entries.push({ text: body.slice(entryStart, k), offset: entryStart });
+          entryStart = k + 1;
+        }
+      }
+      for (const ent of entries) {
+        const keyMatch = /^\s*([A-Za-z_$][\w$]*)\s*(?:$|:|\()/.exec(ent.text);
+        if (keyMatch && isJsTestExportName(keyMatch[1])) {
+          const symPos = braceOpen + 1 + ent.offset + ent.text.indexOf(keyMatch[1]);
+          pushFinding(
+            symPos,
+            symPos + keyMatch[1].length,
+            "leaked-test-only-export",
+            `Exported CommonJS test-only helper symbol "${keyMatch[1]}" in production module.`,
+          );
+        }
+      }
+    }
   } else if (lang === "py") {
+    // Detect `from os import getenv, environ` (including `as` aliases and multiline parenthesized imports)
+    const pyGetenvAliases = new Set();
+    const pyEnvironAliases = new Set();
+    const fromOsImportRe = /\bfrom\s+os\s+import\s+(?:\(([\s\S]*?)\)|([^\n;]+))/g;
+    let fim;
+    while ((fim = fromOsImportRe.exec(codeOnly)) !== null) {
+      const importList = fim[1] ?? fim[2] ?? "";
+      for (const item of importList.split(",")) {
+        const clean = item.trim();
+        const m = /^(getenv|environ)(?:\s+as\s+([A-Za-z_]\w*))?$/.exec(clean);
+        if (!m) continue;
+        const localName = m[2] || m[1];
+        if (m[1] === "getenv") pyGetenvAliases.add(localName);
+        else pyEnvironAliases.add(localName);
+      }
+    }
+
     const pyStringAwarePatterns = [
       {
         re: /\b(os)\.(?:environ\.get|getenv)\s*\(\s*['"](?:PYTEST_CURRENT_TEST|TESTING)['"]/g,
@@ -2288,40 +3624,134 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         msg: "Production Python code checks whether pytest is loaded in sys.modules.",
       },
     ];
+    for (const g of pyGetenvAliases) {
+      const esc = g.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      pyStringAwarePatterns.push(
+        {
+          re: new RegExp(`(?<!\\.)\\b(${esc})\\s*\\(\\s*['"](?:PYTEST_CURRENT_TEST|TESTING)['"]`, "g"),
+          probeGroup: 1,
+          msg: "Production Python code reads test-runner environment variable via imported os.getenv.",
+        },
+        {
+          re: new RegExp(
+            `(?<!\\.)\\b(${esc})\\s*\\(\\s*['"](?:APP_ENV|NODE_ENV)['"][^)\\n]*\\)(?:\\.lower\\(\\))?\\s*(?:==|!=)\\s*['"]test(?:ing)?['"]`,
+            "g",
+          ),
+          probeGroup: 1,
+          msg: "Production Python branch compares APP_ENV/NODE_ENV against 'test'.",
+        },
+        {
+          re: new RegExp(
+            `['"]test(?:ing)?['"]\\s*(?:==|!=)\\s*(?<!\\.)\\b(${esc})\\s*\\(\\s*['"](?:APP_ENV|NODE_ENV)['"][^)\\n]*\\)(?:\\.lower\\(\\))?`,
+            "g",
+          ),
+          probeGroup: 1,
+          msg: "Production Python branch compares APP_ENV/NODE_ENV against 'test'.",
+        },
+      );
+    }
+    for (const e of pyEnvironAliases) {
+      const esc = e.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+      pyStringAwarePatterns.push(
+        {
+          re: new RegExp(`(?<!\\.)\\b(${esc})\\.get\\s*\\(\\s*['"](?:PYTEST_CURRENT_TEST|TESTING)['"]`, "g"),
+          probeGroup: 1,
+          msg: "Production Python code reads test-runner environment variable via imported os.environ.",
+        },
+        {
+          re: new RegExp(`(?<!\\.)\\b(${esc})\\s*\\[\\s*['"](?:PYTEST_CURRENT_TEST|TESTING)['"]\\s*\\]`, "g"),
+          probeGroup: 1,
+          msg: "Production Python code reads test-runner environment variable via imported os.environ.",
+        },
+        {
+          re: new RegExp(`['"](?:PYTEST_CURRENT_TEST|TESTING)['"]\\s+(?:not\\s+)?in\\s+(?<!\\.)\\b(${esc})\\b`, "g"),
+          probeGroup: 1,
+          msg: "Production Python code checks PYTEST_CURRENT_TEST/TESTING in imported os.environ.",
+        },
+        {
+          re: new RegExp(
+            `(?<!\\.)\\b(${esc})(?:\\.get\\s*\\(\\s*['"](?:APP_ENV|NODE_ENV)['"][^)\\n]*\\)|\\s*\\[\\s*['"](?:APP_ENV|NODE_ENV)['"]\\s*\\])(?:\\.lower\\(\\))?\\s*(?:==|!=)\\s*['"]test(?:ing)?['"]`,
+            "g",
+          ),
+          probeGroup: 1,
+          msg: "Production Python branch compares APP_ENV/NODE_ENV against 'test'.",
+        },
+        {
+          re: new RegExp(
+            `['"]test(?:ing)?['"]\\s*(?:==|!=)\\s*(?<!\\.)\\b(${esc})(?:\\.get\\s*\\(\\s*['"](?:APP_ENV|NODE_ENV)['"][^)\\n]*\\)|\\s*\\[\\s*['"](?:APP_ENV|NODE_ENV)['"]\\s*\\])(?:\\.lower\\(\\))?`,
+            "g",
+          ),
+          probeGroup: 1,
+          msg: "Production Python branch compares APP_ENV/NODE_ENV against 'test'.",
+        },
+      );
+    }
+
     for (const { re, probeGroup, msg } of pyStringAwarePatterns) {
       let m;
       while ((m = re.exec(noComments)) !== null) {
         const anchorText = m[probeGroup];
         const anchorIdx = m.index + m[0].indexOf(anchorText);
         if (!isTokenInCode(codeOnly, anchorIdx)) continue;
-        pushFinding(lineOf(m.index), "prod-test-env-branch", msg);
+        pushFinding(m.index, m.index + m[0].length, "prod-test-env-branch", msg);
       }
     }
 
-    // Run code-only flag/predicate checks on codeOnly (0 FP on `if rule == "IS_TEST_ENV":`)
-    const pyCodeOnlyPatterns = [
-      {
-        re: /\bif\s+[^\n]*\b(?:is_test_env|IS_TEST_ENV|__TEST__)\b/g,
-        msg: "Production Python code branches on test-environment flag.",
-      },
-      {
-        re: /\b(?:is_test_env|is_test_mode)\s*\(/g,
-        msg: "Production Python code calls test-environment predicate.",
-      },
-    ];
-    for (const { re, msg } of pyCodeOnlyPatterns) {
-      let m;
-      while ((m = re.exec(codeOnly)) !== null) {
-        pushFinding(lineOf(m.index), "prod-test-env-branch", msg);
+    // Scan Python `if` / `elif` (including multiline parenthesized conditions and line continuations)
+    const pyIfRe = /\b(?:if|elif)\b/g;
+    let pif;
+    while ((pif = pyIfRe.exec(codeOnly)) !== null) {
+      const condStart = pif.index + pif[0].length;
+      let p = condStart;
+      let pDepth = 0;
+      let bDepth = 0;
+      let cDepth = 0;
+      let prevNonSpace = "";
+      while (p < codeOnly.length) {
+        const ch = codeOnly[p];
+        if (ch === "(") pDepth += 1;
+        else if (ch === ")" && pDepth > 0) pDepth -= 1;
+        else if (ch === "[") bDepth += 1;
+        else if (ch === "]" && bDepth > 0) bDepth -= 1;
+        else if (ch === "{") cDepth += 1;
+        else if (ch === "}" && cDepth > 0) cDepth -= 1;
+        else if (ch === ":" && pDepth === 0 && bDepth === 0 && cDepth === 0) break;
+        else if (ch === "\n" && pDepth === 0 && bDepth === 0 && cDepth === 0 && prevNonSpace !== "\\") break;
+        if (ch !== " " && ch !== "\t" && ch !== "\r") prevNonSpace = ch;
+        p += 1;
       }
+      const cond = codeOnly.slice(condStart, p);
+      const flagRe = /\b(is_test_env|IS_TEST_ENV|__TEST__)\b/g;
+      let fm;
+      while ((fm = flagRe.exec(cond)) !== null) {
+        const tokStart = condStart + fm.index;
+        pushFinding(
+          tokStart,
+          tokStart + fm[0].length,
+          "prod-test-env-branch",
+          "Production Python code branches on test-environment flag.",
+        );
+      }
+    }
+
+    const pyCallRe = /\b(?:is_test_env|is_test_mode)\s*\(/g;
+    let pcm;
+    while ((pcm = pyCallRe.exec(codeOnly)) !== null) {
+      pushFinding(
+        pcm.index,
+        pcm.index + pcm[0].length,
+        "prod-test-env-branch",
+        "Production Python code calls test-environment predicate.",
+      );
     }
 
     const pyExportRe =
-      /\b(?:async\s+)?def\s+(__test\w*|reset_for_test\w*|set_for_test\w*|set_test_\w*|inject_for_test\w*|test_only_\w*)\s*\(/gi;
+      /\b(?:async\s+)?def\s+(__test\w*|reset_for_test\w*|set_for_test\w*|set_test_only\w*|set_test_double\w*|set_test_mock\w*|inject_for_test\w*|test_only_\w*|[A-Za-z_]\w*_for_test)\s*\(/gi;
     let pm;
     while ((pm = pyExportRe.exec(codeOnly)) !== null) {
       pushFinding(
-        lineOf(pm.index),
+        pm.index,
+        pm.index + pm[0].length,
         "leaked-test-only-export",
         `Exported Python test-only helper "${pm[1]}" in production module.`,
       );
@@ -2333,6 +3763,21 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         probeGroup: 1,
         msg: 'Production Go code probes flag.Lookup("test.v") to alter behavior under test.',
       },
+      {
+        re: /\b(os)\.Getenv\s*\(\s*"(?:APP_ENV|NODE_ENV|GO_ENV)"\s*\)\s*(?:==|!=)\s*"test(?:ing)?"/g,
+        probeGroup: 1,
+        msg: 'Production Go branch compares os.Getenv("APP_ENV") against "test".',
+      },
+      {
+        re: /"test(?:ing)?"\s*(?:==|!=)\s*(os)\.Getenv\s*\(\s*"(?:APP_ENV|NODE_ENV|GO_ENV)"\s*\)/g,
+        probeGroup: 1,
+        msg: 'Production Go branch compares os.Getenv("APP_ENV") against "test".',
+      },
+      {
+        re: /\b(strings)\.EqualFold\s*\(\s*os\.Getenv\s*\(\s*"(?:APP_ENV|NODE_ENV|GO_ENV)"\s*\)\s*,\s*"test(?:ing)?"\s*\)/g,
+        probeGroup: 1,
+        msg: 'Production Go branch compares os.Getenv("APP_ENV") against "test".',
+      },
     ];
     for (const { re, probeGroup, msg } of goStringAwarePatterns) {
       let m;
@@ -2340,7 +3785,7 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         const anchorText = m[probeGroup];
         const anchorIdx = m.index + m[0].indexOf(anchorText);
         if (!isTokenInCode(codeOnly, anchorIdx)) continue;
-        pushFinding(lineOf(m.index), "prod-test-env-branch", msg);
+        pushFinding(m.index, m.index + m[0].length, "prod-test-env-branch", msg);
       }
     }
 
@@ -2351,6 +3796,10 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         msg: "Production Go code calls testing.Testing() directly.",
       },
       {
+        re: /\btesting\.Short\s*\(\s*\)/g,
+        msg: "Production Go code calls testing.Short() directly.",
+      },
+      {
         re: /\bif\s+[^\n]*\b(?:isTestEnv|IsTestEnv)\b/g,
         msg: "Production Go code branches on test-environment flag.",
       },
@@ -2358,46 +3807,161 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
     for (const { re, msg } of goCodeOnlyPatterns) {
       let m;
       while ((m = re.exec(codeOnly)) !== null) {
-        pushFinding(lineOf(m.index), "prod-test-env-branch", msg);
+        pushFinding(m.index, m.index + m[0].length, "prod-test-env-branch", msg);
       }
     }
 
-    const goExportRe =
-      /\bfunc\s+(?:\([^)]*\)\s+)?(ResetForTest\w*|SetForTest\w*|SetTest\w*|InjectForTest\w*|TestOnly\w*)\s*(?:\[[^\]]*\]\s*)?\(/g;
+    const goExportSymPat =
+      "(ResetForTest\\w*|SetForTest\\w*|SetTestOnly\\w*|SetTestDouble\\w*|SetTestMock\\w*|InjectForTest\\w*|TestOnly\\w*|[A-Z]\\w*ForTest)";
+    const goExportRe = new RegExp(
+      `\\bfunc\\s+(?:\\([^)]*\\)\\s+)?${goExportSymPat}\\s*(?:\\[[^\\]]*\\]\\s*)?\\(`,
+      "g",
+    );
     let gm;
     while ((gm = goExportRe.exec(codeOnly)) !== null) {
       pushFinding(
-        lineOf(gm.index),
+        gm.index,
+        gm.index + gm[0].length,
         "leaked-test-only-export",
         `Exported Go test-only helper "${gm[1]}" in production package.`,
       );
     }
-  } else if (lang === "rs") {
-    const prodRustCode = blankInlinePrivateRustTestMods(codeOnly);
-
-    // Detect #[cfg(test)] pub fn|struct|mod|const|type as an advisory heuristic
-    const cfgPubRe =
-      /#\[\s*cfg\s*\(\s*(?:test|any\s*\([^)]*\btest\b[^)]*\))\s*\)\s*\]\s*(?:#\[[^\]]*\]\s*)*pub(?:\s*\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:fn|struct|enum|trait|mod|const|static|type)\s+(\w+)/g;
-    let m;
-    while ((m = cfgPubRe.exec(prodRustCode)) !== null) {
+    const goVarExportRe = new RegExp(`\\bvar\\s+${goExportSymPat}\\b`, "g");
+    while ((gm = goVarExportRe.exec(codeOnly)) !== null) {
       pushFinding(
-        lineOf(m.index),
-        "leaked-cfg-test-pub-helper",
-        `Advisory heuristic: public item "${m[1]}" exposed under #[cfg(test)]; verify ownership to distinguish idiomatic Rust unit-test modules/helpers from leaked production seams.`,
-        "advisory",
+        gm.index,
+        gm.index + gm[0].length,
+        "leaked-test-only-export",
+        `Exported Go test-only variable "${gm[1]}" in production package.`,
       );
     }
+    // Grouped var ( ResetForTest = ... )
+    const goVarBlockRe = /\bvar\s*\(/g;
+    const goVarLineRe = new RegExp(`^\\s*${goExportSymPat}\\b`, "gm");
+    while ((gm = goVarBlockRe.exec(codeOnly)) !== null) {
+      const openIdx = gm.index + gm[0].length - 1;
+      const closeIdx = findBalancedClose(codeOnly, openIdx, "(", ")");
+      if (closeIdx === -1) continue;
+      const block = codeOnly.slice(openIdx + 1, closeIdx);
+      let vm;
+      goVarLineRe.lastIndex = 0;
+      while ((vm = goVarLineRe.exec(block)) !== null) {
+        const tokStart = openIdx + 1 + vm.index;
+        pushFinding(
+          tokStart,
+          tokStart + vm[0].length,
+          "leaked-test-only-export",
+          `Exported Go test-only variable "${vm[1]}" in production package.`,
+        );
+      }
+    }
+  } else if (lang === "rs") {
+    const prodRustCode = blankInlinePrivateRustTestMods(codeOnly);
+    const scopedChars = Array.from(prodRustCode);
+    const blankRange = (start, end) => {
+      for (let k = start; k <= end; k += 1) {
+        if (scopedChars[k] !== "\n") scopedChars[k] = " ";
+      }
+    };
+
+    const pubItemHeadRe =
+      /^pub(?:\s*\([^)]*\))?\s+(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(fn|struct|enum|trait|mod|const|static|type)\s+(\w+)/;
+    const pubMemberRe =
+      /\bpub(?:\s*\([^)]*\))?\s+(?:default\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?(?:fn|const|type)\s+(\w+)/;
+    const cfgAttrRe = /#(!?)\s*\[\s*cfg\s*\(/g;
+    let m;
+    while ((m = cfgAttrRe.exec(prodRustCode)) !== null) {
+      if (scopedChars[m.index] === " ") continue;
+      const isInnerAttr = m[1] === "!";
+      const openParen = m.index + m[0].length - 1;
+      const closeParen = findBalancedClose(prodRustCode, openParen, "(", ")");
+      if (closeParen === -1) continue;
+      let afterParen = closeParen + 1;
+      while (afterParen < prodRustCode.length && /\s/.test(prodRustCode[afterParen])) afterParen += 1;
+      if (prodRustCode[afterParen] !== "]") continue;
+
+      const inner = prodRustCode.slice(openParen + 1, closeParen);
+      const ast = parseRustCfgPredicate(inner);
+      if (!ast || !cfgMentionsTest(ast)) continue;
+
+      if (isProdNotTestCfg(ast)) {
+        pushFinding(
+          m.index,
+          afterParen + 1,
+          "prod-test-env-branch",
+          "Production Rust item is gated on #[cfg(not(test))] instead of injecting a boundary trait.",
+        );
+        continue;
+      }
+
+      if (isInnerAttr) continue;
+
+      const itemIdx = skipRustFollowingAttrs(prodRustCode, afterParen + 1);
+      const itemHead = prodRustCode.slice(itemIdx, itemIdx + 256);
+
+      // Strictly test-only #[cfg(test)] impl blocks
+      if (isStrictlyTestOnlyCfg(ast) && /^(?:unsafe\s+)?impl\b/.test(itemHead)) {
+        const body = findRustBlockBody(prodRustCode, itemIdx);
+        if (body) {
+          const bodySlice = prodRustCode.slice(body.braceStart + 1, body.braceEnd);
+          const pubMember = pubMemberRe.exec(bodySlice);
+          if (pubMember) {
+            pushFinding(
+              m.index,
+              afterParen + 1,
+              "leaked-cfg-test-pub-helper",
+              `Advisory heuristic: #[cfg(test)] impl exposes public helper "${pubMember[1]}"; verify ownership to distinguish idiomatic Rust unit-test helpers from leaked production seams.`,
+              "advisory",
+            );
+          }
+          blankRange(body.braceStart, body.braceEnd);
+        }
+        continue;
+      }
+
+      // Public items under test-active cfg (test, all(..., test), any(test, ...))
+      const pubMatch = pubItemHeadRe.exec(itemHead);
+      if (pubMatch && isCfgActiveInTest(ast)) {
+        const itemKind = pubMatch[1];
+        const itemName = pubMatch[2];
+        pushFinding(
+          m.index,
+          afterParen + 1,
+          "leaked-cfg-test-pub-helper",
+          `Advisory heuristic: public item "${itemName}" exposed under #[cfg(test)]; verify ownership to distinguish idiomatic Rust unit-test modules/helpers from leaked production seams.`,
+          "advisory",
+        );
+        if (isStrictlyTestOnlyCfg(ast) && (itemKind === "mod" || itemKind === "fn")) {
+          const body = findRustBlockBody(prodRustCode, itemIdx);
+          if (body) blankRange(body.braceStart, body.braceEnd);
+        }
+        continue;
+      }
+
+      // Strictly test-only private fn helper at module level: blank its body so cfg!(test) inside doesn't FP
+      if (
+        isStrictlyTestOnlyCfg(ast) &&
+        /^(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?fn\s+\w+/.test(itemHead)
+      ) {
+        const body = findRustBlockBody(prodRustCode, itemIdx);
+        if (body) blankRange(body.braceStart, body.braceEnd);
+      }
+    }
+
+    const scopedRustCode = scopedChars.join("");
 
     // Detect cfg!(test), cfg!(not(test)), cfg!(any(..., test, ...)) in production code
     const cfgMacroOpenRe = /\bcfg!\s*\(/g;
-    while ((m = cfgMacroOpenRe.exec(prodRustCode)) !== null) {
+    while ((m = cfgMacroOpenRe.exec(scopedRustCode)) !== null) {
       const openIdx = m.index + m[0].length - 1;
-      const closeIdx = findBalancedClose(prodRustCode, openIdx, "(", ")");
+      const closeIdx = findBalancedClose(scopedRustCode, openIdx, "(", ")");
       if (closeIdx === -1) continue;
-      const inner = prodRustCode.slice(openIdx + 1, closeIdx);
-      if (/\btest\b/.test(inner)) {
+      const inner = scopedRustCode.slice(openIdx + 1, closeIdx);
+      const ast = parseRustCfgPredicate(inner);
+      if (ast ? cfgMentionsTest(ast) : /\btest\b/.test(inner)) {
         pushFinding(
-          lineOf(m.index),
+          m.index,
+          closeIdx + 1,
           "prod-test-env-branch",
           "Production Rust logic branches on cfg!(...test...) instead of injecting a boundary trait.",
         );
@@ -2406,49 +3970,47 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
 
     // Detect statement-level #[cfg(test)] / #[cfg(not(test))] inside production function bodies
     const rustFnRe =
-      /(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?\bfn\s+\w+/g;
-    while ((m = rustFnRe.exec(prodRustCode)) !== null) {
-      if (hasPrecedingRustCfgTestAttr(prodRustCode, m.index)) continue;
+      /(?:pub(?:\s*\([^)]*\))?\s+)?(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?\bfn\s+\w+/g;
+    while ((m = rustFnRe.exec(scopedRustCode)) !== null) {
+      if (hasPrecedingRustCfgTestAttr(scopedRustCode, m.index)) continue;
       let p = m.index + m[0].length;
-      const rlen = prodRustCode.length;
-      // Skip optional generics `<...>`
-      while (p < rlen && /\s/.test(prodRustCode[p])) p += 1;
-      if (prodRustCode[p] === "<") {
-        const endGen = findBalancedClose(prodRustCode, p, "<", ">");
+      const rlen = scopedRustCode.length;
+      while (p < rlen && /\s/.test(scopedRustCode[p])) p += 1;
+      if (scopedRustCode[p] === "<") {
+        const endGen = findBalancedClose(scopedRustCode, p, "<", ">");
         if (endGen !== -1) p = endGen + 1;
       }
-      while (p < rlen && /\s/.test(prodRustCode[p])) p += 1;
-      if (prodRustCode[p] !== "(") continue;
-      const endParams = findBalancedClose(prodRustCode, p, "(", ")");
+      while (p < rlen && /\s/.test(scopedRustCode[p])) p += 1;
+      if (scopedRustCode[p] !== "(") continue;
+      const endParams = findBalancedClose(scopedRustCode, p, "(", ")");
       if (endParams === -1) continue;
       p = endParams + 1;
 
-      // Scan return type and optional `where` clause until `{` or `;`
       let bodyStart = -1;
       while (p < rlen) {
-        const c = prodRustCode[p];
+        const c = scopedRustCode[p];
         if (c === ";") break;
         if (c === "{") {
           bodyStart = p;
           break;
         }
         if (c === "(") {
-          const end = findBalancedClose(prodRustCode, p, "(", ")");
+          const end = findBalancedClose(scopedRustCode, p, "(", ")");
           p = end === -1 ? p + 1 : end + 1;
           continue;
         }
         if (c === "[") {
-          const end = findBalancedClose(prodRustCode, p, "[", "]");
+          const end = findBalancedClose(scopedRustCode, p, "[", "]");
           p = end === -1 ? p + 1 : end + 1;
           continue;
         }
         p += 1;
       }
       if (bodyStart === -1) continue;
-      const bodyEnd = findBalancedClose(prodRustCode, bodyStart, "{", "}");
+      const bodyEnd = findBalancedClose(scopedRustCode, bodyStart, "{", "}");
       if (bodyEnd === -1) continue;
 
-      const bodySlice = prodRustCode.slice(bodyStart + 1, bodyEnd);
+      const bodySlice = scopedRustCode.slice(bodyStart + 1, bodyEnd);
       const stmtCfgRe = /#\[\s*cfg\s*\(/g;
       let sm;
       while ((sm = stmtCfgRe.exec(bodySlice)) !== null) {
@@ -2456,9 +4018,11 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
         const closeIdx = findBalancedClose(bodySlice, openIdx, "(", ")");
         if (closeIdx === -1) continue;
         const inner = bodySlice.slice(openIdx + 1, closeIdx);
-        if (/\btest\b/.test(inner)) {
+        const ast = parseRustCfgPredicate(inner);
+        if (ast ? cfgMentionsTest(ast) : /\btest\b/.test(inner)) {
           pushFinding(
-            lineOf(bodyStart + 1 + sm.index),
+            bodyStart + 1 + sm.index,
+            bodyStart + 1 + closeIdx + 1,
             "prod-test-env-branch",
             "Production Rust function body contains statement-level #[cfg(test)]/#[cfg(not(test))] branch.",
           );
@@ -2468,30 +4032,41 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
 
     // Unconditional Rust pub test-only helper exports
     const rustExportRe =
-      /\bpub(?:\s*\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?fn\s+(__test\w*|reset_for_test\w*|set_for_test\w*|set_test_\w*|inject_for_test\w*|test_only_\w*)\b/g;
-    while ((m = rustExportRe.exec(prodRustCode)) !== null) {
-      if (hasPrecedingRustCfgTestAttr(prodRustCode, m.index)) continue;
+      /\bpub(?:\s*\([^)]*\))?\s+(?:const\s+)?(?:async\s+)?(?:unsafe\s+)?(?:const\s+)?(?:extern\s+(?:"[^"]*"\s+)?)?fn\s+(__test\w*|reset_for_test\w*|set_for_test\w*|set_test_only\w*|set_test_double\w*|set_test_mock\w*|inject_for_test\w*|test_only_\w*|[a-z_]\w*_for_test)\b/g;
+    while ((m = rustExportRe.exec(scopedRustCode)) !== null) {
+      if (hasPrecedingRustCfgTestAttr(scopedRustCode, m.index)) continue;
       pushFinding(
-        lineOf(m.index),
+        m.index,
+        m.index + m[0].length,
         "leaked-test-only-export",
         `Exported Rust test-only helper "${m[1]}" in production module.`,
       );
     }
   }
+
+  localFindings.sort((a, b) => a.start - b.start);
+  for (const item of localFindings) {
+    findings.push(item.finding);
+  }
 }
 
-function walkTree(dirAbs, rootAbs, out) {
+function walkTree(dirAbs, rootAbs, out, options = {}) {
+  const { skipRootOnlyAtDir = rootAbs, relBaseAbs = rootAbs } = options;
   const entries = readdirSync(dirAbs, { withFileTypes: true }).sort((a, b) =>
     a.name.localeCompare(b.name),
   );
   for (const entry of entries) {
     if (entry.isDirectory()) {
       if (IGNORED_DIRS.has(entry.name)) continue;
-      walkTree(join(dirAbs, entry.name), rootAbs, out);
+      if (skipRootOnlyAtDir !== null && dirAbs === skipRootOnlyAtDir && ROOT_ONLY_IGNORED_DIRS.has(entry.name)) {
+        continue;
+      }
+      walkTree(join(dirAbs, entry.name), rootAbs, out, options);
     } else if (entry.isFile()) {
       const abs = join(dirAbs, entry.name);
       const relPosix = toPosix(relative(rootAbs, abs));
-      out.push({ abs, relPosix });
+      const relToSrc = toPosix(relative(relBaseAbs, abs));
+      out.push({ abs, relPosix, relToSrc });
     }
   }
 }
@@ -2537,6 +4112,16 @@ function formatTextReport(result) {
       lines.push(`  ${loc}${ruleTag} — ${s.reason}`);
     }
   }
+  if (result.underutilizedAllowlistEntries && result.underutilizedAllowlistEntries.length > 0) {
+    lines.push(
+      `WARN: ${result.underutilizedAllowlistEntries.length} underutilized allowlist entry(ies) matched fewer findings than maxCount (tighten maxCount):`,
+    );
+    for (const u of result.underutilizedAllowlistEntries) {
+      const loc = u.line ? `${u.file}:${u.line}` : u.file;
+      const ruleTag = u.rule ? ` [${u.rule}]` : "";
+      lines.push(`  ${loc}${ruleTag} (matched ${u.matchedCount}/${u.maxCount}) — ${u.reason}`);
+    }
+  }
   if (result.unsupportedFiles.length > 0) {
     lines.push(
       `WARN: ${result.unsupportedFiles.length} unsupported source file(s) not scanned (supported: ${result.supportedExtensions.join(", ")}):`,
@@ -2548,26 +4133,32 @@ function formatTextReport(result) {
   return `${lines.join("\n")}\n`;
 }
 
+function failUsage(message) {
+  process.stderr.write(message);
+  process.exitCode = 2;
+}
+
 function main() {
   const parsed = parseArgs(process.argv.slice(2));
   if (parsed.error) {
-    process.stderr.write(`ERROR: ${parsed.error}\nRun with --help for usage.\n`);
-    process.exit(2);
+    failUsage(`ERROR: ${parsed.error}\nRun with --help for usage.\n`);
+    return;
   }
   if (parsed.help) {
+    process.exitCode = 0;
     process.stdout.write(HELP_TEXT);
-    process.exit(0);
+    return;
   }
 
   const rootAbs = resolve(parsed.root);
   try {
     if (!statSync(rootAbs).isDirectory()) {
-      process.stderr.write(`ERROR: --root is not a directory: ${parsed.root}\n`);
-      process.exit(2);
+      failUsage(`ERROR: --root is not a directory: ${parsed.root}\n`);
+      return;
     }
   } catch {
-    process.stderr.write(`ERROR: --root directory does not exist: ${parsed.root}\n`);
-    process.exit(2);
+    failUsage(`ERROR: --root directory does not exist: ${parsed.root}\n`);
+    return;
   }
 
   let allowlist = [];
@@ -2575,47 +4166,55 @@ function main() {
     const absAllow = resolveAgainstRootFirst(parsed.allowlistPath, rootAbs);
     const loaded = loadAllowlist(absAllow);
     if (loaded.error) {
-      process.stderr.write(`ERROR: ${loaded.error}\n`);
-      process.exit(2);
+      failUsage(`ERROR: ${loaded.error}\n`);
+      return;
     }
     allowlist = loaded.entries;
   }
 
-  const rawIncludeGlobs = [];
-  const configuredExcludeEntries = [];
+  const coverageGroups = [];
+  const cliIncludes = [];
+  const cliExcludes = [];
   for (const g of parsed.testGlobs) {
-    if (g.startsWith("!")) {
+    if (isNegatedGlobPrefix(g)) {
       const negated = g.slice(1).trim();
-      if (negated) configuredExcludeEntries.push({ pattern: negated, kind: "glob" });
+      if (negated) cliExcludes.push({ pattern: negated, kind: "glob" });
     } else {
-      rawIncludeGlobs.push(g);
+      cliIncludes.push({ pattern: g, kind: "glob" });
     }
+  }
+  if (cliIncludes.length > 0) {
+    coverageGroups.push({ includes: cliIncludes, excludes: cliExcludes });
   }
 
-  if (parsed.configPath) {
-    const absCfg = resolveAgainstRootFirst(parsed.configPath, rootAbs);
+  for (const cfgPath of parsed.configPaths) {
+    const absCfg = resolveAgainstRootFirst(cfgPath, rootAbs);
     const extracted = extractGlobsFromConfig(absCfg);
     if (extracted.error) {
-      process.stderr.write(`ERROR: ${extracted.error}\n`);
-      process.exit(2);
+      failUsage(`ERROR: ${extracted.error}\n`);
+      return;
     }
-    if (extracted.globs.length === 0) {
-      process.stderr.write(
-        `ERROR: --config "${parsed.configPath}" yielded 0 test globs. Check config syntax or pass --test-globs explicitly.\n`,
+    const totalIncludes = extracted.groups.reduce((sum, grp) => sum + grp.includes.length, 0);
+    if (totalIncludes === 0) {
+      failUsage(
+        `ERROR: --config "${cfgPath}" yielded 0 test globs. Check config syntax or pass --test-globs explicitly.\n`,
       );
-      process.exit(2);
+      return;
     }
-    for (const g of extracted.globs) {
-      if (g.startsWith("!")) {
-        const negated = g.slice(1).trim();
-        if (negated) configuredExcludeEntries.push({ pattern: negated, kind: "glob" });
-      } else {
-        rawIncludeGlobs.push(g);
+    for (const grp of extracted.groups) {
+      if (grp.includes.length > 0) {
+        coverageGroups.push({
+          includes: grp.includes,
+          excludes:
+            cliIncludes.length === 0 && cliExcludes.length > 0
+              ? [...grp.excludes, ...cliExcludes]
+              : grp.excludes,
+        });
       }
     }
-    configuredExcludeEntries.push(...extracted.excludes);
   }
-  const configuredGlobs = rawIncludeGlobs;
+  const configuredGlobs = coverageGroups.flatMap((grp) => grp.includes.map((inc) => inc.pattern));
+  const configuredExcludeEntries = coverageGroups.flatMap((grp) => grp.excludes);
 
   // Collect all files under root for orphan discovery and auto src discovery
   const allRootFiles = [];
@@ -2624,7 +4223,7 @@ function main() {
     hasCargoToml: allRootFiles.some((f) => basename(f.relPosix) === "Cargo.toml"),
   };
 
-  // Collect source files to scan (always exclude test files/dirs and deduplicate paths)
+  // Collect source files to scan (always exclude test files/dirs relative to each src root and deduplicate paths)
   let candidateSourceFiles = [];
   if (parsed.srcDirs.length > 0) {
     const rawCandidates = [];
@@ -2633,26 +4232,33 @@ function main() {
       try {
         const st = statSync(absSrc);
         if (st.isDirectory()) {
-          walkTree(absSrc, rootAbs, rawCandidates);
+          walkTree(absSrc, rootAbs, rawCandidates, {
+            skipRootOnlyAtDir: absSrc === rootAbs ? rootAbs : null,
+            relBaseAbs: absSrc,
+          });
         } else if (st.isFile()) {
-          rawCandidates.push({ abs: absSrc, relPosix: toPosix(relative(rootAbs, absSrc)) });
+          rawCandidates.push({
+            abs: absSrc,
+            relPosix: toPosix(relative(rootAbs, absSrc)),
+            relToSrc: basename(absSrc),
+          });
         }
       } catch {
-        process.stderr.write(`ERROR: --src-dirs entry does not exist: ${relSrc}\n`);
-        process.exit(2);
+        failUsage(`ERROR: --src-dirs entry does not exist: ${relSrc}\n`);
+        return;
       }
     }
     const seenPaths = new Set();
     for (const f of rawCandidates) {
       if (seenPaths.has(f.relPosix)) continue;
-      if (isTestFileName(f.relPosix, testDetectOpts) || isInsideTestDir(f.relPosix)) continue;
+      if (isNonProdFileName(f.relPosix, testDetectOpts) || isInsideTestDir(f.relToSrc)) continue;
       seenPaths.add(f.relPosix);
       candidateSourceFiles.push(f);
     }
     candidateSourceFiles.sort((a, b) => a.relPosix.localeCompare(b.relPosix));
   } else {
     candidateSourceFiles = allRootFiles.filter(
-      (f) => !isTestFileName(f.relPosix, testDetectOpts) && !isInsideTestDir(f.relPosix),
+      (f) => !isNonProdFileName(f.relPosix, testDetectOpts) && !isInsideTestDir(f.relPosix),
     );
   }
 
@@ -2662,9 +4268,14 @@ function main() {
 
   for (const item of candidateSourceFiles) {
     const ext = extname(item.relPosix).toLowerCase();
+    const base = basename(item.relPosix);
     const lang = EXT_TO_LANG.get(ext);
     if (!lang) {
-      if (!NON_CODE_ASSET_EXTENSIONS.has(ext) && !basename(item.relPosix).startsWith(".")) {
+      if (
+        !NON_CODE_ASSET_EXTENSIONS.has(ext) &&
+        !NON_CODE_FILENAMES.has(base.toLowerCase()) &&
+        !base.startsWith(".")
+      ) {
         unsupportedFiles.push({
           file: item.relPosix,
           extension: ext,
@@ -2678,8 +4289,8 @@ function main() {
     try {
       text = readFileSync(item.abs, "utf8");
     } catch (err) {
-      process.stderr.write(`ERROR: Failed to read ${item.relPosix}: ${err.message}\n`);
-      process.exit(2);
+      failUsage(`ERROR: Failed to read ${item.relPosix}: ${err.message}\n`);
+      return;
     }
     scannedSourceFiles.push(item.relPosix);
     scanProdFile(item.relPosix, lang, text, rawFindings, ext);
@@ -2687,41 +4298,58 @@ function main() {
 
   // Orphan test discovery (when --test-globs or --config supplies globs)
   const discoveredTestFiles = allRootFiles
-    .filter((f) => isTestFileName(f.relPosix, testDetectOpts))
+    .filter((f) => isTestFileName(f.relPosix, testDetectOpts) && !isInsideNonDiscoveryDir(f.relPosix))
     .map((f) => f.relPosix)
     .sort();
 
   let orphanCheckSkipped = false;
-  const orphanTestFiles = [];
-  if (configuredGlobs.length > 0) {
-    const includeMatchers = [];
-    for (const g of configuredGlobs) {
-      const compiled = globToRegExp(g);
-      if (compiled.error) {
-        process.stderr.write(`ERROR: ${compiled.error}\n`);
-        process.exit(2);
+  if (coverageGroups.length > 0) {
+    const compiledGroups = [];
+    for (const grp of coverageGroups) {
+      const includeMatchers = [];
+      for (const inc of grp.includes) {
+        const compiled = compileIncludePattern(inc);
+        if (compiled.error) {
+          failUsage(`ERROR: ${compiled.error}\n`);
+          return;
+        }
+        includeMatchers.push(compiled.matcher);
       }
-      includeMatchers.push(compiled.regex);
-    }
-    const excludeMatchers = [];
-    for (const entry of configuredExcludeEntries) {
-      const compiled = compileExcludePattern(entry);
-      if (compiled.error) {
-        process.stderr.write(`ERROR: ${compiled.error}\n`);
-        process.exit(2);
+      const excludeMatchers = [];
+      for (const exc of grp.excludes) {
+        const compiled = compileExcludePattern(exc);
+        if (compiled.error) {
+          failUsage(`ERROR: ${compiled.error}\n`);
+          return;
+        }
+        excludeMatchers.push(compiled.matcher);
       }
-      excludeMatchers.push(compiled.matcher);
+      compiledGroups.push({
+        includeMatchers,
+        excludeMatchers,
+        excludePatterns: grp.excludes.map((e) => e.pattern),
+      });
     }
 
     for (const tf of discoveredTestFiles) {
-      const included = includeMatchers.some((re) => re.test(tf));
-      const excluded = excludeMatchers.some((fn) => fn(tf));
-      if (!included || excluded) {
-        orphanTestFiles.push(tf);
-        const message =
-          included && excluded
-            ? `Test file "${tf}" matches include globs but is excluded by configured exclude/ignore patterns (${configuredExcludeEntries.map((e) => e.pattern).join(", ")}).`
-            : `Test file "${tf}" on disk does not match any configured test glob (${configuredGlobs.join(", ")}).`;
+      let includedByAny = false;
+      let coveredByAny = false;
+      const blockingExcludes = [];
+      for (const grp of compiledGroups) {
+        const inc = grp.includeMatchers.some((fn) => fn(tf));
+        if (!inc) continue;
+        includedByAny = true;
+        const exc = grp.excludeMatchers.some((fn) => fn(tf));
+        if (!exc) {
+          coveredByAny = true;
+          break;
+        }
+        blockingExcludes.push(...grp.excludePatterns);
+      }
+      if (!coveredByAny) {
+        const message = includedByAny
+          ? `Test file "${tf}" matches include globs but is excluded by configured exclude/ignore patterns (${blockingExcludes.join(", ")}).`
+          : `Test file "${tf}" on disk does not match any configured test glob (${configuredGlobs.join(", ")}).`;
         rawFindings.push({
           file: tf,
           line: 1,
@@ -2753,9 +4381,25 @@ function main() {
     }
   }
 
+  const orphanTestFiles = findings
+    .filter((f) => f.rule === "orphan-test-file")
+    .map((f) => f.file)
+    .sort();
+
   const staleAllowlistEntries = allowlist
     .filter((e) => e.matchedCount === 0)
     .map(({ file, rule, line, maxCount, reason }) => ({ file, rule, line, maxCount, reason }));
+
+  const underutilizedAllowlistEntries = allowlist
+    .filter((e) => e.maxCount !== null && e.matchedCount > 0 && e.matchedCount < e.maxCount)
+    .map(({ file, rule, line, maxCount, matchedCount, reason }) => ({
+      file,
+      rule,
+      line,
+      maxCount,
+      matchedCount,
+      reason,
+    }));
 
   findings.sort((a, b) => a.file.localeCompare(b.file) || a.line - b.line || a.rule.localeCompare(b.rule));
 
@@ -2770,6 +4414,11 @@ function main() {
   if (staleAllowlistEntries.length > 0) {
     process.stderr.write(
       `WARN: ${staleAllowlistEntries.length} stale allowlist entry(ies) matched 0 findings.\n`,
+    );
+  }
+  if (underutilizedAllowlistEntries.length > 0) {
+    process.stderr.write(
+      `WARN: ${underutilizedAllowlistEntries.length} underutilized allowlist entry(ies) matched fewer findings than maxCount.\n`,
     );
   }
 
@@ -2787,6 +4436,7 @@ function main() {
     findings,
     allowlistedFindings,
     staleAllowlistEntries,
+    underutilizedAllowlistEntries,
     summary: {
       scannedSourceCount: scannedSourceFiles.length,
       discoveredTestCount: discoveredTestFiles.length,
@@ -2797,16 +4447,16 @@ function main() {
       advisoryCount,
       allowlistedCount: allowlistedFindings.length,
       staleAllowlistCount: staleAllowlistEntries.length,
+      underutilizedAllowlistCount: underutilizedAllowlistEntries.length,
     },
   };
 
-  if (parsed.format === "json") {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  } else {
-    process.stdout.write(formatTextReport(result));
-  }
-
-  process.exit(blockingCount > 0 ? 1 : 0);
+  const output =
+    parsed.format === "json"
+      ? `${JSON.stringify(result, null, 2)}\n`
+      : formatTextReport(result);
+  process.exitCode = blockingCount > 0 ? 1 : 0;
+  process.stdout.write(output);
 }
 
 main();

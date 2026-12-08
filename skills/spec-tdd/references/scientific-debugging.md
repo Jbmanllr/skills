@@ -7,7 +7,10 @@ When the `diagnosing-bugs` skill is installed, load it first for deep root-cause
 Every failing observation tests a bundle: `(H ∧ A ∧ M) => P`, where `H` is the suspected defect hypothesis, `A` are auxiliary environment/data assumptions, and `M` is the measurement/test harness. A failing prediction can falsify `A` or `M` instead of `H` — never jump straight to leaf-patching production code on the first plausible guess.
 
 1. **Establish a deterministic RED loop first:** Run the exact failing command and capture raw stdout, stderr, and exit code before forming a theory.
-2. **Prove pre-existing vs. introduced (`merge-base` & `git bisect run`):** Never dismiss a failure as "pre-existing" from memory. Reproduce the exact command on `merge-base` (or clean baseline commit). When bisecting a regression with `git bisect run`, verify **monotonicity** first (clean good base, failing bad head, non-flaky predicate), return exit **`125`** to skip unbuildable or untriable commits, and ensure the script never emits exit **`> 127`** (which aborts `git bisect run` immediately).
+2. **Prove pre-existing vs. introduced (`merge-base` & `git bisect run`):** Never dismiss a failure as "pre-existing" from memory. Reproduce the exact command on `merge-base` (or clean baseline commit). When bisecting a regression with `git bisect run`:
+   - Verify **monotonicity** first (clean good base, failing bad head, non-flaky predicate) and pass **`--first-parent`** on merge-heavy histories so non-green intermediate topic commits do not poison the search.
+   - Return exit **`125`** to skip unbuildable or untriable commits — and explicitly **map exit `126` (not executable) and `127` (command not found) -> `125`** (otherwise `git bisect run` treats `126`/`127` as normal `bad` commits and pinpoints the wrong commit).
+   - Guard unexpected **`exit > 127`** codes (which abort `git bisect run` immediately); reserve **`exit 255`** intentionally only for fatal harness/environment faults that must halt bisection.
 3. **List at least two rival hypotheses (`H1`, `H2`, ...):** Competing-hypothesis framing prevents confirmation bias and leaf-patching (patching symptoms at one call site while the shared root cause remains broken).
 
 ## 2. Hypothesis -> Falsifier Loop
@@ -18,7 +21,9 @@ For each active hypothesis `H_i`, state **before running any experiment**:
 - **Falsifier (`not P`):** What observation immediately refutes `H_i` and eliminates it from contention.
 - **Cheapest discriminating probe:** Choose the smallest read-only inspection, targeted log/assertion, or isolated replay that separates `H1` from `H2` in one step.
 
-Stop guessing when a probe refutes `H_i`: record the refuting evidence, prune `H_i`, and refine the remaining hypotheses. Keep temporary diagnostic probes cleanly tagged (or outside committed files) and remove them before finalizing the fix.
+- **Positive control on the measurement path (`M`) before eliminating `H_i`:** Per Duhem–Quine (`(H ∧ A ∧ M) => P`), a silent or miswired probe (`M` broken) produces a false `not P` and eliminates the true root cause. Before pruning `H_i` on a negative observation, verify the measurement path with a **positive control** (confirming the logger, breakpoint, assertion, or metric actually fires on a known-triggered case or deliberate perturbation).
+
+Stop guessing when a verified probe refutes `H_i`: record the refuting evidence, prune `H_i`, and refine the remaining hypotheses. Keep temporary diagnostic probes cleanly tagged (or outside committed files) and remove them before finalizing the fix.
 
 ## 3. Delta Debugging (`ddmin` / `HDD*`) to Minimal Reproducer
 
@@ -34,7 +39,7 @@ Before assuming a failure is random or adding sleeps/retries:
 
 - **Bidirectional isolated vs. suite-order check:**
   - **Passes alone / fails in-suite:** Hunt for leaked global state, shared DB rows, uncleared module singletons, or unawaited timers left behind by an earlier test.
-  - **Fails alone / passes in-suite:** Hunt for hidden dependence on initialization, seeded fixtures, environment variables, or caches populated as a side effect of an earlier test (make the test self-contained).
+  - **Fails alone / passes in-suite:** Distinguish **missing fixture/init state** (hidden dependence on state, env vars, or caches seeded by an earlier test — make the test self-contained) from a **cold-start JIT / connection-pool warmup flake** (failing alone only on a cold first run under a tight timeout or latency check while passing once warmed up in-suite — replace wall-clock thresholds with deterministic assertions or counted-work budgets).
 - **Contention replay:** Run the minimal reproducer under deterministic scheduling or parallel worker load (`N` repeated runs) to expose races. For quarantine policy, retry caps (`retries = 0`), and host admission, load `harness-gating`'s `references/flakiness-and-ratchets.md` if installed (otherwise never mask a flake with unconditional retries or fixed `sleep` calls).
 
 ## 5. Promote Reproducer to Permanent RED Test & Post-Fix Falsification

@@ -8,7 +8,7 @@
  * Zero dependencies. Node.js >= 22. Non-interactive. No network access.
  */
 
-import { readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { extname, join, resolve } from "node:path";
 
 const SUPPORTED_EXTENSIONS = Object.freeze([
@@ -70,7 +70,7 @@ Supported extensions:
 Checks:
   zero-assertion-test          [error]    Test block executes without any explicit assertion (TOGA prefix trap)
   weak-negative-http-status    [error]    Weak negative status check on status-bearing expression (e.g. expect(res.status).not.toBe(200))
-  broad-wildcard-matcher       [error]    Overly broad wildcard matcher (expect.anything(), toBeDefined(), mock.ANY, /.* /)
+  broad-wildcard-matcher       [error]    Overly broad wildcard matcher (expect.anything(), toBeDefined(), mock.ANY, mock.Anything, matches!(..., _), /.*/)
   empty-catch-in-test          [error]    Empty catch/except/error block swallowing errors inside a test
   tautological-assertion       [error]    Identical-side assertion (JS/TS, Python, Go, Rust) or clean single-binding same-call alias (JS/TS)
   unmeasured-pbt-precondition  [advisory] Lexical heuristic for PBT assume()/fc.pre()/prop_assume!() without discard
@@ -159,6 +159,22 @@ function parseArgs(argv) {
 
 function collectInputFiles(rawPaths) {
   const expanded = [];
+  const seenFiles = new Set();
+  const visitedDirs = new Set();
+
+  const addFile = (display, abs) => {
+    let real;
+    try {
+      real = realpathSync(abs);
+    } catch (err) {
+      return `Input path does not exist or is unreadable: ${display} (${err.code || err.message})`;
+    }
+    if (seenFiles.has(real)) return null;
+    seenFiles.add(real);
+    expanded.push({ display, abs });
+    return null;
+  };
+
   for (const raw of rawPaths) {
     const abs = resolve(raw);
     let st;
@@ -168,27 +184,79 @@ function collectInputFiles(rawPaths) {
       return { error: `Input path does not exist or is unreadable: ${raw}`, files: [] };
     }
     if (st.isFile()) {
-      expanded.push({ display: raw, abs });
+      const addErr = addFile(raw, abs);
+      if (addErr) return { error: addErr, files: [] };
     } else if (st.isDirectory()) {
+      let rootReal;
+      try {
+        rootReal = realpathSync(abs);
+      } catch (err) {
+        return { error: `Input path does not exist or is unreadable: ${raw} (${err.code || err.message})`, files: [] };
+      }
+      if (visitedDirs.has(rootReal)) continue;
+      visitedDirs.add(rootReal);
       const stack = [{ dirAbs: abs, dirDisplay: raw }];
       while (stack.length > 0) {
         const curr = stack.pop();
-        const entries = readdirSync(curr.dirAbs, { withFileTypes: true }).sort((a, b) =>
-          a.name.localeCompare(b.name),
-        );
+        let entries;
+        try {
+          entries = readdirSync(curr.dirAbs, { withFileTypes: true }).sort((a, b) =>
+            a.name.localeCompare(b.name),
+          );
+        } catch (err) {
+          return {
+            error: `Failed to read directory ${curr.dirDisplay}: ${err.message}`,
+            files: [],
+          };
+        }
+        const pendingDirs = [];
         for (const entry of entries) {
-          if (entry.isDirectory()) {
+          const entryAbs = join(curr.dirAbs, entry.name);
+          const entryDisplay = join(curr.dirDisplay, entry.name);
+          if (entry.isSymbolicLink()) {
+            let targetStat;
+            let targetReal;
+            try {
+              targetStat = statSync(entryAbs);
+              targetReal = realpathSync(entryAbs);
+            } catch (err) {
+              return {
+                error: `Broken or unreadable symlink ${entryDisplay}: ${err.code || err.message}`,
+                files: [],
+              };
+            }
+            if (targetStat.isDirectory()) {
+              if (IGNORED_DIRS.has(entry.name)) continue;
+              if (visitedDirs.has(targetReal)) continue;
+              visitedDirs.add(targetReal);
+              pendingDirs.push({ dirAbs: entryAbs, dirDisplay: entryDisplay });
+            } else if (targetStat.isFile()) {
+              if (!seenFiles.has(targetReal)) {
+                seenFiles.add(targetReal);
+                expanded.push({ display: entryDisplay, abs: entryAbs });
+              }
+            }
+          } else if (entry.isDirectory()) {
             if (IGNORED_DIRS.has(entry.name)) continue;
-            stack.push({
-              dirAbs: join(curr.dirAbs, entry.name),
-              dirDisplay: join(curr.dirDisplay, entry.name),
-            });
+            let dirReal;
+            try {
+              dirReal = realpathSync(entryAbs);
+            } catch (err) {
+              return {
+                error: `Failed to resolve directory ${entryDisplay}: ${err.message}`,
+                files: [],
+              };
+            }
+            if (visitedDirs.has(dirReal)) continue;
+            visitedDirs.add(dirReal);
+            pendingDirs.push({ dirAbs: entryAbs, dirDisplay: entryDisplay });
           } else if (entry.isFile()) {
-            expanded.push({
-              display: join(curr.dirDisplay, entry.name),
-              abs: join(curr.dirAbs, entry.name),
-            });
+            const addErr = addFile(entryDisplay, entryAbs);
+            if (addErr) return { error: addErr, files: [] };
           }
+        }
+        for (let idx = pendingDirs.length - 1; idx >= 0; idx -= 1) {
+          stack.push(pendingDirs[idx]);
         }
       }
     } else {
@@ -242,15 +310,177 @@ function canStartJsRegex(prevNonSpace, prevIdent) {
   if (prevNonSpace === "<") return false;
   if (prevNonSpace === "=>") return true;
   if (prevIdent && JS_REGEX_PRECEDING_KEYWORDS.has(prevIdent)) return true;
-  if ("(,=:[!&|?{};+-*%^~".includes(prevNonSpace)) return true;
+  if (prevNonSpace.length === 1 && "(,=:[!&|?{};+-*%^~/".includes(prevNonSpace)) return true;
   return false;
 }
 
-function classifySource(rawSource, lang) {
-  const source = rawSource.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
+function canStartJsxTag(prevNonSpace, prevIdent) {
+  if (!prevNonSpace) return true;
+  if (prevNonSpace === "=>") return true;
+  if (prevIdent && JS_REGEX_PRECEDING_KEYWORDS.has(prevIdent)) return true;
+  if (prevNonSpace.length === 1 && "(,=:[!&|?{};".includes(prevNonSpace)) return true;
+  return false;
+}
+
+function findMatchingAngle(text, openIdx) {
+  let depth = 0;
+  for (let i = openIdx; i < text.length; i += 1) {
+    const ch = text[i];
+    if ((ch === "-" || ch === "=") && text[i + 1] === ">") {
+      i += 1;
+      continue;
+    }
+    if (ch === "<") depth += 1;
+    else if (ch === ">") {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+  }
+  return -1;
+}
+
+function isJsxOpeningTagStart(source, idx) {
+  const len = source.length;
+  if (source[idx] !== "<") return false;
+  if (source[idx + 1] === ">") return true;
+  if (!/[A-Za-z_$]/.test(source[idx + 1] ?? "")) return false;
+  let j = idx + 1;
+  while (j < len && /[\w$.:-]/.test(source[j])) j += 1;
+  if (source[j] === "<") {
+    const closeAngle = findMatchingAngle(source, j);
+    if (closeAngle === -1) return false;
+    j = closeAngle + 1;
+  }
+  if (source[j] === ">") return true;
+  if (source[j] === "/" && source[j + 1] === ">") return true;
+  if (!/\s/.test(source[j] ?? "")) return false;
+
+  let k = j;
+  while (k < len && /\s/.test(source[k])) k += 1;
+  if (source.startsWith("extends", k) && /[\s{[(]/.test(source[k + 7] ?? "")) return false;
+  if (source[k] === "=" || source[k] === ",") return false;
+
+  let steps = 0;
+  while (k < len && steps < 4096) {
+    steps += 1;
+    const ch = source[k];
+    if (ch === ">") return true;
+    if (ch === "/" && source[k + 1] === ">") return true;
+    if (/\s/.test(ch)) {
+      k += 1;
+      continue;
+    }
+    if (ch === "/" && source[k + 1] === "/") {
+      while (k < len && source[k] !== "\n") k += 1;
+      continue;
+    }
+    if (ch === "/" && source[k + 1] === "*") {
+      k += 2;
+      while (k < len && !(source[k] === "*" && source[k + 1] === "/")) k += 1;
+      if (k < len) k += 2;
+      continue;
+    }
+    if (ch === "{") {
+      let d = 1;
+      const tplDepths = [];
+      k += 1;
+      while (k < len && d > 0) {
+        const c = source[k];
+        if (c === "'" || c === '"') {
+          const q = c;
+          k += 1;
+          while (k < len && source[k] !== q && source[k] !== "\n") {
+            if (source[k] === "\\") k += 2;
+            else k += 1;
+          }
+          if (k < len && source[k] === q) k += 1;
+          continue;
+        }
+        if (c === "`") {
+          k += 1;
+          while (k < len && source[k] !== "`") {
+            if (source[k] === "\\") k += 2;
+            else if (source[k] === "$" && source[k + 1] === "{") {
+              tplDepths.push(d);
+              d += 1;
+              k += 2;
+              break;
+            } else k += 1;
+          }
+          if (k < len && source[k] === "`") k += 1;
+          continue;
+        }
+        if (c === "/" && source[k + 1] === "/") {
+          while (k < len && source[k] !== "\n") k += 1;
+          continue;
+        }
+        if (c === "/" && source[k + 1] === "*") {
+          k += 2;
+          while (k < len && !(source[k] === "*" && source[k + 1] === "/")) k += 1;
+          if (k < len) k += 2;
+          continue;
+        }
+        if (c === "{") {
+          d += 1;
+          k += 1;
+          continue;
+        }
+        if (c === "}") {
+          d -= 1;
+          k += 1;
+          if (tplDepths.length > 0 && tplDepths[tplDepths.length - 1] === d) {
+            tplDepths.pop();
+            while (k < len && source[k] !== "`") {
+              if (source[k] === "\\") k += 2;
+              else if (source[k] === "$" && source[k + 1] === "{") {
+                tplDepths.push(d);
+                d += 1;
+                k += 2;
+                break;
+              } else k += 1;
+            }
+            if (k < len && source[k] === "`") k += 1;
+          }
+          continue;
+        }
+        k += 1;
+      }
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      while (k < len && /[\w$:-]/.test(source[k])) k += 1;
+      while (k < len && /\s/.test(source[k])) k += 1;
+      if (source[k] === "=") {
+        k += 1;
+        while (k < len && /\s/.test(source[k])) k += 1;
+        if (source[k] === '"' || source[k] === "'") {
+          const q = source[k];
+          k += 1;
+          while (k < len && source[k] !== q) {
+            if (source[k] === "\\") k += 2;
+            else k += 1;
+          }
+          if (k < len) k += 1;
+          continue;
+        }
+        if (source[k] === "{") continue;
+        return false;
+      }
+      continue;
+    }
+    return false;
+  }
+  return false;
+}
+
+function classifySource(rawSource, lang, options = {}) {
+  const isJsx = Boolean(options.isJsx);
+  const withoutBom = rawSource.startsWith("\uFEFF") ? rawSource.slice(1) : rawSource;
+  const source = withoutBom.replace(/\r\n/g, "\n").replace(/\r/g, "\n");
   const len = source.length;
   const codeChars = new Array(len);
   const noCommentChars = new Array(len);
+  const pyMultilineNewlines = [];
 
   for (let i = 0; i < len; i += 1) {
     codeChars[i] = source[i];
@@ -273,12 +503,142 @@ function classifySource(rawSource, lang) {
     let i = 0;
     let prevNonSpace = "";
     let prevIdent = "";
-    const templateBraceStack = [];
+    const modeStack = [];
     const parenStack = [];
+
+    const scanTemplateText = () => {
+      while (i < len && source[i] !== "`") {
+        if (source[i] === "\\" && i + 1 < len) {
+          blankString(i);
+          blankString(i + 1);
+          i += 2;
+          continue;
+        }
+        if (source[i] === "$" && source[i + 1] === "{") {
+          modeStack.push({ kind: "tpl-expr", braceDepth: 0 });
+          i += 2;
+          prevNonSpace = "{";
+          prevIdent = "";
+          return;
+        }
+        blankString(i);
+        i += 1;
+      }
+      if (i < len && source[i] === "`") {
+        i += 1;
+        prevNonSpace = "`";
+        prevIdent = "";
+      }
+    };
+
+    const enterJsxOpenTag = () => {
+      if (source[i + 1] === ">") {
+        i += 2;
+        modeStack.push({ kind: "jsx-elem" });
+        return;
+      }
+      i += 1; // skip '<'
+      while (i < len && /[\w$.:-]/.test(source[i])) i += 1;
+      if (source[i] === "<") {
+        const closeAngle = findMatchingAngle(source, i);
+        if (closeAngle !== -1) i = closeAngle + 1;
+      }
+      modeStack.push({ kind: "jsx-tag" });
+    };
 
     while (i < len) {
       const ch = source[i];
       const next = source[i + 1];
+      const topMode = modeStack.length > 0 ? modeStack[modeStack.length - 1] : null;
+
+      if (topMode && topMode.kind === "jsx-tag") {
+        if (ch === "/" && next === "/") {
+          while (i < len && source[i] !== "\n") {
+            blankComment(i);
+            i += 1;
+          }
+          continue;
+        }
+        if (ch === "/" && next === "*") {
+          blankComment(i);
+          blankComment(i + 1);
+          i += 2;
+          while (i < len && !(source[i] === "*" && source[i + 1] === "/")) {
+            blankComment(i);
+            i += 1;
+          }
+          if (i < len) {
+            blankComment(i);
+            blankComment(i + 1);
+            i += 2;
+          }
+          continue;
+        }
+        if (ch === "'" || ch === '"') {
+          const quote = ch;
+          i += 1;
+          while (i < len && source[i] !== quote) {
+            if (source[i] === "\\" && i + 1 < len) {
+              blankString(i);
+              blankString(i + 1);
+              i += 2;
+              continue;
+            }
+            blankString(i);
+            i += 1;
+          }
+          if (i < len && source[i] === quote) i += 1;
+          continue;
+        }
+        if (ch === "{") {
+          modeStack.push({ kind: "jsx-expr", braceDepth: 0 });
+          prevNonSpace = "{";
+          prevIdent = "";
+          i += 1;
+          continue;
+        }
+        if (ch === "/" && next === ">") {
+          i += 2;
+          modeStack.pop();
+          prevNonSpace = ">";
+          prevIdent = "";
+          continue;
+        }
+        if (ch === ">") {
+          i += 1;
+          topMode.kind = "jsx-elem";
+          continue;
+        }
+        i += 1;
+        continue;
+      }
+
+      if (topMode && topMode.kind === "jsx-elem") {
+        if (ch === "<" && next === "/") {
+          const jsxClose = /^<\/(?:[A-Za-z_$][\w$.:-]*\s*)?>/.exec(source.slice(i, i + 128));
+          if (jsxClose) {
+            i += jsxClose[0].length;
+            modeStack.pop();
+            prevNonSpace = ">";
+            prevIdent = "";
+            continue;
+          }
+        }
+        if (ch === "<" && isJsxOpeningTagStart(source, i)) {
+          enterJsxOpenTag();
+          continue;
+        }
+        if (ch === "{") {
+          modeStack.push({ kind: "jsx-expr", braceDepth: 0 });
+          prevNonSpace = "{";
+          prevIdent = "";
+          i += 1;
+          continue;
+        }
+        blankString(i);
+        i += 1;
+        continue;
+      }
 
       if (ch === "/" && next === "/") {
         while (i < len && source[i] !== "\n") {
@@ -302,6 +662,11 @@ function classifySource(rawSource, lang) {
         }
         continue;
       }
+      // Match JSX opening tags/fragments in .jsx/.tsx at expression-start positions
+      if (isJsx && ch === "<" && canStartJsxTag(prevNonSpace, prevIdent) && isJsxOpeningTagStart(source, i)) {
+        enterJsxOpenTag();
+        continue;
+      }
       // Match JSX closing tags (</Button>, </Foo.Bar>, </>) before regex scanning
       if (ch === "<" && next === "/") {
         const jsxClose = /^<\/(?:[A-Za-z_$][\w$.:-]*\s*)?>/.exec(source.slice(i, i + 128));
@@ -316,6 +681,13 @@ function classifySource(rawSource, lang) {
       if (ch === "=" && next === ">") {
         i += 2;
         prevNonSpace = "=>";
+        prevIdent = "";
+        continue;
+      }
+      // Track two-character `++`/`--` tokens so postfix `n++ / 2` never starts a regex literal
+      if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+        i += 2;
+        prevNonSpace = ch + next;
         prevIdent = "";
         continue;
       }
@@ -340,67 +712,29 @@ function classifySource(rawSource, lang) {
       }
       if (ch === "`") {
         i += 1;
-        while (i < len && source[i] !== "`") {
-          if (source[i] === "\\" && i + 1 < len) {
-            blankString(i);
-            blankString(i + 1);
-            i += 2;
-            continue;
-          }
-          if (source[i] === "$" && source[i + 1] === "{") {
-            templateBraceStack.push(0);
-            i += 2;
-            prevNonSpace = "{";
-            prevIdent = "";
-            break;
-          }
-          blankString(i);
-          i += 1;
-        }
-        if (i < len && source[i] === "`") {
-          i += 1;
-          prevNonSpace = "`";
-          prevIdent = "";
-        }
+        scanTemplateText();
         continue;
       }
-      if (ch === "{" && templateBraceStack.length > 0) {
-        templateBraceStack[templateBraceStack.length - 1] += 1;
+      if (ch === "{" && topMode && (topMode.kind === "tpl-expr" || topMode.kind === "jsx-expr")) {
+        topMode.braceDepth += 1;
         prevNonSpace = "{";
         prevIdent = "";
         i += 1;
         continue;
       }
-      if (ch === "}" && templateBraceStack.length > 0) {
-        const depth = templateBraceStack[templateBraceStack.length - 1];
-        if (depth === 0) {
-          templateBraceStack.pop();
+      if (ch === "}" && topMode && (topMode.kind === "tpl-expr" || topMode.kind === "jsx-expr")) {
+        if (topMode.braceDepth === 0) {
+          const popped = modeStack.pop();
           i += 1;
-          while (i < len && source[i] !== "`") {
-            if (source[i] === "\\" && i + 1 < len) {
-              blankString(i);
-              blankString(i + 1);
-              i += 2;
-              continue;
-            }
-            if (source[i] === "$" && source[i + 1] === "{") {
-              templateBraceStack.push(0);
-              i += 2;
-              prevNonSpace = "{";
-              prevIdent = "";
-              break;
-            }
-            blankString(i);
-            i += 1;
-          }
-          if (i < len && source[i] === "`") {
-            i += 1;
-            prevNonSpace = "`";
+          if (popped.kind === "tpl-expr") {
+            scanTemplateText();
+          } else {
+            prevNonSpace = "}";
             prevIdent = "";
           }
           continue;
         }
-        templateBraceStack[templateBraceStack.length - 1] = depth - 1;
+        topMode.braceDepth -= 1;
         prevNonSpace = "}";
         prevIdent = "";
         i += 1;
@@ -444,7 +778,7 @@ function classifySource(rawSource, lang) {
           for (let k = i + 1; k < j; k += 1) blankString(k);
           i = j + 1;
           while (i < len && /[a-zA-Z]/.test(source[i])) i += 1;
-          prevNonSpace = "/";
+          prevNonSpace = "regex";
           prevIdent = "";
           continue;
         }
@@ -473,6 +807,95 @@ function classifySource(rawSource, lang) {
     }
   } else if (lang === "py") {
     let i = 0;
+    const fstringStack = [];
+
+    const scanPythonFStringBody = (quote, triple) => {
+      while (i < len) {
+        if (triple) {
+          if (source[i] === quote && source[i + 1] === quote && source[i + 2] === quote) {
+            i += 3;
+            return;
+          }
+        } else {
+          if (source[i] === quote) {
+            i += 1;
+            return;
+          }
+          if (source[i] === "\n") return;
+        }
+        if (source[i] === "\\" && i + 1 < len) {
+          if (source[i + 1] === "\n") pyMultilineNewlines.push(i + 1);
+          blankString(i);
+          blankString(i + 1);
+          i += 2;
+          continue;
+        }
+        if (source[i] === "{") {
+          if (source[i + 1] === "{") {
+            blankString(i);
+            blankString(i + 1);
+            i += 2;
+            continue;
+          }
+          fstringStack.push({
+            quote,
+            triple,
+            isFormatNested: false,
+            parenDepth: 0,
+            bracketDepth: 0,
+            braceDepth: 0,
+          });
+          i += 1;
+          return;
+        }
+        if (source[i] === "}" && source[i + 1] === "}") {
+          blankString(i);
+          blankString(i + 1);
+          i += 2;
+          continue;
+        }
+        if (source[i] === "\n") pyMultilineNewlines.push(i);
+        blankString(i);
+        i += 1;
+      }
+    };
+
+    const scanPythonFormatSpec = (frame) => {
+      while (i < len) {
+        if (source[i] === "}") {
+          i += 1;
+          scanPythonFStringBody(frame.quote, frame.triple);
+          return;
+        }
+        if (source[i] === "{") {
+          fstringStack.push(frame);
+          fstringStack.push({
+            quote: frame.quote,
+            triple: frame.triple,
+            isFormatNested: true,
+            parenDepth: 0,
+            bracketDepth: 0,
+            braceDepth: 0,
+          });
+          i += 1;
+          return;
+        }
+        if (source[i] === "\\" && i + 1 < len) {
+          if (source[i + 1] === "\n") pyMultilineNewlines.push(i + 1);
+          blankString(i);
+          blankString(i + 1);
+          i += 2;
+          continue;
+        }
+        if (source[i] === "\n") {
+          if (!frame.triple) return;
+          pyMultilineNewlines.push(i);
+        }
+        blankString(i);
+        i += 1;
+      }
+    };
+
     while (i < len) {
       const ch = source[i];
       if (ch === "#") {
@@ -482,6 +905,101 @@ function classifySource(rawSource, lang) {
         }
         continue;
       }
+      if (ch === "\n") {
+        if (fstringStack.length > 0) pyMultilineNewlines.push(i);
+        i += 1;
+        continue;
+      }
+
+      // Detect Python f-string prefix (`f`, `rf`, `fr`, case-insensitive) before quote
+      if (
+        (ch === "f" || ch === "F" || ch === "r" || ch === "R") &&
+        (i === 0 || !/\w/.test(source[i - 1]))
+      ) {
+        let qIdx = -1;
+        if (ch === "f" || ch === "F") {
+          if (source[i + 1] === "'" || source[i + 1] === '"') {
+            qIdx = i + 1;
+          } else if (
+            (source[i + 1] === "r" || source[i + 1] === "R") &&
+            (source[i + 2] === "'" || source[i + 2] === '"')
+          ) {
+            qIdx = i + 2;
+          }
+        } else if (
+          (source[i + 1] === "f" || source[i + 1] === "F") &&
+          (source[i + 2] === "'" || source[i + 2] === '"')
+        ) {
+          qIdx = i + 2;
+        }
+        if (qIdx !== -1) {
+          const q = source[qIdx];
+          const triple = source[qIdx + 1] === q && source[qIdx + 2] === q;
+          i = qIdx + (triple ? 3 : 1);
+          scanPythonFStringBody(q, triple);
+          continue;
+        }
+      }
+
+      if (fstringStack.length > 0) {
+        const top = fstringStack[fstringStack.length - 1];
+        if (ch === "(") {
+          top.parenDepth += 1;
+          i += 1;
+          continue;
+        }
+        if (ch === ")") {
+          top.parenDepth = Math.max(0, top.parenDepth - 1);
+          i += 1;
+          continue;
+        }
+        if (ch === "[") {
+          top.bracketDepth += 1;
+          i += 1;
+          continue;
+        }
+        if (ch === "]") {
+          top.bracketDepth = Math.max(0, top.bracketDepth - 1);
+          i += 1;
+          continue;
+        }
+        if (ch === "{") {
+          top.braceDepth += 1;
+          i += 1;
+          continue;
+        }
+        if (
+          ch === ":" &&
+          !top.isFormatNested &&
+          top.parenDepth === 0 &&
+          top.bracketDepth === 0 &&
+          top.braceDepth === 0 &&
+          source[i + 1] !== "="
+        ) {
+          const frame = fstringStack.pop();
+          blankString(i);
+          i += 1;
+          scanPythonFormatSpec(frame);
+          continue;
+        }
+        if (ch === "}") {
+          if (top.braceDepth > 0) {
+            top.braceDepth -= 1;
+            i += 1;
+            continue;
+          }
+          const frame = fstringStack.pop();
+          i += 1;
+          if (frame.isFormatNested) {
+            const parentFrame = fstringStack.pop();
+            if (parentFrame) scanPythonFormatSpec(parentFrame);
+          } else {
+            scanPythonFStringBody(frame.quote, frame.triple);
+          }
+          continue;
+        }
+      }
+
       if (
         (ch === "'" || ch === '"') &&
         source[i + 1] === ch &&
@@ -491,11 +1009,13 @@ function classifySource(rawSource, lang) {
         i += 3;
         while (i < len && !(source[i] === q && source[i + 1] === q && source[i + 2] === q)) {
           if (source[i] === "\\" && i + 1 < len) {
+            if (source[i + 1] === "\n") pyMultilineNewlines.push(i + 1);
             blankString(i);
             blankString(i + 1);
             i += 2;
             continue;
           }
+          if (source[i] === "\n") pyMultilineNewlines.push(i);
           blankString(i);
           i += 1;
         }
@@ -669,11 +1189,18 @@ function classifySource(rawSource, lang) {
     }
   }
 
+  const lineOf = buildLineIndex(source);
+  const pyMultilineLines = new Set();
+  for (const nlOffset of pyMultilineNewlines) {
+    pyMultilineLines.add(lineOf(nlOffset));
+  }
+
   return {
     source,
     codeMask: codeChars.join(""),
     noComments: noCommentChars.join(""),
-    lineOf: buildLineIndex(source),
+    lineOf,
+    pyMultilineLines,
   };
 }
 
@@ -723,13 +1250,41 @@ function splitTopLevelArgs(codeMask, noComments, startIdx, endIdx) {
   return args;
 }
 
-function normalizeExpr(rawNoComments) {
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function matchRustCharLiteralLen(text, idx) {
+  const len = text.length;
+  if (text[idx] !== "'") return 0;
+  if (text[idx + 1] === "\\") {
+    const escMatch = /^\\(?:['"\\nrt0]|x[0-9a-fA-F]{2}|u\{[0-9a-fA-F_]+\})'/.exec(
+      text.slice(idx + 1, idx + 20),
+    );
+    if (escMatch) return 1 + escMatch[0].length;
+    return 0;
+  }
+  if (idx + 1 < len && text[idx + 1] !== "\n" && text[idx + 1] !== "'") {
+    const cp = text.codePointAt(idx + 1);
+    const charLen = cp !== undefined && cp > 0xffff ? 2 : 1;
+    if (idx + 1 + charLen < len && text[idx + 1 + charLen] === "'") {
+      return 2 + charLen;
+    }
+  }
+  return 0;
+}
+
+function normalizeExpr(rawNoComments, lang = "js") {
   let out = "";
   let quote = null;
   let pendingSpace = false;
+  let prevNonSpace = "";
+  let prevIdent = "";
+  const parenStack = [];
 
   for (let i = 0; i < rawNoComments.length; i += 1) {
     const ch = rawNoComments[i];
+    const next = rawNoComments[i + 1];
     if (quote !== null) {
       out += ch;
       if (ch === "\\" && i + 1 < rawNoComments.length) {
@@ -737,10 +1292,32 @@ function normalizeExpr(rawNoComments) {
         i += 1;
       } else if (ch === quote) {
         quote = null;
+        prevNonSpace = ch;
+        prevIdent = "";
       }
       continue;
     }
-    if (ch === "'" || ch === '"' || ch === "`") {
+    if (lang === "rs" && ch === "'") {
+      const charLitLen = matchRustCharLiteralLen(rawNoComments, i);
+      if (charLitLen > 0) {
+        if (pendingSpace && out.length > 0 && /[A-Za-z0-9_$]/.test(out[out.length - 1])) {
+          out += " ";
+        }
+        pendingSpace = false;
+        out += rawNoComments.slice(i, i + charLitLen);
+        i += charLitLen - 1;
+        prevNonSpace = "'";
+        prevIdent = "";
+        continue;
+      }
+      const lifetimeM = /^'[A-Za-z_]\w*/.exec(rawNoComments.slice(i));
+      if (lifetimeM) {
+        pendingSpace = true;
+        i += lifetimeM[0].length - 1;
+        continue;
+      }
+    }
+    if (ch === "'" || ch === '"' || (lang !== "rs" && ch === "`")) {
       if (pendingSpace && out.length > 0 && /[A-Za-z0-9_$]/.test(out[out.length - 1])) {
         out += " ";
       }
@@ -749,9 +1326,88 @@ function normalizeExpr(rawNoComments) {
       out += ch;
       continue;
     }
+    if (lang === "js" && ch === "/" && next !== "/" && next !== "*" && canStartJsRegex(prevNonSpace, prevIdent)) {
+      let j = i + 1;
+      let inClass = false;
+      let closed = false;
+      while (j < rawNoComments.length && rawNoComments[j] !== "\n") {
+        if (rawNoComments[j] === "\\") {
+          j += 2;
+          continue;
+        }
+        if (rawNoComments[j] === "[") inClass = true;
+        else if (rawNoComments[j] === "]") inClass = false;
+        else if (rawNoComments[j] === "/" && !inClass) {
+          closed = true;
+          break;
+        }
+        j += 1;
+      }
+      if (closed) {
+        if (pendingSpace && out.length > 0 && /[A-Za-z0-9_$]/.test(out[out.length - 1])) {
+          out += " ";
+        }
+        pendingSpace = false;
+        let end = j + 1;
+        while (end < rawNoComments.length && /[a-zA-Z]/.test(rawNoComments[end])) end += 1;
+        out += rawNoComments.slice(i, end);
+        i = end - 1;
+        prevNonSpace = "regex";
+        prevIdent = "";
+        continue;
+      }
+    }
     if (/\s/.test(ch)) {
       pendingSpace = true;
       continue;
+    }
+    if (lang === "js") {
+      if (ch === "=" && next === ">") {
+        pendingSpace = false;
+        out += "=>";
+        i += 1;
+        prevNonSpace = "=>";
+        prevIdent = "";
+        continue;
+      }
+      if ((ch === "+" && next === "+") || (ch === "-" && next === "-")) {
+        pendingSpace = false;
+        out += ch + next;
+        i += 1;
+        prevNonSpace = ch + next;
+        prevIdent = "";
+        continue;
+      }
+      if (/[A-Za-z_$]/.test(ch)) {
+        if (pendingSpace && out.length > 0 && /[A-Za-z0-9_$]/.test(out[out.length - 1])) {
+          out += " ";
+        }
+        pendingSpace = false;
+        let j = i + 1;
+        while (j < rawNoComments.length && /[\w$]/.test(rawNoComments[j])) j += 1;
+        const word = rawNoComments.slice(i, j);
+        out += word;
+        prevIdent = prevNonSpace === "." ? "" : word;
+        prevNonSpace = rawNoComments[j - 1];
+        i = j - 1;
+        continue;
+      }
+      if (ch === "(") {
+        parenStack.push(JS_CONTROL_PAREN_KEYWORDS.has(prevIdent));
+        pendingSpace = false;
+        out += ch;
+        prevNonSpace = "(";
+        prevIdent = "";
+        continue;
+      }
+      if (ch === ")") {
+        const isControlClose = parenStack.length > 0 && parenStack.pop() === true;
+        pendingSpace = false;
+        out += ch;
+        prevNonSpace = isControlClose ? ";" : ")";
+        prevIdent = "";
+        continue;
+      }
     }
     if (
       pendingSpace &&
@@ -763,30 +1419,162 @@ function normalizeExpr(rawNoComments) {
     }
     pendingSpace = false;
     out += ch;
+    prevNonSpace = ch;
+    prevIdent = "";
   }
   return out.trim();
 }
 
-const JS_NON_EXPECT_ASSERT_RE =
-  /\b(?:assert\s*(?:\(|\.)|assertEquals|assertStrictEquals|assertThrows|assertRejects|assertMatch|assertObjectMatch|assertArrayIncludes|assertExists|assertNotEquals|assertAlmostEquals)\b|\bfail\s*\(|\.(?:should|throws|rejects)\b|\b(?:t\.(?:assert|is|not|deepEqual|notDeepEqual|throws|throwsAsync|truthy|falsy|pass|fail)|fc\.assert)\b/;
+const NODE_ASSERT_FNS = new Set([
+  "ok",
+  "equal",
+  "notEqual",
+  "strictEqual",
+  "notStrictEqual",
+  "deepEqual",
+  "notDeepEqual",
+  "deepStrictEqual",
+  "notDeepStrictEqual",
+  "throws",
+  "doesNotThrow",
+  "rejects",
+  "doesNotReject",
+  "match",
+  "doesNotMatch",
+  "fail",
+  "ifError",
+]);
 
-function hasJsAssertion(maskedBody) {
-  if (JS_NON_EXPECT_ASSERT_RE.test(maskedBody)) return true;
-  if (/\bexpect\.(?:assertions|hasAssertions)\s*\(/.test(maskedBody)) return true;
-  const expectCallRe = /\bexpect(?:\.(?:soft|poll))?\s*\(/g;
+const NODE_ASSERT_EQ_FNS = new Set(["equal", "strictEqual", "deepEqual", "deepStrictEqual"]);
+const NODE_ASSERT_NEQ_FNS = new Set(["notEqual", "notStrictEqual"]);
+
+function collectImportedNodeAssertNames(codeMask, noComments) {
+  const assertFns = new Set();
+  const assertEqFns = new Set();
+  const assertNeqFns = new Set();
+  const assertNs = new Set();
+
+  const registerNamed = (origName, localName) => {
+    if (!NODE_ASSERT_FNS.has(origName) || !localName) return;
+    assertFns.add(localName);
+    if (NODE_ASSERT_EQ_FNS.has(origName)) assertEqFns.add(localName);
+    if (NODE_ASSERT_NEQ_FNS.has(origName)) assertNeqFns.add(localName);
+  };
+
+  // ESM named imports: import { strictEqual, ok as assertOk } from 'node:assert/strict'
+  const esmNamedRe =
+    /\bimport\s+(?:([A-Za-z_$][\w$]*)\s*,\s*)?\{([^}]+)\}\s*from\s*['"](?:node:)?assert(?:\/strict)?['"]/g;
   let m;
+  while ((m = esmNamedRe.exec(noComments)) !== null) {
+    if (codeMask[m.index] === " ") continue;
+    if (m[1]) assertNs.add(m[1]);
+    for (const part of m[2].split(",")) {
+      const cleaned = part.trim();
+      if (!cleaned || cleaned.startsWith("type ")) continue;
+      const asMatch = /^([A-Za-z_$][\w$]*)(?:\s+as\s+([A-Za-z_$][\w$]*))?$/.exec(cleaned);
+      if (asMatch) registerNamed(asMatch[1], asMatch[2] ?? asMatch[1]);
+    }
+  }
+
+  // ESM default / namespace imports: import a from 'node:assert/strict'
+  const esmDefaultRe =
+    /\bimport\s+(?:\*\s+as\s+)?([A-Za-z_$][\w$]*)\s*from\s*['"](?:node:)?assert(?:\/strict)?['"]/g;
+  while ((m = esmDefaultRe.exec(noComments)) !== null) {
+    if (codeMask[m.index] === " ") continue;
+    if (m[1] && m[1] !== "type") assertNs.add(m[1]);
+  }
+
+  // CJS destructured require: const { strictEqual, ok: assertOk } = require('node:assert/strict')
+  const cjsNamedRe =
+    /\b(?:const|let|var)\s*\{([^}]+)\}\s*=\s*require\s*\(\s*['"](?:node:)?assert(?:\/strict)?['"]\s*\)/g;
+  while ((m = cjsNamedRe.exec(noComments)) !== null) {
+    if (codeMask[m.index] === " ") continue;
+    for (const part of m[1].split(",")) {
+      const cleaned = part.trim();
+      if (!cleaned) continue;
+      const kv = /^([A-Za-z_$][\w$]*)(?:\s*:\s*([A-Za-z_$][\w$]*))?$/.exec(cleaned);
+      if (kv) registerNamed(kv[1], kv[2] ?? kv[1]);
+    }
+  }
+
+  // CJS default require: const a = require('node:assert/strict')
+  const cjsDefaultRe =
+    /\b(?:const|let|var)\s+([A-Za-z_$][\w$]*)\s*=\s*require\s*\(\s*['"](?:node:)?assert(?:\/strict)?['"]\s*\)/g;
+  while ((m = cjsDefaultRe.exec(noComments)) !== null) {
+    if (codeMask[m.index] === " ") continue;
+    if (m[1]) assertNs.add(m[1]);
+  }
+
+  return { assertFns, assertEqFns, assertNeqFns, assertNs };
+}
+
+const JS_NON_EXPECT_ASSERT_RE =
+  /\b(?:assert(?:\.strict)?\s*\(|assert(?:\.strict)?\s*\.\s*[A-Za-z_$][\w$]*\s*\(|assertEquals|assertStrictEquals|assertThrows|assertRejects|assertMatch|assertObjectMatch|assertArrayIncludes|assertExists|assertNotEquals|assertAlmostEquals)\b|\bfail\s*\(|\.(?:should|throws|rejects)\b|\b(?:t\.(?:assert|is|not|deepEqual|notDeepEqual|throws|throwsAsync|truthy|falsy|pass|fail)|fc\.assert)\b/;
+
+function hasJsAssertion(maskedBody, importedAsserts = null) {
+  if (JS_NON_EXPECT_ASSERT_RE.test(maskedBody)) return true;
+
+  if (importedAsserts) {
+    for (const fnName of importedAsserts.assertFns) {
+      if (new RegExp(`(?<![.\\w$])${escapeRegExp(fnName)}\\s*\\(`).test(maskedBody)) return true;
+    }
+    for (const nsName of importedAsserts.assertNs) {
+      const esc = escapeRegExp(nsName);
+      if (new RegExp(`(?<![.\\w$])${esc}(?:\\.strict)?\\s*(?:\\(|\\.\\s*[A-Za-z_$][\\w$]*\\s*\\()`).test(maskedBody)) {
+        return true;
+      }
+    }
+  }
+
+  // Vitest/Jest expect.hasAssertions(), expect.unreachable(), expect.fail()
+  if (/(?<!\.)\bexpect\.(?:hasAssertions|unreachable|fail)\s*\(/.test(maskedBody)) return true;
+
+  // expect.assertions(n) satisfies assertion presence only when n is non-empty and not literal 0
+  const expectAssertionsRe = /(?<!\.)\bexpect\.assertions\s*\(/g;
+  let m;
+  while ((m = expectAssertionsRe.exec(maskedBody)) !== null) {
+    const openIdx = maskedBody.indexOf("(", m.index);
+    const closeIdx = findMatchingDelim(maskedBody, openIdx, "(", ")");
+    if (closeIdx === -1) continue;
+    const arg = maskedBody.slice(openIdx + 1, closeIdx).trim();
+    if (arg && !/^(?:0+(?:\.0+)?|0n)$/.test(arg)) return true;
+  }
+
+  // Supertest chained `.expect(204)` / `.expect(200, ...)`
+  const supertestExpectRe = /\.\s*expect\s*\(/g;
+  while ((m = supertestExpectRe.exec(maskedBody)) !== null) {
+    const openIdx = maskedBody.indexOf("(", m.index);
+    const closeIdx = findMatchingDelim(maskedBody, openIdx, "(", ")");
+    if (closeIdx === -1) continue;
+    if (maskedBody.slice(openIdx + 1, closeIdx).trim().length > 0) return true;
+  }
+
+  // Standalone expect(...) / expect.soft(...) / expect.poll(...) requires an actual chained matcher call `(`
+  const expectCallRe = /(?<!\.)\bexpect(?:\.(?:soft|poll))?\s*\(/g;
   while ((m = expectCallRe.exec(maskedBody)) !== null) {
     const openIdx = maskedBody.indexOf("(", m.index);
     const closeIdx = findMatchingDelim(maskedBody, openIdx, "(", ")");
     if (closeIdx === -1) continue;
-    if (/^\s*\.\s*[A-Za-z_$][\w$]*/.test(maskedBody.slice(closeIdx + 1))) {
-      return true;
+    let cursor = closeIdx + 1;
+    while (cursor < maskedBody.length) {
+      const propM = /^\s*\.\s*([A-Za-z_$][\w$]*)/.exec(maskedBody.slice(cursor));
+      if (!propM) break;
+      cursor += propM[0].length;
+      while (cursor < maskedBody.length && /\s/.test(maskedBody[cursor])) cursor += 1;
+      if (maskedBody[cursor] === "<") {
+        const closeAngle = findMatchingAngle(maskedBody, cursor);
+        if (closeAngle !== -1) {
+          cursor = closeAngle + 1;
+          while (cursor < maskedBody.length && /\s/.test(maskedBody[cursor])) cursor += 1;
+        }
+      }
+      if (maskedBody[cursor] === "(") return true;
     }
   }
   return false;
 }
 
-const JS_PBT_MEASURED_RE = /\b(?:maxSkipsPerRun|fc\.statistics|skipCount)\b/;
+const JS_PBT_MEASURED_RE = /\b(?:maxSkipsPerRun|fc\.statistics|numSkips)\b/;
 
 function formatJsTestName(args, cbArg) {
   const first = args[0];
@@ -821,6 +1609,93 @@ function formatJsTestName(args, cbArg) {
   return `${collapsed.slice(0, maxLen - 3)}...`;
 }
 
+function locateJsFunctionBodyStart(region) {
+  const funcHead = /^\s*(?:async\s+)?function\b/.exec(region);
+  if (funcHead) {
+    let scan = funcHead[0].length;
+    while (scan < region.length && /\s/.test(region[scan])) scan += 1;
+    if (region[scan] === "*") {
+      scan += 1;
+      while (scan < region.length && /\s/.test(region[scan])) scan += 1;
+    }
+    if (/[A-Za-z_$]/.test(region[scan] ?? "")) {
+      while (scan < region.length && /[\w$]/.test(region[scan])) scan += 1;
+      while (scan < region.length && /\s/.test(region[scan])) scan += 1;
+    }
+    if (region[scan] === "<") {
+      const closeAngle = findMatchingAngle(region, scan);
+      if (closeAngle === -1) return -1;
+      scan = closeAngle + 1;
+      while (scan < region.length && /\s/.test(region[scan])) scan += 1;
+    }
+    if (region[scan] !== "(") return -1;
+    const closeParen = findMatchingDelim(region, scan, "(", ")");
+    if (closeParen === -1) return -1;
+    scan = closeParen + 1;
+    while (scan < region.length && /\s/.test(region[scan])) scan += 1;
+    if (region[scan] === "{") return scan;
+    // Skip optional TypeScript return type `: ReturnType` (balanced delimiters + inline object type)
+    if (region[scan] === ":") {
+      scan += 1;
+      let p = 0;
+      let k = 0;
+      let a = 0;
+      while (scan < region.length) {
+        const ch = region[scan];
+        if (ch === "=" && region[scan + 1] === ">") {
+          scan += 2;
+          continue;
+        }
+        if (ch === "(") p += 1;
+        else if (ch === ")") p = Math.max(0, p - 1);
+        else if (ch === "[") k += 1;
+        else if (ch === "]") k = Math.max(0, k - 1);
+        else if (p === 0 && k === 0 && ch === "<") a += 1;
+        else if (p === 0 && k === 0 && ch === ">") a = Math.max(0, a - 1);
+        else if (ch === "{" && p === 0 && k === 0 && a === 0) {
+          const closeBrace = findMatchingDelim(region, scan, "{", "}");
+          if (closeBrace !== -1) {
+            let after = closeBrace + 1;
+            while (after < region.length && /\s/.test(region[after])) after += 1;
+            if (region[after] === "{" || region[after] === "|" || region[after] === "&" || region[after] === "[") {
+              scan = closeBrace + 1;
+              continue;
+            }
+          }
+          return scan;
+        }
+        scan += 1;
+      }
+    }
+    return -1;
+  }
+
+  // Arrow function: find top-level `=>` at balanced paren/brace/bracket/angle depth 0
+  let p = 0;
+  let b = 0;
+  let k = 0;
+  let a = 0;
+  for (let i = 0; i < region.length; i += 1) {
+    const ch = region[i];
+    if (ch === "=" && region[i + 1] === ">") {
+      if (p === 0 && b === 0 && k === 0 && a === 0) {
+        return i + 2;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "(") p += 1;
+    else if (ch === ")") p = Math.max(0, p - 1);
+    else if (ch === "{") b += 1;
+    else if (ch === "}") b = Math.max(0, b - 1);
+    else if (ch === "[") k += 1;
+    else if (ch === "]") k = Math.max(0, k - 1);
+    else if (p === 0 && b === 0 && k === 0 && ch === "<") a += 1;
+    else if (p === 0 && b === 0 && k === 0 && ch === ">") a = Math.max(0, a - 1);
+  }
+  return -1;
+}
+
 function extractJsCallbackBlock(codeMask, noComments, lineOf, callStart, openParen, closeParen) {
   const args = splitTopLevelArgs(codeMask, noComments, openParen + 1, closeParen);
   const cbArg = [...args].reverse().find((a) => /=>|\bfunction\b/.test(a.masked));
@@ -829,14 +1704,7 @@ function extractJsCallbackBlock(codeMask, noComments, lineOf, callStart, openPar
   const bodyRegionMasked = codeMask.slice(cbArg.start, cbArg.end);
   let bodyStart = cbArg.start;
   let bodyEnd = cbArg.end;
-  const arrowIdx = bodyRegionMasked.indexOf("=>");
-  const funcIdx = bodyRegionMasked.indexOf("function");
-  const afterSig =
-    funcIdx !== -1 && (arrowIdx === -1 || funcIdx < arrowIdx)
-      ? bodyRegionMasked.indexOf("{", funcIdx)
-      : arrowIdx !== -1
-        ? arrowIdx + 2
-        : -1;
+  const afterSig = locateJsFunctionBodyStart(bodyRegionMasked);
 
   if (afterSig !== -1) {
     let scan = afterSig;
@@ -887,13 +1755,107 @@ function findMatchingTemplateEnd(codeMask, openTickIdx) {
   return -1;
 }
 
+function extractDenoObjectTestBlock(codeMask, noComments, lineOf, callStart, openParen, closeParen) {
+  const args = splitTopLevelArgs(codeMask, noComments, openParen + 1, closeParen);
+  if (args.length !== 1 || !args[0].masked.startsWith("{")) return null;
+  const objOpen = codeMask.indexOf("{", args[0].start);
+  if (objOpen === -1 || objOpen >= closeParen) return null;
+  const objClose = findMatchingDelim(codeMask, objOpen, "{", "}");
+  if (objClose === -1 || objClose > closeParen) return null;
+
+  const props = splitTopLevelArgs(codeMask, noComments, objOpen + 1, objClose);
+  let testName = "anonymous";
+  let bodyStart = -1;
+  let bodyEnd = -1;
+
+  for (const prop of props) {
+    const propMasked = prop.masked;
+    if (!propMasked) continue;
+    if (/^name\s*:/.test(propMasked)) {
+      const colonIdx = prop.raw.indexOf(":");
+      if (colonIdx !== -1) {
+        const val = prop.raw.slice(colonIdx + 1).trim();
+        if (val) testName = formatJsTestName([{ raw: val }], null);
+      }
+      continue;
+    }
+    if (propMasked === "name") {
+      testName = "name";
+      continue;
+    }
+
+    const region = codeMask.slice(prop.start, prop.end);
+    // Method shorthand: `fn() { ... }` or `async fn(t) { ... }`
+    const methodM = /^\s*(?:async\s+)?fn\s*(?:<[^>]*>\s*)?\(/.exec(region);
+    if (methodM) {
+      const fnOpenParen = methodM[0].length - 1;
+      const fnCloseParen = findMatchingDelim(region, fnOpenParen, "(", ")");
+      if (fnCloseParen === -1) continue;
+      let scan = fnCloseParen + 1;
+      while (scan < region.length && /\s/.test(region[scan])) scan += 1;
+      if (region[scan] === ":") {
+        // Reuse return-type skipping logic via a synthetic function header
+        const afterColon = region.slice(scan);
+        const bodyRel = locateJsFunctionBodyStart(`function()${afterColon}`);
+        if (bodyRel !== -1) {
+          scan += bodyRel - "function()".length;
+        }
+      }
+      if (region[scan] === "{") {
+        const absOpen = prop.start + scan;
+        const absClose = findMatchingDelim(codeMask, absOpen, "{", "}");
+        if (absClose !== -1 && absClose <= objClose) {
+          bodyStart = absOpen + 1;
+          bodyEnd = absClose;
+        }
+      }
+      continue;
+    }
+
+    // Property value: `fn: () => { ... }` or `fn: async function() { ... }`
+    const propFnM = /^\s*fn\s*:/.exec(region);
+    if (propFnM) {
+      const valOffset = propFnM[0].length;
+      const valRegion = region.slice(valOffset);
+      const afterSig = locateJsFunctionBodyStart(valRegion);
+      if (afterSig !== -1) {
+        let scan = afterSig;
+        while (scan < valRegion.length && /\s/.test(valRegion[scan])) scan += 1;
+        if (valRegion[scan] === "{") {
+          const absOpen = prop.start + valOffset + scan;
+          const absClose = findMatchingDelim(codeMask, absOpen, "{", "}");
+          if (absClose !== -1 && absClose <= objClose) {
+            bodyStart = absOpen + 1;
+            bodyEnd = absClose;
+          }
+        } else {
+          bodyStart = prop.start + valOffset + scan;
+          bodyEnd = prop.end;
+        }
+      }
+    }
+  }
+
+  if (bodyStart === -1 || bodyEnd === -1) return null;
+  return {
+    name: testName,
+    line: lineOf(callStart),
+    callStart,
+    callEnd: closeParen + 1,
+    bodyStart,
+    bodyEnd,
+    maskedBody: codeMask.slice(bodyStart, bodyEnd),
+    rawBody: noComments.slice(bodyStart, bodyEnd),
+  };
+}
+
 function extractJsTestBlocks(codeMask, noComments, lineOf) {
   const blocks = [];
   const seenBodies = new Set();
 
-  // Standard test/it/Deno.test and node:test t.test(...)
+  // Standard test/it/Deno.test and node:test t.test(...) with arbitrarily chained modifiers
   const testCallRe =
-    /(?:^|[^.\w$])((?:test|it)(?:\.(?:only|concurrent|sequential))?|Deno\.test|t\.test(?:\.(?:only|concurrent|sequential))?)\s*\(/g;
+    /(?:^|[^.\w$])((?:test|it)(?:\.(?:only|concurrent|sequential))*|Deno\.test|t\.test(?:\.(?:only|concurrent|sequential))*)\s*\(/g;
   let m;
   while ((m = testCallRe.exec(codeMask)) !== null) {
     const identStart = m.index + m[0].indexOf(m[1]);
@@ -902,10 +1864,11 @@ function extractJsTestBlocks(codeMask, noComments, lineOf) {
     const closeParen = findMatchingDelim(codeMask, openParen, "(", ")");
     if (closeParen === -1) continue;
 
-    const prefix = codeMask.slice(identStart, openParen);
-    if (/\.(?:todo|skip)\s*$/.test(prefix)) continue;
-
-    const blk = extractJsCallbackBlock(codeMask, noComments, lineOf, identStart, openParen, closeParen);
+    const blk =
+      m[1] === "Deno.test"
+        ? extractDenoObjectTestBlock(codeMask, noComments, lineOf, identStart, openParen, closeParen) ??
+          extractJsCallbackBlock(codeMask, noComments, lineOf, identStart, openParen, closeParen)
+        : extractJsCallbackBlock(codeMask, noComments, lineOf, identStart, openParen, closeParen);
     if (blk) {
       const key = `${blk.bodyStart}:${blk.bodyEnd}`;
       if (!seenBodies.has(key)) {
@@ -915,20 +1878,29 @@ function extractJsTestBlocks(codeMask, noComments, lineOf) {
     }
   }
 
-  // Parameterized test.each(...)(name, fn) / it.each(...)(name, fn) / test.each`...`(name, fn)
+  // Parameterized test.each<T>(...)(name, fn) / it.each(...)(name, fn) / test.each`...`(name, fn)
   const eachCallRe =
-    /(?:^|[^.\w$])((?:test|it)(?:\.(?:only|concurrent|sequential))?\.(?:each|for))\s*([(`])/g;
+    /(?:^|[^.\w$])((?:test|it)(?:\.(?:only|concurrent|sequential))*\.(?:each|for))\b/g;
   while ((m = eachCallRe.exec(codeMask)) !== null) {
     const identStart = m.index + m[0].indexOf(m[1]);
-    const delim = m[2];
-    const firstOpen = m.index + m[0].length - 1;
+    let scan = m.index + m[0].length;
+    while (scan < codeMask.length && /\s/.test(codeMask[scan])) scan += 1;
+    if (codeMask[scan] === "<") {
+      const closeAngle = findMatchingAngle(codeMask, scan);
+      if (closeAngle === -1) continue;
+      scan = closeAngle + 1;
+      while (scan < codeMask.length && /\s/.test(codeMask[scan])) scan += 1;
+    }
+    const delim = codeMask[scan];
+    if (delim !== "(" && delim !== "`") continue;
+    const firstOpen = scan;
     const firstClose =
       delim === "("
         ? findMatchingDelim(codeMask, firstOpen, "(", ")")
         : findMatchingTemplateEnd(codeMask, firstOpen);
     if (firstClose === -1) continue;
 
-    let scan = firstClose + 1;
+    scan = firstClose + 1;
     while (scan < codeMask.length && /\s/.test(codeMask[scan])) scan += 1;
     if (codeMask[scan] !== "(") continue;
     const secondOpen = scan;
@@ -973,7 +1945,11 @@ function extractJsTestBlocks(codeMask, noComments, lineOf) {
 }
 
 const STATUS_BEARING_RE =
-  /(?:\b\w*[Ss]tatus\w*\b|\b(?:res|resp|response)\b|http\.Status\w+|StatusCode::\w+|HTTPStatus\.\w+)/;
+  /(?:\b\w*[Ss]tatus\w*\b|\b(?:res|resp|response)\s*(?:\?\.)?\.(?:status(?:Code|_code)?|code)\b|\bhttp\.Status\w+\b|\bStatusCode::\w+\b|\bHTTPStatus\.\w+\b)/;
+
+const STATUS_BRACKET_MASK_RE = /\b(?:res|resp|response)\s*(?:\?\.)?\[/;
+const STATUS_BRACKET_RAW_RE =
+  /\b(?:res|resp|response)\s*(?:\?\.)?\[\s*['"]status(?:Code|_code)?['"]\s*\]/;
 
 const HTTP_STATUS_CONST_RE =
   /^(?:http\.Status\w+|StatusCode::\w+|HTTPStatus\.\w+|HttpStatus\.\w+|status\.HTTP_\d+_\w+)$/;
@@ -981,17 +1957,25 @@ const HTTP_STATUS_CONST_RE =
 const HTTP_STATUS_VALUE_RE =
   /^(?:[1-5]\d\d|http\.Status\w+|StatusCode::\w+|HTTPStatus\.\w+|HttpStatus\.\w+|status\.HTTP_\d+_\w+)$/;
 
-function isStatusBearingHttpComparison(lhs, rhs) {
-  const a = lhs.trim();
-  const b = rhs.trim();
+function isStatusBearingExpr(maskedExpr, rawExpr = "") {
+  if (STATUS_BEARING_RE.test(maskedExpr)) return true;
+  if (rawExpr && STATUS_BRACKET_MASK_RE.test(maskedExpr) && STATUS_BRACKET_RAW_RE.test(rawExpr)) {
+    return true;
+  }
+  return false;
+}
+
+function isStatusBearingHttpComparison(lhsMask, rhsMask, lhsRaw = "", rhsRaw = "") {
+  const a = lhsMask.trim();
+  const b = rhsMask.trim();
   if (!a || !b) return false;
   const aIsCode = HTTP_STATUS_VALUE_RE.test(a);
   const bIsCode = HTTP_STATUS_VALUE_RE.test(b);
   const aIsConst = HTTP_STATUS_CONST_RE.test(a);
   const bIsConst = HTTP_STATUS_CONST_RE.test(b);
   return (
-    (bIsCode && (STATUS_BEARING_RE.test(a) || bIsConst)) ||
-    (aIsCode && (STATUS_BEARING_RE.test(b) || aIsConst))
+    (bIsCode && (isStatusBearingExpr(a, lhsRaw) || bIsConst)) ||
+    (aIsCode && (isStatusBearingExpr(b, rhsRaw) || aIsConst))
   );
 }
 
@@ -1037,7 +2021,7 @@ const JS_MUTATING_METHODS = new Set([
 ]);
 
 function hasNonAssertionCall(maskedSegment) {
-  const callRe = /(?<![.\w$])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*\(/g;
+  const callRe = /(?<![\w$])((?:\??\.)?[A-Za-z_$][\w$]*(?:\??\.[A-Za-z_$][\w$]*)*)\s*\(/g;
   let m;
   while ((m = callRe.exec(maskedSegment)) !== null) {
     const callee = m[1];
@@ -1097,6 +2081,21 @@ function hasInterveningSideEffect(maskedSegment) {
   );
   if (/(?<![=!<>])=(?![=>])/.test(strippedDecls)) return true;
   return false;
+}
+
+const JS_RHS_LINE_END_CONT_RE =
+  /(?:(?<!\+)\+|(?<!-)-|\*|\/|%|&&|\|\||\?\?|\?|:|\.|,|<<|>>>?|<=|>=|===?|!==?|\^|&|\|)$|\b(?:await|yield|typeof|void|delete|new|in|of|instanceof|as|satisfies)$/;
+const JS_RHS_NEXT_LINE_CONT_RE =
+  /^(?:\?\.|\.(?!\.)|\?\?|\?|:(?!:)|&&|\|\||\+(?!\+)|-(?!-)|\*|\/(?!\/|\*)|%|<<|>>>?|<=|>=|===?|!==?|<|>|\^|&|\||(?:as|satisfies|instanceof|in)\b)/;
+
+function shouldContinueJsRhsAcrossNewline(maskedBody, rhsStart, newlineIdx) {
+  const before = maskedBody.slice(rhsStart, newlineIdx).trimEnd();
+  if (!before) return true;
+  if (JS_RHS_LINE_END_CONT_RE.test(before)) return true;
+  let nextIdx = newlineIdx + 1;
+  while (nextIdx < maskedBody.length && /\s/.test(maskedBody[nextIdx])) nextIdx += 1;
+  if (nextIdx >= maskedBody.length) return false;
+  return JS_RHS_NEXT_LINE_CONT_RE.test(maskedBody.slice(nextIdx, nextIdx + 24));
 }
 
 function collectJsSingleBindings(maskedBody, rawBody) {
@@ -1159,9 +2158,14 @@ function collectJsSingleBindings(maskedBody, rawBody) {
       else if (ch === "}") b = Math.max(0, b - 1);
       else if (ch === "[") k += 1;
       else if (ch === "]") k = Math.max(0, k - 1);
-      else if ((ch === ";" || ch === "\n") && p === 0 && b === 0 && k === 0) {
+      else if (ch === ";" && p === 0 && b === 0 && k === 0) {
         rhsEnd = i;
         break;
+      } else if (ch === "\n" && p === 0 && b === 0 && k === 0) {
+        if (!shouldContinueJsRhsAcrossNewline(maskedBody, rhsStart, i)) {
+          rhsEnd = i;
+          break;
+        }
       }
     }
     const stmtEnd = rhsEnd < maskedBody.length && maskedBody[rhsEnd] === ";" ? rhsEnd + 1 : rhsEnd;
@@ -1220,11 +2224,22 @@ function collectJsSingleBindings(maskedBody, rawBody) {
   return bindings;
 }
 
-function isTautologicalPair(lhsRaw, rhsRaw, bindings, maskedBody = "", assertStart = -1) {
-  const lhs = normalizeExpr(lhsRaw);
-  const rhs = normalizeExpr(rhsRaw);
+function hasJsDirectCallExpr(maskedExpr) {
+  if (!maskedExpr) return false;
+  return /(?:[A-Za-z0-9_$\]\)]|[A-Za-z_$][\w$]*\s*<[^<>]+>)\s*\(/.test(maskedExpr);
+}
+
+function isTautologicalPair(lhsRaw, rhsRaw, bindings, maskedBody = "", assertStart = -1, options = {}) {
+  const lang = options.lang ?? "js";
+  const lhs = normalizeExpr(lhsRaw, lang);
+  const rhs = normalizeExpr(rhsRaw, lang);
   if (!lhs || !rhs) return false;
-  if (lhs === rhs) return true;
+  if (lhs === rhs) {
+    if (options.skipDirectCallExpr && options.lhsMask && hasJsDirectCallExpr(options.lhsMask)) {
+      return false;
+    }
+    return true;
+  }
   if (bindings) {
     const bL = bindings.get(lhs);
     const bR = bindings.get(rhs);
@@ -1236,6 +2251,9 @@ function isTautologicalPair(lhsRaw, rhsRaw, bindings, maskedBody = "", assertSta
         return false;
       }
       if (maskedBody && hasInterveningSideEffect(maskedBody.slice(first.stmtEnd, second.declStart))) {
+        return false;
+      }
+      if (maskedBody && assertStart !== -1 && hasInterveningSideEffect(maskedBody.slice(second.stmtEnd, assertStart))) {
         return false;
       }
       return true;
@@ -1260,14 +2278,27 @@ function isTautologicalPair(lhsRaw, rhsRaw, bindings, maskedBody = "", assertSta
   return false;
 }
 
+function unwrapOuterParensPair(maskText, rawText) {
+  let m = maskText.trim();
+  let r = rawText.trim();
+  while (m.startsWith("(") && findMatchingDelim(m, 0, "(", ")") === m.length - 1) {
+    m = m.slice(1, -1).trim();
+    if (r.startsWith("(") && r.endsWith(")")) {
+      r = r.slice(1, -1).trim();
+    }
+  }
+  return { masked: m, raw: r };
+}
+
 function scanJsFile(file, ctx, findings) {
   const { codeMask, noComments, lineOf } = ctx;
+  const importedAsserts = collectImportedNodeAssertNames(codeMask, noComments);
   const blocks = extractJsTestBlocks(codeMask, noComments, lineOf);
 
   // 1. Zero-assertion tests + block-scoped alias tautologies & unmeasured PBT preconditions
   for (const blk of blocks) {
     const scanMask = blk.ownMaskedBody ?? blk.maskedBody;
-    if (!blk.hasNestedSubtests && !hasJsAssertion(scanMask)) {
+    if (!blk.hasNestedSubtests && !hasJsAssertion(scanMask, importedAsserts)) {
       findings.push({
         file,
         line: blk.line,
@@ -1278,47 +2309,65 @@ function scanJsFile(file, ctx, findings) {
 
     const bindings = collectJsSingleBindings(scanMask, blk.rawBody);
 
-    // Check expect(lhs).toBe|toEqual|toStrictEqual(rhs) inside block
-    const expectRe = /\bexpect\s*\(/g;
+    // Check expect(lhs)[.resolves].toBe|toEqual|toStrictEqual(rhs) and expect.soft(...) inside block
+    const expectRe = /(?<!\.)\bexpect(?:\.soft)?\s*\(/g;
     let em;
     while ((em = expectRe.exec(scanMask)) !== null) {
       const openIdx = scanMask.indexOf("(", em.index);
       const closeIdx = findMatchingDelim(scanMask, openIdx, "(", ")");
       if (closeIdx === -1) continue;
+      const lhsMask = scanMask.slice(openIdx + 1, closeIdx);
       const lhsRaw = blk.rawBody.slice(openIdx + 1, closeIdx);
       const after = scanMask.slice(closeIdx + 1);
-      const matcherMatch = /^\s*\.(toBe|toEqual|toStrictEqual)\s*\(/.exec(after);
+      const matcherMatch = /^\s*(?:\.resolves\s*)?\.(toBe|toEqual|toStrictEqual)\s*\(/.exec(after);
       if (matcherMatch) {
         const mOpen = closeIdx + 1 + matcherMatch[0].length - 1;
         const mClose = findMatchingDelim(scanMask, mOpen, "(", ")");
         if (mClose !== -1) {
           const rhsRaw = blk.rawBody.slice(mOpen + 1, mClose);
-          if (isTautologicalPair(lhsRaw, rhsRaw, bindings, scanMask, em.index)) {
+          if (
+            isTautologicalPair(lhsRaw, rhsRaw, bindings, scanMask, em.index, {
+              lang: "js",
+              skipDirectCallExpr: true,
+              lhsMask,
+            })
+          ) {
             findings.push({
               file,
               line: lineOf(blk.bodyStart + em.index),
               rule: "tautological-assertion",
-              message: `Tautological assertion compares identical expression or call origin (${normalizeExpr(lhsRaw)} vs ${normalizeExpr(rhsRaw)}).`,
+              message: `Tautological assertion compares identical expression or call origin (${normalizeExpr(lhsRaw, "js")} vs ${normalizeExpr(rhsRaw, "js")}).`,
             });
           }
         }
       }
     }
 
-    // Check assert.equal / strictEqual / deepEqual / deepStrictEqual inside block
-    const assertEqRe = /\bassert\.(?:strict|deep|deepStrict)?[Ee]qual\s*\(/g;
+    // Check assert.equal / strictEqual / deepEqual / deepStrictEqual (and imported named variants) inside block
+    const assertEqPatterns = ["\\bassert(?:\\.strict)?\\.(?:strict|deep|deepStrict)?[Ee]qual\\s*\\("];
+    for (const fnName of importedAsserts.assertEqFns) {
+      assertEqPatterns.push(`(?<![.\\w$])${escapeRegExp(fnName)}\\s*\\(`);
+    }
+    const assertEqRe = new RegExp(assertEqPatterns.join("|"), "g");
     let am;
     while ((am = assertEqRe.exec(scanMask)) !== null) {
       const openIdx = scanMask.indexOf("(", am.index);
       const closeIdx = findMatchingDelim(scanMask, openIdx, "(", ")");
       if (closeIdx === -1) continue;
       const args = splitTopLevelArgs(scanMask, blk.rawBody, openIdx + 1, closeIdx);
-      if (args.length >= 2 && isTautologicalPair(args[0].raw, args[1].raw, bindings, scanMask, am.index)) {
+      if (
+        args.length >= 2 &&
+        isTautologicalPair(args[0].raw, args[1].raw, bindings, scanMask, am.index, {
+          lang: "js",
+          skipDirectCallExpr: true,
+          lhsMask: args[0].masked,
+        })
+      ) {
         findings.push({
           file,
           line: lineOf(blk.bodyStart + am.index),
           rule: "tautological-assertion",
-          message: `Tautological assertion compares identical expression or call origin (${normalizeExpr(args[0].raw)} vs ${normalizeExpr(args[1].raw)}).`,
+          message: `Tautological assertion compares identical expression or call origin (${normalizeExpr(args[0].raw, "js")} vs ${normalizeExpr(args[1].raw, "js")}).`,
         });
       }
     }
@@ -1355,13 +2404,14 @@ function scanJsFile(file, ctx, findings) {
   };
 
   // expect(<status-bearing>).not.(toBe|toEqual|toStrictEqual)(<http-code>)
-  const jsExpectHttpRe = /\bexpect(?:\.soft)?\s*\(/g;
+  const jsExpectHttpRe = /(?<!\.)\bexpect(?:\.soft)?\s*\(/g;
   let hm;
   while ((hm = jsExpectHttpRe.exec(codeMask)) !== null) {
     const openIdx = codeMask.indexOf("(", hm.index);
     const closeIdx = findMatchingDelim(codeMask, openIdx, "(", ")");
     if (closeIdx === -1) continue;
     const lhsMask = codeMask.slice(openIdx + 1, closeIdx);
+    const lhsRaw = noComments.slice(openIdx + 1, closeIdx);
     const after = codeMask.slice(closeIdx + 1);
     const notMatch = /^\s*(?:\.resolves)?\s*\.not\.(?:toBe|toEqual|toStrictEqual)\s*\(/.exec(after);
     if (!notMatch) continue;
@@ -1369,34 +2419,50 @@ function scanJsFile(file, ctx, findings) {
     const mClose = findMatchingDelim(codeMask, mOpen, "(", ")");
     if (mClose === -1) continue;
     const rhsMask = codeMask.slice(mOpen + 1, mClose);
-    if (isStatusBearingHttpComparison(lhsMask, rhsMask)) {
+    const rhsRaw = noComments.slice(mOpen + 1, mClose);
+    if (isStatusBearingHttpComparison(lhsMask, rhsMask, lhsRaw, rhsRaw)) {
       pushWeakHttp(hm.index, noComments.slice(hm.index, mClose + 1));
     }
   }
 
-  // assert.notEqual / assert.notStrictEqual(<status-bearing>, <http-code>)
-  const jsAssertNotEqRe = /\bassert\.not(?:Strict)?Equal\s*\(/g;
+  // assert.notEqual / assert.notStrictEqual (and imported named variants)
+  const assertNotEqPatterns = ["\\bassert(?:\\.strict)?\\.not(?:Strict)?Equal\\s*\\("];
+  for (const fnName of importedAsserts.assertNeqFns) {
+    assertNotEqPatterns.push(`(?<![.\\w$])${escapeRegExp(fnName)}\\s*\\(`);
+  }
+  const jsAssertNotEqRe = new RegExp(assertNotEqPatterns.join("|"), "g");
   while ((hm = jsAssertNotEqRe.exec(codeMask)) !== null) {
     const openIdx = codeMask.indexOf("(", hm.index);
     const closeIdx = findMatchingDelim(codeMask, openIdx, "(", ")");
     if (closeIdx === -1) continue;
     const args = splitTopLevelArgs(codeMask, noComments, openIdx + 1, closeIdx);
-    if (args.length >= 2 && isStatusBearingHttpComparison(args[0].masked, args[1].masked)) {
+    if (args.length >= 2 && isStatusBearingHttpComparison(args[0].masked, args[1].masked, args[0].raw, args[1].raw)) {
       pushWeakHttp(hm.index, noComments.slice(hm.index, closeIdx + 1));
     }
   }
 
-  // assert(<status-bearing> !== <http-code>) / assert.ok(...)
-  const jsAssertCondRe = /\bassert(?:\.ok)?\s*\(/g;
+  // assert(<status-bearing> !== <http-code>) / assert(!(res.status === 200)) / assert.ok(...)
+  const jsAssertCondRe = /\bassert(?:\.strict)?(?:\.ok)?\s*\(/g;
   while ((hm = jsAssertCondRe.exec(codeMask)) !== null) {
     const openIdx = codeMask.indexOf("(", hm.index);
     const closeIdx = findMatchingDelim(codeMask, openIdx, "(", ")");
     if (closeIdx === -1) continue;
     const args = splitTopLevelArgs(codeMask, noComments, openIdx + 1, closeIdx);
     if (args.length < 1) continue;
-    const neq = /^(.+?)\s*!==?\s*(.+)$/.exec(args[0].masked);
-    if (neq && isStatusBearingHttpComparison(neq[1], neq[2])) {
+    const unwrapped = unwrapOuterParensPair(args[0].masked, args[0].raw);
+    const neq = /^(.+?)\s*!==?\s*(.+)$/.exec(unwrapped.masked);
+    const neqRaw = /^(.+?)\s*!==?\s*(.+)$/.exec(unwrapped.raw);
+    if (neq && isStatusBearingHttpComparison(neq[1], neq[2], neqRaw ? neqRaw[1] : "", neqRaw ? neqRaw[2] : "")) {
       pushWeakHttp(hm.index, noComments.slice(hm.index, closeIdx + 1));
+      continue;
+    }
+    if (unwrapped.masked.startsWith("!")) {
+      const inner = unwrapOuterParensPair(unwrapped.masked.slice(1), unwrapped.raw.slice(1));
+      const eq = /^(.+?)\s*===?\s*(.+)$/.exec(inner.masked);
+      const eqRaw = /^(.+?)\s*===?\s*(.+)$/.exec(inner.raw);
+      if (eq && isStatusBearingHttpComparison(eq[1], eq[2], eqRaw ? eqRaw[1] : "", eqRaw ? eqRaw[2] : "")) {
+        pushWeakHttp(hm.index, noComments.slice(hm.index, closeIdx + 1));
+      }
     }
   }
 
@@ -1495,13 +2561,166 @@ function collectPythonLeadingDecorators(linesMask, defLineIdx, baseIndent) {
   return committed.reverse().join("\n");
 }
 
+function buildPythonEffectiveAssertMask(bodyLines, pyMultilineLines) {
+  const nestedDefs = [];
+  let idx = 0;
+  while (idx < bodyLines.length) {
+    const entry = bodyLines[idx];
+    const lineIdx = entry.line - 1;
+    if (pyMultilineLines.has(lineIdx)) {
+      idx += 1;
+      continue;
+    }
+    const nestedM = /^([ \t]*)(?:async\s+)?def\s+(\w+)\s*\(/.exec(entry.mask);
+    if (!nestedM) {
+      idx += 1;
+      continue;
+    }
+    const nestedIndent = nestedM[1].length;
+    const nestedName = nestedM[2];
+
+    let headerEndIdx = idx;
+    let p = 0;
+    let b = 0;
+    let k = 0;
+    let seenClose = false;
+    let foundColon = false;
+    for (let h = idx; h < bodyLines.length; h += 1) {
+      const mLine = bodyLines[h].mask;
+      const startCol = h === idx ? nestedM[0].length - 1 : 0;
+      for (let c = startCol; c < mLine.length; c += 1) {
+        const ch = mLine[c];
+        if (ch === "(") p += 1;
+        else if (ch === ")") {
+          p = Math.max(0, p - 1);
+          if (p === 0) seenClose = true;
+        } else if (ch === "[") k += 1;
+        else if (ch === "]") k = Math.max(0, k - 1);
+        else if (ch === "{") b += 1;
+        else if (ch === "}") b = Math.max(0, b - 1);
+        else if (ch === ":" && seenClose && p === 0 && k === 0 && b === 0) {
+          headerEndIdx = h;
+          foundColon = true;
+          break;
+        }
+      }
+      if (foundColon) break;
+    }
+
+    let endIdx = headerEndIdx + 1;
+    while (endIdx < bodyLines.length) {
+      const cand = bodyLines[endIdx];
+      const trimmed = cand.mask.trim();
+      if (trimmed.length === 0 || pyMultilineLines.has(cand.line - 1)) {
+        endIdx += 1;
+        continue;
+      }
+      const candIndent = /^([ \t]*)/.exec(cand.mask)[1].length;
+      if (candIndent <= nestedIndent) break;
+      endIdx += 1;
+    }
+
+    nestedDefs.push({
+      name: nestedName,
+      startIdx: idx,
+      endIdx,
+      mask: bodyLines
+        .slice(idx, endIdx)
+        .map((e) => e.mask)
+        .join("\n"),
+    });
+    idx = endIdx;
+  }
+
+  if (nestedDefs.length === 0) {
+    return bodyLines.map((e) => e.mask).join("\n");
+  }
+
+  const outerParts = [];
+  let cursor = 0;
+  for (const nd of nestedDefs) {
+    for (let i = cursor; i < nd.startIdx; i += 1) {
+      outerParts.push(bodyLines[i].mask);
+    }
+    cursor = nd.endIdx;
+  }
+  for (let i = cursor; i < bodyLines.length; i += 1) {
+    outerParts.push(bodyLines[i].mask);
+  }
+  const outerMask = outerParts.join("\n");
+
+  // Fixed-point reachability: only credit nested helpers actually called from outer test (or transitively)
+  const calledIndices = new Set();
+  let changed = true;
+  while (changed) {
+    changed = false;
+    const activeMask =
+      outerMask +
+      "\n" +
+      [...calledIndices].map((ci) => nestedDefs[ci].mask).join("\n");
+    for (let ni = 0; ni < nestedDefs.length; ni += 1) {
+      if (calledIndices.has(ni)) continue;
+      const callRe = new RegExp(`(?<!\\bdef\\s+)\\b${escapeRegExp(nestedDefs[ni].name)}\\s*\\(`);
+      if (callRe.test(activeMask)) {
+        calledIndices.add(ni);
+        changed = true;
+      }
+    }
+  }
+
+  const effectiveParts = [outerMask];
+  for (const ci of calledIndices) {
+    effectiveParts.push(nestedDefs[ci].mask);
+  }
+  return effectiveParts.join("\n");
+}
+
+function collectPythonAssertStatements(bodyLines) {
+  const stmts = [];
+  for (let i = 0; i < bodyLines.length; i += 1) {
+    if (!/^\s*assert(?:\s+|(?=\())/.test(bodyLines[i].mask)) continue;
+    const startLine = bodyLines[i].line;
+    const maskParts = [];
+    const rawParts = [];
+    let p = 0;
+    let b = 0;
+    let k = 0;
+    let j = i;
+    while (j < bodyLines.length) {
+      const mLine = bodyLines[j].mask;
+      maskParts.push(mLine);
+      rawParts.push(bodyLines[j].raw);
+      for (let c = 0; c < mLine.length; c += 1) {
+        const ch = mLine[c];
+        if (ch === "(") p += 1;
+        else if (ch === ")") p = Math.max(0, p - 1);
+        else if (ch === "[") k += 1;
+        else if (ch === "]") k = Math.max(0, k - 1);
+        else if (ch === "{") b += 1;
+        else if (ch === "}") b = Math.max(0, b - 1);
+      }
+      const continues = p > 0 || b > 0 || k > 0 || mLine.trimEnd().endsWith("\\");
+      if (!continues) break;
+      j += 1;
+    }
+    stmts.push({
+      line: startLine,
+      mask: maskParts.join("\n"),
+      raw: rawParts.join("\n"),
+    });
+    i = j;
+  }
+  return stmts;
+}
+
 function scanPythonFile(file, ctx, findings) {
-  const { codeMask, noComments, lineOf } = ctx;
+  const { codeMask, noComments, lineOf, pyMultilineLines } = ctx;
   const linesMask = codeMask.split("\n");
   const linesRaw = noComments.split("\n");
 
   // Extract `def test_...` blocks by tracking multiline header delimiters, then indentation
   for (let i = 0; i < linesMask.length; i += 1) {
+    if (pyMultilineLines.has(i)) continue;
     const defMatch = /^([ \t]*)(?:async\s+)?def\s+(test_\w+)\s*\(/.exec(linesMask[i]);
     if (!defMatch) continue;
     const baseIndent = defMatch[1].length;
@@ -1550,7 +2769,7 @@ function scanPythonFile(file, ctx, findings) {
     while (j < linesMask.length) {
       const lineM = linesMask[j];
       const trimmed = lineM.trim();
-      if (trimmed.length === 0) {
+      if (trimmed.length === 0 || pyMultilineLines.has(j)) {
         bodyLines.push({ line: j + 1, mask: lineM, raw: linesRaw[j] });
         j += 1;
         continue;
@@ -1562,12 +2781,13 @@ function scanPythonFile(file, ctx, findings) {
     }
 
     const joinedMask = bodyLines.map((b) => b.mask).join("\n");
+    const effectiveAssertMask = buildPythonEffectiveAssertMask(bodyLines, pyMultilineLines);
     const hasAssert =
-      /\bassert\b|\bpytest\.(?:raises|warns|fail)\b|\bself\.assert\w+\b|\bassert_\w+\b|\bexpect\s*\(/.test(
-        joinedMask,
+      /\bassert\b|\bpytest\.(?:raises|warns|fail)\b|\bself\.assert\w+\b|\bself\.fail\s*\(|\bassert_\w+\b|\bexpect\s*\(/.test(
+        effectiveAssertMask,
       );
     const isSkipped =
-      /\bpytest\.skip\s*\(/.test(joinedMask) ||
+      /\bpytest\.skip\s*\(/.test(effectiveAssertMask) ||
       /@\s*(?:pytest\.mark\.skip|unittest\.skip)(?!\w)/.test(decoratorMask);
     if (!hasAssert && !isSkipped) {
       findings.push({
@@ -1584,34 +2804,49 @@ function scanPythonFile(file, ctx, findings) {
       const suppressesFilterCheck =
         /\bsuppress_health_check\b/.test(decoratorMask) &&
         /\b(?:filter_too_much|all\s*\(\s*\))\b/.test(decoratorMask);
-      const hasSettingsControl =
-        /@\s*(?:hypothesis\.)?settings\s*\(/.test(decoratorMask) &&
-        /\bmax_examples\s*=/.test(decoratorMask) &&
-        !suppressesFilterCheck;
-      if (!hasEventOrTarget && !hasSettingsControl) {
+      if (!hasEventOrTarget || suppressesFilterCheck) {
         const assumeEntry = bodyLines.find((b) => /\bassume\s*\(/.test(b.mask));
         findings.push({
           file,
           line: assumeEntry ? assumeEntry.line : i + 1,
           rule: "unmeasured-pbt-precondition",
           severity: "advisory",
-          message: `Advisory heuristic: unmeasured assume() in "${fnName}" without event()/target() discard tracking; verify runtime discard rate.`,
+          message: `Advisory heuristic: unmeasured assume() in "${fnName}" without event()/target() discard tracking (or with HealthCheck.filter_too_much suppressed); verify runtime discard rate.`,
         });
       }
     }
 
-    // Python tautological assert x == x using balanced delimiters before top-level comma
-    for (const entry of bodyLines) {
-      const parsedEq = parsePythonAssertEq(entry.mask, entry.raw);
+    // Python tautological assert x == x (including parenthesized & multiline assert)
+    for (const stmt of collectPythonAssertStatements(bodyLines)) {
+      const parsedEq = parsePythonAssertEq(stmt.mask, stmt.raw);
       if (!parsedEq) continue;
-      if (isTautologicalPair(parsedEq.lhsRaw, parsedEq.rhsRaw, null)) {
+      if (isTautologicalPair(parsedEq.lhsRaw, parsedEq.rhsRaw, null, "", -1, { lang: "py" })) {
         findings.push({
           file,
-          line: entry.line,
+          line: stmt.line,
           rule: "tautological-assertion",
-          message: `Tautological assertion (${normalizeExpr(parsedEq.lhsRaw)} == ${normalizeExpr(parsedEq.rhsRaw)}).`,
+          message: `Tautological assertion (${normalizeExpr(parsedEq.lhsRaw, "py")} == ${normalizeExpr(parsedEq.rhsRaw, "py")}).`,
         });
       }
+    }
+  }
+
+  // Python unittest self.assertEqual(x, x) tautologies
+  const pyAssertEqRe =
+    /\bself\.assert(?:Equal|Equals|Is|DictEqual|ListEqual|SetEqual|TupleEqual|SequenceEqual|CountEqual|MultiLineEqual)\s*\(/g;
+  let m;
+  while ((m = pyAssertEqRe.exec(codeMask)) !== null) {
+    const open = codeMask.indexOf("(", m.index);
+    const close = findMatchingDelim(codeMask, open, "(", ")");
+    if (close === -1) continue;
+    const args = splitTopLevelArgs(codeMask, noComments, open + 1, close);
+    if (args.length >= 2 && isTautologicalPair(args[0].raw, args[1].raw, null, "", -1, { lang: "py" })) {
+      findings.push({
+        file,
+        line: lineOf(m.index),
+        rule: "tautological-assertion",
+        message: `Tautological assertion (${normalizeExpr(args[0].raw, "py")} vs ${normalizeExpr(args[1].raw, "py")}).`,
+      });
     }
   }
 
@@ -1629,18 +2864,26 @@ function scanPythonFile(file, ctx, findings) {
   };
   for (let idx = 0; idx < linesMask.length; idx += 1) {
     const assertNeq = /^\s*assert\s+(.+?)\s*!=\s*([^,\n]+)/.exec(linesMask[idx]);
-    if (assertNeq && isStatusBearingHttpComparison(assertNeq[1], assertNeq[2])) {
+    const assertNeqRaw = /^\s*assert\s+(.+?)\s*!=\s*([^,\n]+)/.exec(linesRaw[idx]);
+    if (
+      assertNeq &&
+      isStatusBearingHttpComparison(
+        assertNeq[1],
+        assertNeq[2],
+        assertNeqRaw ? assertNeqRaw[1] : "",
+        assertNeqRaw ? assertNeqRaw[2] : "",
+      )
+    ) {
       pushPyWeakHttp(idx + 1);
     }
   }
   const pyAssertNotEqRe = /\bassertNotEqual\s*\(/g;
-  let m;
   while ((m = pyAssertNotEqRe.exec(codeMask)) !== null) {
     const open = codeMask.indexOf("(", m.index);
     const close = findMatchingDelim(codeMask, open, "(", ")");
     if (close === -1) continue;
     const args = splitTopLevelArgs(codeMask, noComments, open + 1, close);
-    if (args.length >= 2 && isStatusBearingHttpComparison(args[0].masked, args[1].masked)) {
+    if (args.length >= 2 && isStatusBearingHttpComparison(args[0].masked, args[1].masked, args[0].raw, args[1].raw)) {
       pushPyWeakHttp(lineOf(m.index));
     }
   }
@@ -1669,18 +2912,46 @@ function scanPythonFile(file, ctx, findings) {
   }
 }
 
-function parsePythonAssertEq(lineMask, lineRaw) {
-  const head = /^\s*assert\s+/.exec(lineMask);
+function parsePythonAssertEq(stmtMask, stmtRaw) {
+  const head = /^\s*assert(?:\s+|(?=\())/.exec(stmtMask);
   if (!head) return null;
-  const start = head[0].length;
+  const rawAfter = stmtRaw.slice(head[0].length);
+  const maskAfter = stmtMask.slice(head[0].length);
+
+  // Split off optional top-level `, message` before unwrapping outer parens
   let p = 0;
   let b = 0;
   let k = 0;
-  let exprEnd = lineMask.length;
-  const eqPositions = [];
+  let exprEnd = maskAfter.length;
+  for (let i = 0; i < maskAfter.length; i += 1) {
+    const ch = maskAfter[i];
+    if (ch === "(") p += 1;
+    else if (ch === ")") p = Math.max(0, p - 1);
+    else if (ch === "[") k += 1;
+    else if (ch === "]") k = Math.max(0, k - 1);
+    else if (ch === "{") b += 1;
+    else if (ch === "}") b = Math.max(0, b - 1);
+    else if (ch === "," && p === 0 && b === 0 && k === 0) {
+      exprEnd = i;
+      break;
+    }
+  }
 
-  for (let i = start; i < lineMask.length; i += 1) {
-    const ch = lineMask[i];
+  let exprMask = maskAfter.slice(0, exprEnd).trim();
+  let exprRaw = rawAfter.slice(0, exprEnd).trim();
+  while (exprMask.startsWith("(") && findMatchingDelim(exprMask, 0, "(", ")") === exprMask.length - 1) {
+    exprMask = exprMask.slice(1, -1).trim();
+    if (exprRaw.startsWith("(") && exprRaw.endsWith(")")) {
+      exprRaw = exprRaw.slice(1, -1).trim();
+    }
+  }
+
+  p = 0;
+  b = 0;
+  k = 0;
+  const eqPositions = [];
+  for (let i = 0; i < exprMask.length; i += 1) {
+    const ch = exprMask[i];
     if (ch === "(") p += 1;
     else if (ch === ")") p = Math.max(0, p - 1);
     else if (ch === "[") k += 1;
@@ -1688,18 +2959,14 @@ function parsePythonAssertEq(lineMask, lineRaw) {
     else if (ch === "{") b += 1;
     else if (ch === "}") b = Math.max(0, b - 1);
     else if (p === 0 && b === 0 && k === 0) {
-      if (ch === ",") {
-        exprEnd = i;
-        break;
-      }
       if (
         ch === "=" &&
-        lineMask[i + 1] === "=" &&
-        lineMask[i - 1] !== "=" &&
-        lineMask[i - 1] !== "!" &&
-        lineMask[i - 1] !== "<" &&
-        lineMask[i - 1] !== ">" &&
-        lineMask[i + 2] !== "="
+        exprMask[i + 1] === "=" &&
+        exprMask[i - 1] !== "=" &&
+        exprMask[i - 1] !== "!" &&
+        exprMask[i - 1] !== "<" &&
+        exprMask[i - 1] !== ">" &&
+        exprMask[i + 2] !== "="
       ) {
         eqPositions.push(i);
         i += 1;
@@ -1714,8 +2981,8 @@ function parsePythonAssertEq(lineMask, lineRaw) {
   p = 0;
   b = 0;
   k = 0;
-  for (let i = start; i < exprEnd; i += 1) {
-    const ch = lineMask[i];
+  for (let i = 0; i < exprMask.length; i += 1) {
+    const ch = exprMask[i];
     if (ch === "(") p += 1;
     else if (ch === ")") p = Math.max(0, p - 1);
     else if (ch === "[") k += 1;
@@ -1726,58 +2993,144 @@ function parsePythonAssertEq(lineMask, lineRaw) {
   }
   if (/\b(?:and|or)\b/.test(topLevelBool)) return null;
 
-  const lhsRaw = lineRaw.slice(start, eqIdx).trim();
-  const rhsRaw = lineRaw.slice(eqIdx + 2, exprEnd).trim();
+  const lhsRaw = exprRaw.slice(0, eqIdx).trim();
+  const rhsRaw = exprRaw.slice(eqIdx + 2).trim();
   if (!lhsRaw || !rhsRaw) return null;
   return { lhsRaw, rhsRaw };
 }
 
-const GO_ASSERT_RE =
-  /\b(?:[A-Za-z_]\w*\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|assert\.|require\.|cmp\.Diff|reflect\.DeepEqual)\b/;
-const GO_SKIP_RE = /\b[A-Za-z_]\w*\.(?:Skip|Skipf|SkipNow)\s*\(/;
+const GO_EXTERNAL_ASSERT_RE = /\b(?:assert\.|require\.|cmp\.Diff)\b/;
 
-function checkGoTestScope(file, label, line, openBrace, closeBrace, codeMask, noComments, lineOf, findings) {
-  const bodyMask = codeMask.slice(openBrace + 1, closeBrace);
-  // Extract inline `t.Run(name, func(...) { ... })` subtests directly inside this scope
-  const runRe = /\b[A-Za-z_]\w*\.Run\s*\(/g;
-  const inlineSubtests = [];
-  let hasExternalRunDelegate = false;
-  let rm;
-  while ((rm = runRe.exec(bodyMask)) !== null) {
-    const absRunStart = openBrace + 1 + rm.index;
-    const openParen = codeMask.indexOf("(", absRunStart);
-    if (openParen === -1 || openParen >= closeBrace) continue;
-    const closeParen = findMatchingDelim(codeMask, openParen, "(", ")");
-    if (closeParen === -1 || closeParen > closeBrace) continue;
-    const args = splitTopLevelArgs(codeMask, noComments, openParen + 1, closeParen);
-    if (args.length < 2) continue;
-    const fnArg = args[1];
-    const fnMatch = /\bfunc\s*\([^)]*\*testing\.T\s*\)\s*\{/.exec(fnArg.masked);
-    if (fnMatch) {
-      const subOpen = fnArg.start + fnMatch.index + fnMatch[0].length - 1;
-      const subClose = findMatchingDelim(codeMask, subOpen, "{", "}");
-      if (subClose !== -1 && subClose <= closeParen) {
-        const subName = args[0].raw.replace(/\s+/g, " ").trim() || "subtest";
-        inlineSubtests.push({
-          name: `${label}/${subName}`,
-          line: lineOf(absRunStart),
-          openBrace: subOpen,
-          closeBrace: subClose,
-        });
-        // Jump past this inline subtest so nested t.Run inside it is handled recursively
-        runRe.lastIndex = Math.max(runRe.lastIndex, closeParen + 1 - (openBrace + 1));
-        continue;
+function hasGoTestingCall(mask, tParams, methodsPattern) {
+  if (!tParams || tParams.size === 0) return false;
+  const names = [...tParams].map(escapeRegExp).join("|");
+  return new RegExp(`(?<![.\\w])(?:${names})\\.(?:${methodsPattern})\\s*\\(`).test(mask);
+}
+
+function hasCheckedGoReflectDeepEqual(bodyMask) {
+  const ifDeepRe = /\bif\s+[^{\n]*\breflect\.DeepEqual\s*\(/g;
+  let m;
+  while ((m = ifDeepRe.exec(bodyMask)) !== null) {
+    const openBrace = bodyMask.indexOf("{", m.index + m[0].length);
+    if (openBrace === -1) continue;
+    const closeBrace = findMatchingDelim(bodyMask, openBrace, "{", "}");
+    if (closeBrace === -1) continue;
+    if (bodyMask.slice(openBrace + 1, closeBrace).trim().length > 0) return true;
+  }
+  return false;
+}
+
+function collectGoTestingParamScopes(codeMask) {
+  const scopes = [];
+  const fnRe = /\bfunc\b/g;
+  let m;
+  while ((m = fnRe.exec(codeMask)) !== null) {
+    let scan = m.index + m[0].length;
+    while (scan < codeMask.length && /\s/.test(codeMask[scan])) scan += 1;
+    // Skip optional method receiver `(r *Recv)`
+    if (codeMask[scan] === "(") {
+      const maybeClose = findMatchingDelim(codeMask, scan, "(", ")");
+      if (maybeClose === -1) continue;
+      let after = maybeClose + 1;
+      while (after < codeMask.length && /\s/.test(codeMask[after])) after += 1;
+      if (/[A-Za-z_]/.test(codeMask[after] ?? "")) {
+        scan = after;
       }
     }
-    hasExternalRunDelegate = true;
+    if (/[A-Za-z_]/.test(codeMask[scan] ?? "")) {
+      while (scan < codeMask.length && /\w/.test(codeMask[scan])) scan += 1;
+      while (scan < codeMask.length && /\s/.test(codeMask[scan])) scan += 1;
+      if (codeMask[scan] === "[") {
+        const closeBracket = findMatchingDelim(codeMask, scan, "[", "]");
+        if (closeBracket === -1) continue;
+        scan = closeBracket + 1;
+        while (scan < codeMask.length && /\s/.test(codeMask[scan])) scan += 1;
+      }
+    }
+    if (codeMask[scan] !== "(") continue;
+    const closeParen = findMatchingDelim(codeMask, scan, "(", ")");
+    if (closeParen === -1) continue;
+    const paramsText = codeMask.slice(scan + 1, closeParen);
+    const tParamMatches = [...paramsText.matchAll(/\b([A-Za-z_]\w*)\s+(?:\*testing\.[TB]|testing\.TB)\b/g)];
+    if (tParamMatches.length === 0) continue;
+
+    // Locate body `{`
+    let braceScan = closeParen + 1;
+    let openBrace = -1;
+    while (braceScan < codeMask.length && codeMask[braceScan] !== "\n") {
+      if (codeMask[braceScan] === "{") {
+        openBrace = braceScan;
+        break;
+      }
+      braceScan += 1;
+    }
+    if (openBrace === -1) continue;
+    const closeBrace = findMatchingDelim(codeMask, openBrace, "{", "}");
+    if (closeBrace === -1) continue;
+
+    const params = tParamMatches.map((pm) => pm[1]).filter((n) => n && n !== "_");
+    if (params.length > 0) {
+      scopes.push({ openBrace, closeBrace, params });
+    }
+  }
+  return scopes;
+}
+
+function checkGoTestScope(file, label, line, openBrace, closeBrace, tParams, codeMask, noComments, lineOf, findings) {
+  const bodyMask = codeMask.slice(openBrace + 1, closeBrace);
+  const inlineSubtests = [];
+  let hasExternalRunDelegate = false;
+
+  // Extract inline `t.Run(name, func(...) { ... })` subtests bound to active *testing.T params
+  if (tParams.size > 0) {
+    const names = [...tParams].map(escapeRegExp).join("|");
+    const runRe = new RegExp(`(?<![.\\w])(?:${names})\\.Run\\s*\\(`, "g");
+    let rm;
+    while ((rm = runRe.exec(bodyMask)) !== null) {
+      const absRunStart = openBrace + 1 + rm.index;
+      const openParen = codeMask.indexOf("(", absRunStart);
+      if (openParen === -1 || openParen >= closeBrace) continue;
+      const closeParen = findMatchingDelim(codeMask, openParen, "(", ")");
+      if (closeParen === -1 || closeParen > closeBrace) continue;
+      const args = splitTopLevelArgs(codeMask, noComments, openParen + 1, closeParen);
+      if (args.length < 2) continue;
+      const fnArg = args[1];
+      const fnRegion = codeMask.slice(fnArg.start, fnArg.end);
+      const fnMatch = /\bfunc\s*\(\s*(?:([A-Za-z_]\w*)\s+)?\*testing\.T\s*\)\s*\{/.exec(fnRegion);
+      if (fnMatch) {
+        const subOpen = fnArg.start + fnMatch.index + fnMatch[0].length - 1;
+        const subClose = findMatchingDelim(codeMask, subOpen, "{", "}");
+        if (subClose !== -1 && subClose <= closeParen) {
+          const subName = args[0].raw.replace(/\s+/g, " ").trim() || "subtest";
+          const subParams = new Set(tParams);
+          if (fnMatch[1] && fnMatch[1] !== "_") subParams.add(fnMatch[1]);
+          inlineSubtests.push({
+            name: `${label}/${subName}`,
+            line: lineOf(absRunStart),
+            openBrace: subOpen,
+            closeBrace: subClose,
+            tParams: subParams,
+          });
+          // Jump past this inline subtest so nested t.Run inside it is handled recursively
+          runRe.lastIndex = Math.max(runRe.lastIndex, closeParen + 1 - (openBrace + 1));
+          continue;
+        }
+      }
+      hasExternalRunDelegate = true;
+    }
   }
 
   for (const sub of inlineSubtests) {
-    checkGoTestScope(file, sub.name, sub.line, sub.openBrace, sub.closeBrace, codeMask, noComments, lineOf, findings);
+    checkGoTestScope(file, sub.name, sub.line, sub.openBrace, sub.closeBrace, sub.tParams, codeMask, noComments, lineOf, findings);
   }
 
   if (inlineSubtests.length === 0 && !hasExternalRunDelegate) {
-    if (!GO_ASSERT_RE.test(bodyMask) && !GO_SKIP_RE.test(bodyMask)) {
+    const hasAssert =
+      hasGoTestingCall(bodyMask, tParams, "Error|Errorf|Fatal|Fatalf|Fail|FailNow") ||
+      GO_EXTERNAL_ASSERT_RE.test(bodyMask) ||
+      hasCheckedGoReflectDeepEqual(bodyMask);
+    const hasSkip = hasGoTestingCall(bodyMask, tParams, "Skip|Skipf|SkipNow");
+    if (!hasAssert && !hasSkip) {
       findings.push({
         file,
         line,
@@ -1790,16 +3143,19 @@ function checkGoTestScope(file, label, line, openBrace, closeBrace, codeMask, no
 
 function scanGoFile(file, ctx, findings) {
   const { codeMask, noComments, lineOf } = ctx;
+  const testingParamScopes = collectGoTestingParamScopes(codeMask);
 
   // Test functions: func TestXxx(t *testing.T) { ... } and nested t.Run(...) subtests
-  const goTestRe = /\bfunc\s+(Test\w+)\s*\([^)]*\*testing\.T\s*\)\s*\{/g;
+  const goTestRe = /\bfunc\s+(Test\w+)\s*\(\s*(?:([A-Za-z_]\w*)\s+)?\*testing\.T\s*\)\s*\{/g;
   let m;
   while ((m = goTestRe.exec(codeMask)) !== null) {
     const fnName = m[1];
+    const tParams = new Set();
+    if (m[2] && m[2] !== "_") tParams.add(m[2]);
     const openBrace = codeMask.indexOf("{", m.index);
     const closeBrace = findMatchingDelim(codeMask, openBrace, "{", "}");
     if (closeBrace === -1) continue;
-    checkGoTestScope(file, fnName, lineOf(m.index), openBrace, closeBrace, codeMask, noComments, lineOf, findings);
+    checkGoTestScope(file, fnName, lineOf(m.index), openBrace, closeBrace, tParams, codeMask, noComments, lineOf, findings);
   }
 
   // Tautological assert.Equal(t, x, x) / require.Equal(t, x, x)
@@ -1809,24 +3165,24 @@ function scanGoFile(file, ctx, findings) {
     const close = findMatchingDelim(codeMask, open, "(", ")");
     if (close === -1) continue;
     const args = splitTopLevelArgs(codeMask, noComments, open + 1, close);
-    if (args.length >= 3 && isTautologicalPair(args[1].raw, args[2].raw, null)) {
+    if (args.length >= 3 && isTautologicalPair(args[1].raw, args[2].raw, null, "", -1, { lang: "go" })) {
       findings.push({
         file,
         line: lineOf(m.index),
         rule: "tautological-assertion",
-        message: `Tautological Go assertion (${normalizeExpr(args[1].raw)} vs ${normalizeExpr(args[2].raw)}).`,
+        message: `Tautological Go assertion (${normalizeExpr(args[1].raw, "go")} vs ${normalizeExpr(args[2].raw, "go")}).`,
       });
     }
   }
 
-  // Weak negative HTTP status (scoped to status-bearing expressions; Go `if ...StatusCode == 200` only when block calls t.Error/t.Fatal/t.Fail)
+  // Weak negative HTTP status (scoped to status-bearing expressions; Go `if ...StatusCode == 200` only when block calls bound t.Error/t.Fatal/t.Fail)
   const goNotEqRe = /\b(?:assert|require)\.NotEqual\s*\(/g;
   while ((m = goNotEqRe.exec(codeMask)) !== null) {
     const open = codeMask.indexOf("(", m.index);
     const close = findMatchingDelim(codeMask, open, "(", ")");
     if (close === -1) continue;
     const args = splitTopLevelArgs(codeMask, noComments, open + 1, close);
-    if (args.length >= 3 && isStatusBearingHttpComparison(args[1].masked, args[2].masked)) {
+    if (args.length >= 3 && isStatusBearingHttpComparison(args[1].masked, args[2].masked, args[1].raw, args[2].raw)) {
       findings.push({
         file,
         line: lineOf(m.index),
@@ -1852,7 +3208,16 @@ function scanGoFile(file, ctx, findings) {
       else if (ch === "}") depth = Math.max(0, depth - 1);
       else if (depth === 0) topLevel += ch;
     }
-    if (/\b(?:[A-Za-z_]\w*\.(?:Error|Errorf|Fatal|Fatalf|Fail|FailNow)|(?:assert|require)\.Fail(?:f|Now)?)\s*\(/.test(topLevel)) {
+    const enclosingParams = new Set();
+    for (const sc of testingParamScopes) {
+      if (m.index > sc.openBrace && m.index < sc.closeBrace) {
+        for (const pName of sc.params) enclosingParams.add(pName);
+      }
+    }
+    if (
+      hasGoTestingCall(topLevel, enclosingParams, "Error|Errorf|Fatal|Fatalf|Fail|FailNow") ||
+      /\b(?:assert|require)\.Fail(?:f|Now)?\s*\(/.test(topLevel)
+    ) {
       findings.push({
         file,
         line: lineOf(m.index),
@@ -2025,6 +3390,12 @@ function collectRustLeadingAttributes(codeMask, fnKeywordIdx) {
   return { attrs, attrStart };
 }
 
+function matchingCloseDelim(openCh) {
+  if (openCh === "[") return "]";
+  if (openCh === "{") return "}";
+  return ")";
+}
+
 function extractRustFunctions(codeMask) {
   const fns = [];
   const fnRe = /\bfn\s+(\w+)\b/g;
@@ -2033,9 +3404,9 @@ function extractRustFunctions(codeMask) {
     const fnName = m[1];
     let scan = m.index + m[0].length;
     while (scan < codeMask.length && /\s/.test(codeMask[scan])) scan += 1;
-    // Skip optional generic parameter list `<...>`
+    // Skip optional generic parameter list `<...>` while ignoring `->` inside Fn(...) -> T bounds
     if (codeMask[scan] === "<") {
-      const closeAngle = findMatchingDelim(codeMask, scan, "<", ">");
+      const closeAngle = findMatchingAngle(codeMask, scan);
       if (closeAngle === -1) continue;
       scan = closeAngle + 1;
       while (scan < codeMask.length && /\s/.test(codeMask[scan])) scan += 1;
@@ -2066,6 +3437,7 @@ function extractRustFunctions(codeMask) {
       fnStart: m.index,
       attrStart,
       attrs,
+      sigTail: codeMask.slice(closeParen + 1, openBrace),
       openBrace,
       closeBrace,
     });
@@ -2086,10 +3458,18 @@ function scanRustFile(file, ctx, findings) {
     if (hasShouldPanic || isIgnored) continue;
 
     const bodyMask = codeMask.slice(fn.openBrace + 1, fn.closeBrace);
+    const retType = fn.sigTail.split(/\bwhere\b/)[0];
+    const returnsResult = /->[\s\S]*\b\w*Result\b/.test(retType);
+    const signalsResultErr =
+      returnsResult &&
+      (/(?<=[A-Za-z0-9_\)\]\}])\?(?![A-Za-z_])/.test(bodyMask) || /\bErr\s*\(/.test(bodyMask));
+
     const hasAssert =
-      /\b(?:assert|assert_eq|assert_ne|assert_matches|debug_assert\w*|prop_assert\w*|panic)!(?=\s*[\(\[\{])/.test(
+      /\b(?:(?:debug_|prop_)?assert(?:_\w+)?|expect_that|assert_that|panic)!(?=\s*[\(\[\{])/.test(
         bodyMask,
-      ) || /\b(?:unwrap_err|expect_err)\b/.test(bodyMask);
+      ) ||
+      /\b(?:unwrap_err|expect_err)\b/.test(bodyMask) ||
+      signalsResultErr;
     if (!hasAssert) {
       findings.push({
         file,
@@ -2100,32 +3480,32 @@ function scanRustFile(file, ctx, findings) {
     }
   }
 
-  // Tautological assert_eq!(x, x)
-  const rsEqRe = /\bassert_eq!\s*\(/g;
+  // Tautological assert_eq!(x, x) / assert_eq![x, x] / assert_eq!{x, x}
+  const rsEqRe = /\b(?:(?:debug_|prop_)?assert_eq)!\s*([\(\[\{])/g;
   let m;
   while ((m = rsEqRe.exec(codeMask)) !== null) {
-    const open = codeMask.indexOf("(", m.index);
-    const close = findMatchingDelim(codeMask, open, "(", ")");
+    const open = m.index + m[0].length - 1;
+    const close = findMatchingDelim(codeMask, open, m[1], matchingCloseDelim(m[1]));
     if (close === -1) continue;
     const args = splitTopLevelArgs(codeMask, noComments, open + 1, close);
-    if (args.length >= 2 && isTautologicalPair(args[0].raw, args[1].raw, null)) {
+    if (args.length >= 2 && isTautologicalPair(args[0].raw, args[1].raw, null, "", -1, { lang: "rs" })) {
       findings.push({
         file,
         line: lineOf(m.index),
         rule: "tautological-assertion",
-        message: `Tautological assert_eq! (${normalizeExpr(args[0].raw)} vs ${normalizeExpr(args[1].raw)}).`,
+        message: `Tautological assert_eq! (${normalizeExpr(args[0].raw, "rs")} vs ${normalizeExpr(args[1].raw, "rs")}).`,
       });
     }
   }
 
-  // Weak negative HTTP status (scoped to status-bearing expressions with balanced parens)
-  const rsNotEqRe = /\bassert_ne!\s*\(/g;
+  // Weak negative HTTP status (scoped to status-bearing expressions with balanced delimiters)
+  const rsNotEqRe = /\b(?:(?:debug_|prop_)?assert_ne)!\s*([\(\[\{])/g;
   while ((m = rsNotEqRe.exec(codeMask)) !== null) {
-    const open = codeMask.indexOf("(", m.index);
-    const close = findMatchingDelim(codeMask, open, "(", ")");
+    const open = m.index + m[0].length - 1;
+    const close = findMatchingDelim(codeMask, open, m[1], matchingCloseDelim(m[1]));
     if (close === -1) continue;
     const args = splitTopLevelArgs(codeMask, noComments, open + 1, close);
-    if (args.length >= 2 && isStatusBearingHttpComparison(args[0].masked, args[1].masked)) {
+    if (args.length >= 2 && isStatusBearingHttpComparison(args[0].masked, args[1].masked, args[0].raw, args[1].raw)) {
       findings.push({
         file,
         line: lineOf(m.index),
@@ -2135,11 +3515,11 @@ function scanRustFile(file, ctx, findings) {
     }
   }
 
-  // Broad wildcard matches!(expr, _) with balanced delimiters
-  const rsWildRe = /\bmatches!\s*\(/g;
+  // Broad wildcard matches!(expr, _) / matches![expr, _] / matches!{expr, _}
+  const rsWildRe = /\bmatches!\s*([\(\[\{])/g;
   while ((m = rsWildRe.exec(codeMask)) !== null) {
-    const open = codeMask.indexOf("(", m.index);
-    const close = findMatchingDelim(codeMask, open, "(", ")");
+    const open = m.index + m[0].length - 1;
+    const close = findMatchingDelim(codeMask, open, m[1], matchingCloseDelim(m[1]));
     if (close === -1) continue;
     const args = splitTopLevelArgs(codeMask, noComments, open + 1, close);
     if (args.length >= 2 && args[1].masked.trim() === "_") {
@@ -2188,7 +3568,7 @@ function scanRustFile(file, ctx, findings) {
   }
 
   // Unmeasured prop_assume! scoped per enclosing test / proptest! block (advisory lexical heuristic)
-  const rsAssumeRe = /\bprop_assume!\s*\(/g;
+  const rsAssumeRe = /\bprop_assume!\s*[\(\[\{]/g;
   while ((m = rsAssumeRe.exec(codeMask)) !== null) {
     const pos = m.index;
     const enclosingFns = rustFns
@@ -2273,25 +3653,55 @@ function formatTextReport(result) {
   return `${lines.join("\n")}\n`;
 }
 
+function flushAndExit(text, code, stream = process.stdout) {
+  process.exitCode = code;
+  let finished = false;
+  const finish = () => {
+    if (finished) return;
+    finished = true;
+    stream.removeListener("error", onError);
+  };
+  const onError = () => {
+    finish();
+  };
+  stream.once("error", onError);
+  let writeDone = false;
+  let needsDrain = false;
+  const ok = stream.write(text, "utf8", () => {
+    writeDone = true;
+    if (!needsDrain) {
+      finish();
+    }
+  });
+  if (!ok) {
+    needsDrain = true;
+    if (writeDone) {
+      finish();
+    } else {
+      stream.once("drain", finish);
+    }
+  }
+}
+
 function main() {
   const parsed = parseArgs(process.argv.slice(2));
   if (parsed.error) {
-    process.stderr.write(`ERROR: ${parsed.error}\nRun with --help for usage.\n`);
-    process.exit(2);
+    flushAndExit(`ERROR: ${parsed.error}\nRun with --help for usage.\n`, 2, process.stderr);
+    return;
   }
   if (parsed.help) {
-    process.stdout.write(HELP_TEXT);
-    process.exit(0);
+    flushAndExit(HELP_TEXT, 0, process.stdout);
+    return;
   }
   if (parsed.files.length === 0) {
-    process.stderr.write("ERROR: No input files specified. Pass --files <paths...>.\n");
-    process.exit(2);
+    flushAndExit("ERROR: No input files specified. Pass --files <paths...>.\n", 2, process.stderr);
+    return;
   }
 
   const collected = collectInputFiles(parsed.files);
   if (collected.error) {
-    process.stderr.write(`ERROR: ${collected.error}\n`);
-    process.exit(2);
+    flushAndExit(`ERROR: ${collected.error}\n`, 2, process.stderr);
+    return;
   }
 
   const scannedFiles = [];
@@ -2314,12 +3724,12 @@ function main() {
     try {
       raw = readFileSync(item.abs, "utf8");
     } catch (err) {
-      process.stderr.write(`ERROR: Failed to read ${item.display}: ${err.message}\n`);
-      process.exit(2);
+      flushAndExit(`ERROR: Failed to read ${item.display}: ${err.message}\n`, 2, process.stderr);
+      return;
     }
 
     scannedFiles.push(item.display);
-    const ctx = classifySource(raw, lang);
+    const ctx = classifySource(raw, lang, { isJsx: ext === ".jsx" || ext === ".tsx" });
     if (lang === "js") scanJsFile(item.display, ctx, findings);
     else if (lang === "py") scanPythonFile(item.display, ctx, findings);
     else if (lang === "go") scanGoFile(item.display, ctx, findings);
@@ -2358,13 +3768,9 @@ function main() {
     },
   };
 
-  if (parsed.format === "json") {
-    process.stdout.write(`${JSON.stringify(result, null, 2)}\n`);
-  } else {
-    process.stdout.write(formatTextReport(result));
-  }
-
-  process.exit(blockingCount > 0 ? 1 : 0);
+  const output =
+    parsed.format === "json" ? `${JSON.stringify(result, null, 2)}\n` : formatTextReport(result);
+  flushAndExit(output, blockingCount > 0 ? 1 : 0, process.stdout);
 }
 
 main();

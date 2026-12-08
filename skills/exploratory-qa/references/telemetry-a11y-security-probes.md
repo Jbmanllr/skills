@@ -1,85 +1,91 @@
-# Telemetry, Manual A11y, Surface Probes, and Durable State
+# Telemetry L1-L4, Manual A11y, Surface Probes, and Durable State
 
-Use this reference during Phase 3 to run passive L1–L4 telemetry on every transition, gate active probes by verified execution-boundary tier, adapt evidence across non-web surfaces, probe manual WCAG 2.2 AA blind spots, and verify durable owner state and authorization boundaries.
+Use during Phase 3 to run passive Telemetry L1-L4 per transition, gate interactive/active probes by tier/auth, adapt across non-web surfaces, probe manual WCAG 2.2 AA blind spots, and verify durable owner state and authz boundaries.
 
-## 1. 4-Layer Telemetry (Passive Baseline vs. Tier-Gated Active Probes)
+## 1. Telemetry L1-L4 (Passive Observation vs. Active/Interactive Probes)
 
-Implicit runtime oracles (crashes, uncaught exceptions, `4xx`/`5xx`, hangs, overflow) provide low-cost baseline detection (Barr et al., TSE '15), while remaining blind to silent semantic, logic, layout, accessibility, and authorization faults. Keep **production (Tier c) strictly passive observation only**; run active stress, repeat, or fault-injection probes **only** on the explicitly permitted tier:
+Implicit runtime oracles catch crashes, `4xx`/`5xx`, hangs, and overflow cheaply (Barr et al., `TSE '15`) while missing semantic, layout, a11y, and authz faults.
 
-### L1 — Runtime and Client Stability
-- **[Passive — All tiers]:** Inspect console errors, uncaught exceptions, unhandled promise rejections, and SSR/client hydration mismatches or warnings that break interactive bindings on every navigation and action.
-- **[Passive — All tiers]:** Measure main-thread responsiveness using feature-detected **Long Animation Frames (`long-animation-frame` > `50 ms` correlated with user interaction)** and **Event Timing / INP interaction stalls (`> 200 ms`)**, falling back to `new PerformanceObserver(cb).observe({ type: 'longtask', buffered: true })` (`> 50 ms`) only where LoAF is unavailable. *(An idle `> 50 ms` LoAF alone does not prove degraded INP; correlate with interaction timing.)*
-- **[Active, non-destructive — Authorized non-prod (read-only controls) / Verified isolated (mutating controls); NEVER on prod]:** Probe **pre-hydration first-click drops** by activating primary controls immediately after initial load.
-- **[Active — Verified isolated, or authorized non-destructive UI-only toggles on staging (tagged `repeat_probe: k/N`); NEVER non-idempotent writes on staging/prod]:** Repeat key interactions `3-5x` to expose transient accumulation defects (notification toast bleed, duplicate modals, leaked event listeners).
+- **Passive vs. interactive/active eligibility:**
+  - **Passive observation (Tier `(c)` prod default):** Read-only telemetry on authorized public/non-PII views (console, network, layout/reflow/`CLS`, static DOM).
+  - **Interactive / active probes:** Opening overlays/modals, clicking behind exited backdrops, triggering validation errors, probing protected URLs, pre-hydration clicks, repeat toggles, and fault/IDOR probes. On Tier `(c)` prod, interactive read-only or authz/protected-URL probes need **explicit operator authorization**; mutating/fault/IDOR probes stay `Verified isolated only`.
+- **Per-check disposition (anti-deadlock):** Every Telemetry L1-L4 and owner check MUST finish with **`passed | failed | ineligible | unverified`** so a confirmed defect (e.g., keyboard trap) or ineligible probe logs cleanly without deadlocking Phase 3.
 
-### L2 — Network and Async State
-- **[Passive — All tiers]:** Log every unhandled HTTP `4xx`/`5xx`, CORS rejection, CSP violation, or request exceeding `3 s` — **exempting intentional long-lived streams** (SSE, WebSocket, large uploads/downloads), where you check TTFB, progress stalls, and unexpected disconnects instead.
-- **[Passive — All tiers]:** Flag **duplicate identical `GET`/GraphQL requests** fired on the same view or transition (refetch waterfall), **over-fetching / unnecessary data transfer** (unpaginated huge JSON responses, oversized unoptimized media, unused/private fields in SSR or API payloads), and gray failures (HTTP `200` with dropped or truncated payload).
-- **[Active, mutating — Verified isolated only]:** Inspect rapid double-clicks on `POST`/`PATCH` mutations for duplicate non-idempotent writes, and inject a server `500` or offline drop during an optimistic edit to verify the UI rolls back or reconciles honestly instead of showing false success.
+### Telemetry L1 - Runtime and Client Stability
+- **[Passive - All tiers]:** Capture console errors, uncaught exceptions, unhandled promise rejections, and SSR/client hydration mismatches breaking bindings.
+- **[Passive - All tiers, cross-engine]:** Feature-detect via **`PerformanceObserver.supportedEntryTypes`**:
+  - **Primary (cross-engine):** **`PerformanceEventTiming`** (`type: 'event'`, `interactionId !== 0`, **`> 200 ms`**) — explicitly labeled a **lab interaction stall**, **NOT** a 75th-percentile field INP verdict.
+  - **Chromium-only:** **`long-animation-frame` (`>= 50 ms` inclusive, correlated with interaction)**, falling back to Chromium-only **`longtask`** (`> 50 ms`) if absent. On **Firefox/Gecko and Safari/WebKit**, log **`UNVERIFIED_ENGINE_API`** instead of `0`. *(Idle `>= 50 ms` LoAF alone does not prove degraded interaction.)*
+- **[Active - Non-prod / Isolated]:** Probe **pre-hydration first-click drops** on load (read-only on non-prod; mutating on verified isolated). Repeat non-destructive UI toggles (`open/close`, `toggle`) `3-5x` (`repeat_probe: k/N`) on staging/isolated; restrict repeat submits `3-5x` to `Verified isolated only`.
 
-*Performance-scope boundary:* raw FPS, fine component re-renders, slow heap leaks, and SQL index plans belong to deterministic **`V0` static/CI checks** or **`V1` advisory benchmarks, heap-diff, and query-plan gates** (`stack-web-ui` / `stack-postgres-data` / `harness-gating`), not live exploratory QA.
+### Telemetry L2 - Network and Async State
+- **[Passive - All tiers]:** Flag unhandled `4xx`/`5xx`, CORS/CSP failures, requests `> 3 s` (exempt intentional SSE/WebSocket/large transfers — check TTFB, stalls, disconnects), duplicate `GET`/GraphQL refetches, over-fetching (unpaginated JSON, huge media, private SSR/API fields), and gray failures — incl. **GraphQL HTTP `200` with non-empty `errors[]`** and truncated/dropped payloads.
+- **[Active, mutating - Verified isolated only]:** Inspect double-click `POST`/`PATCH` for duplicate requests (requiring correlated authoritative readback before claiming duplicate durable writes) and inject `500`/offline drops during optimistic edits to confirm rollback.
 
-### L3 — Layout, Visual, and Multi-Surface Fidelity
-- **[Passive — All tiers]:** Inspect desktop (`1280+ px`), narrow mobile (`320 CSS px` / `375 px`), `200%` text resize / `400%` zoom, and light/dark themes.
-- **[Passive — All tiers]:** Flag horizontal overflow (`document.documentElement.scrollWidth > document.documentElement.clientWidth`), plus perform a **visual clipping check** (because `overflow: hidden` or CSS clipping can pass width comparisons while still hiding primary buttons or text), overlapping labels, `z-index` occlusion, broken images/fonts, raw i18n keys, and placeholder copy.
-- **[Passive — All tiers]:** Use **Blink Testing** (rapid before/after and cross-viewport visual comparison) to expose alignment and rhythm regressions.
-- **Full-rendering engine rule (Web):** Run visual, layout, reflow, hover/toast, and accessibility QA on **a full-rendering browser engine matching target users (Chromium, WebKit, or Gecko — real paint and compositor; never synthetic DOMs or no-paint headless engines such as Lightpanda)**.
+*Performance boundary:* FPS, micro-re-renders, slow heap leaks, and SQL plans belong to **`V0`** (deterministic static/PR-gating CI checks) or **`V1`** (advisory/nightly benchmarks, heap-diff, query-plan gates) in `stack-web-ui`/`stack-postgres-data`/`harness-gating`.
 
-### L4 — Manual Accessibility and Authz
-- Execute pointer-free keyboard traversal, open hidden dynamic surfaces, verify focus restoration and outermost-modal `document.body` cleanup, and run Durable Owner Triple and role/IDOR checks (Sections 2 and 3; active authz mutation/IDOR probes remain gated to verified isolated env).
+### Telemetry L3 - Layout, Visual, and Multi-Surface Fidelity
+- **[Passive - All tiers, SC `1.4.10` Reflow]:** Inspect desktop (`1280+ px`), narrow mobile (`320`/`375 px`), `200%` text resize (`1.4.4`), `400%` reflow (`1.4.10`), light/dark themes, and **Blink Testing**. Assert **`scrollWidth <= clientWidth`** at `320 CSS px` width (vertical-scrolling views) AND **`scrollHeight <= clientHeight`** at `256 CSS px` height (horizontal-scrolling views — vertical overflow forbidden) across **BOTH `document.documentElement` AND primary inner SPA scroll containers**, plus **visual clipping** (`overflow: hidden` passes scroll checks while hiding controls/text), overlap, `z-index` occlusion, broken media/fonts, raw i18n keys, and placeholder copy.
+- **[Passive - All tiers, feature-detected `CLS`]:** Observe **`layout-shift`** via `PerformanceObserver.supportedEntryTypes`, flagging **`CLS > 0.1` session-window bursts** (excluding `hadRecentInput`); log **`UNVERIFIED_ENGINE_API`** on Gecko/WebKit where unsupported instead of `0`.
+- **Full-rendering engine rule (Web):** Use a **target-matched full-rendering browser engine (Chromium, WebKit, or Gecko — real paint/compositor; never synthetic DOMs or no-paint headless engines)**.
 
-### Multi-Surface L1–L4 Evidence Matrix
+### Telemetry L4 - Manual Accessibility and Authz
+Run pointer-free keyboard traversal, dynamic overlay/focus probes, WCAG 2.2 AA checks, Durable Owner Triple, and tier-authorized authz/post-logout checks (Sections 2-3).
 
-For non-web targets, select the matching row below rather than failing web-only DOM or browser-engine gates:
+### Multi-Surface Telemetry L1-L4 Evidence Matrix
 
-| Surface | L1 Runtime / Stability | L2 Network / Async | L3 Layout / Presentation / I/O | L4 Accessibility / Authz / State |
+Apply the matching row for non-web targets instead of failing web-only DOM gates:
+
+| Surface | Telemetry L1 (Runtime) | Telemetry L2 (Network/Async) | Telemetry L3 (Layout/I/O) | Telemetry L4 (A11y/Authz/State) |
 | --- | --- | --- | --- | --- |
-| **Web** | Console errors, hydration, `LoAF > 50 ms` / `INP > 200 ms` | `4xx`/`5xx`, `> 3 s` (exempt streams), refetches, over-fetch | Target-matched full browser (`scrollWidth <= clientWidth` + clip), Blink | Keyboard, WCAG 2.2 AA, outermost-modal unlock, Durable Owner Triple |
-| **Mobile** | OS crash/ANR logs; **process eviction & ambiguous-send honesty** across background/kill/network loss | Offline/retry reconciliation, duplicate writes, timeout recovery | Dynamic Type scaling, RTL mirroring, safe-area/notch clipping | Native VoiceOver/TalkBack focus order, **touch-AT slider/gesture alternatives**, Durable Owner Triple |
-| **Desktop** | App & embedded WebView logs, main-thread hangs, leak spikes | Local IPC/network errors, stalled syncs, retry idempotency | Window resize, HiDPI scaling, tray/multi-monitor, light/dark | OS accessibility tree/keyboard nav, modal focus, Durable Owner Triple |
-| **CLI / API** | Exit codes, panics, **unattended fast-fail** when non-interactive (no hangs waiting on stdin) | Status/header/schema contracts, idempotent retries, `HTTP 202` durable completion | **Mixed-stream pipe handling** (clean `stdout`/`stderr` separation) & **`tcsetattr` terminal-state readback** after abort | Authn/authz/tenant boundaries, file/secret permissions, Durable Owner Triple |
+| **Web** | Telemetry L1 above (Event Timing `> 200 ms`, Chromium `LoAF >= 50 ms`) | Telemetry L2 above (`4xx`/`5xx`, GraphQL `200 errors[]`, `> 3 s`, refetches) | Telemetry L3 above (real browser, `320`/`256 px` reflow+clip, `CLS > 0.1`, Blink) | Keyboard, WCAG 2.2 AA, live-click modal unlock, `bfcache`, Owner Triple |
+| **Mobile** | OS crash/ANR; process eviction & ambiguous-send honesty across kill/offline | Offline/retry reconciliation, duplicate writes, timeout recovery | Dynamic Type scaling, RTL mirroring, safe-area/notch clipping | VoiceOver/TalkBack focus order, touch-AT slider/gesture alternatives, Owner Triple |
+| **Desktop** | App/WebView logs, main-thread hangs, leak spikes | Local IPC/network errors, stalled syncs, retry idempotency | Window resize, HiDPI scaling, tray/multi-monitor, light/dark | OS a11y tree/keyboard nav, modal focus, Owner Triple |
+| **CLI / API** | Exit codes, panics, unattended fast-fail when non-interactive | Status/header/schema contracts, idempotent retries, `HTTP 202` durable completion | Clean `stdout`/`stderr` separation; **interactive/TUI CLIs only: `tcgetattr` before & after abort on retained PTY (API-only: `N/A`)** | Authn/authz/tenant boundaries, file/secret permissions, Owner Triple |
 
-## 2. Manual WCAG 2.2 AA Probes (Beyond Automated Scanners)
+## 2. Manual WCAG 2.2 AA Live Probes (Beyond Automated Scanners)
 
-In Deque's 2021 WCAG 2.0/2.1 AA strict-rule audit sample (`> 2,000` audits), automated rules detected `57.38%` of raw issue volume (`16/50` criteria) — a sample-scoped volume metric, **not** a WCAG 2.2 ceiling or universal rule percentage. Do **not** claim literal `0%` automated coverage globally (automated WCAG scanners do flag rules such as positive `tabindex`; see `stack-web-ui`'s `references/a11y-rendering.md` if installed), while recognizing that logical focus order (`SC 2.4.3`), visible focus across dynamic states (`SC 2.4.7`), and meaningful sequence (`SC 1.3.2`) remain largely manual. **`0` automated violations never proves WCAG 2.2 AA compliance**; never skip manual verification on dynamic states even for partially automated criteria.
+Deque's 2021 WCAG 2.0/2.1 AA strict-rule sample (`> 2,000` audits) detected `57.38%` of raw issue volume (`16/50` criteria) — a volume metric, **not** a WCAG 2.2 ceiling (`0` scanner findings never proves compliance; scanners miss unopened states per `WebAIM Million Feb '26`, `56.1M` errors). Keep live manual probe triggers here and consult `stack-web-ui`'s `references/a11y-rendering.md` / `spec-tdd`'s `references/a11y-visual-journeys.md` for full normative WCAG exception clauses. *(Opening overlays, clicking backdrops, and triggering validation errors are interactive probes — authorized non-prod or explicit prod operator auth.)*
 
-1. **`WebAIM Million (Feb '26)` unopened-state trap:** Automated error counts (`56.1M` errors across `1M` pages) fall spuriously whenever modals, drawers, dropdowns, comboboxes, validation errors, and empty states remain unopened. Explicitly open every dynamic overlay and trigger validation errors before inspecting accessibility state.
-2. **Pointer-free keyboard walkthrough:** Complete the charter using only `Tab`, `Shift+Tab`, `Enter`, `Space`, `Esc`, and arrow keys; confirm every interactive control is reachable, activatable, visibly focused, and escapable without a pointer.
-3. **`Radix #1241` outermost-modal `body` unlock check:**
-   - **Nested inner modal:** Dismissing an inner/child modal while an outer modal remains open **MUST preserve** the outer modal's background inert/scroll lock and return focus inside the outer modal.
-   - **Outermost modal:** Strictly after closing the **outermost** modal, drawer, popover, or menu (`Esc`, close button, and backdrop click), actively click, scroll, and tab into underlying page controls, and verify **`getComputedStyle(document.body).pointerEvents !== 'none'`** (`radix-ui/primitives#1241` leaves residual CSS `pointer-events: none` on `<body>`, not just HTML `inert`) alongside confirming `document.body` is not left `inert`, `aria-hidden="true"`, or scroll-locked.
-4. **Trigger-deletion focus return:** When a dialog or inline menu deletes or hides its own trigger button (such as deleting a table row or archiving a card), verify keyboard focus moves predictably to an adjacent item, container heading, or safe control instead of collapsing to `document.body`.
-5. **WCAG 2.2 visual-interaction & state probes:**
-   - **SC `2.4.11` Focus Not Obscured (Minimum, AA):** Tab past sticky headers, cookie banners, floating footers, and toast stacks — AA fails when the focused element is **entirely hidden** by author-created content (partial occlusion is AAA `SC 2.4.12`).
-   - **SC `1.4.4` Resize Text (`200%`) vs. SC `1.4.10` Reflow:** Test **`1.4.4`** separately at `200%` text resize (confirming computed text scales and functionality stays intact), and test **`1.4.10`** at `320 CSS px` width (vertical scrolling content) or `256 CSS px` height (horizontal scrolling content) checking `document.documentElement.scrollWidth <= document.documentElement.clientWidth` plus visual clipping, while recording valid **essential two-dimensional exceptions** (data tables, maps, diagrams, toolbars).
-   - **SC `2.5.8` Target Size (Minimum) & truncation:** Flag compact interactive controls smaller than `24x24 CSS px` unless they pass the `24 CSS px` diameter spacing circle OR qualify under an explicit WCAG exception (**inline** text links, **user-agent** default controls, **equivalent** oversized control on the same page, or **essential** layout); also flag long or RTL strings truncated without accessible expansion.
-   - **Intermediate toggle/disclosure states & programmatic error binding:** Verify toggle and disclosure controls accurately update **`aria-pressed` / `aria-expanded`** across intermediate (pending/loading) and settled states, and verify form validation errors link programmatically (`aria-describedby` / `aria-invalid`) without stealing focus unexpectedly.
-6. **Assistive-technology boundary:** Real screen-reader ergonomics (VoiceOver, NVDA, JAWS), live-region verbosity, and cognitive clarity remain `UNVERIFIED_RUNTIME` unless tested live with assistive technology; record this gap under Obstacles in the PROOF debrief.
+1. **Dynamic-state sweep & keyboard walk:** Open modals, drawers, popovers, comboboxes, validation errors, and empty states; traverse using only `Tab`, `Shift+Tab`, `Enter`, `Space`, `Esc`, and arrows. Verify intermediate `aria-pressed`/`aria-expanded` transitions and `aria-describedby`/`aria-invalid` error binding without focus theft. Log traps as `failed` (`QA-NNN`) and advance.
+2. **Overlay focus split & `Radix #1241` outermost-modal live-click unlock:**
+   - **Modal dialogs:** Focus enters and traps; closing a **nested inner modal** preserves the outer modal's lock and returns focus inside the outer modal. Closing the **outermost** modal (`Esc`, close button, backdrop) restores focus (or moves to surviving neighbor/heading on trigger deletion — never `document.body`) AND passes a **live click behind the transparent/exited backdrop** plus `getComputedStyle(document.body).pointerEvents !== 'none'`, no stale `inert`, `aria-hidden="true"`, or stuck scroll-lock.
+   - **Non-modal dialogs, popovers, & menus:** Do **not** trap `Tab`; dismiss cleanly (`Esc`, outside click, focus-out).
+   - **Tooltips (`role="tooltip"`):** Focus stays on trigger; pointer can move from trigger onto tooltip without dismissal.
+3. **WCAG 2.2 AA live triggers & preferences:**
+   - **`2.4.11` Focus Not Obscured (AA):** Tab past sticky headers, banners, footers, toasts — fails if focus is completely hidden (apply WCAG Notes 1-2 for user-movable panels/user-opened overlays; full clauses in `stack-web-ui`).
+   - **`1.4.4` Resize Text (`200%`) & `1.4.10` Reflow:** Test `200%` text resize separately from `1.4.10` reflow per Telemetry L3 (essential 2D exceptions in `spec-tdd`/`stack-web-ui`).
+   - **`2.5.8` Target Size & `2.5.7` Dragging Movements:** Flag `< 24x24 CSS px` controls failing spacing/exceptions (5 exceptions in `spec-tdd`/`stack-web-ui`) and long/RTL truncation; verify every author-provided drag/slider/reorder control has a **single-pointer** non-drag alternative (keyboard alone fails `2.5.7`).
+   - **`3.3.7` Redundant Entry & `3.3.8` Accessible Auth:** Verify multi-step forms reuse prior entry (`3.3.7`) and login/MFA allows paste/password managers without memory puzzles (`3.3.8`; exceptions in `stack-web-ui`).
+   - **`prefers-reduced-motion` & `forced-colors`:** Under `prefers-reduced-motion: reduce`, check non-essential motion reduction (label `SC 2.3.3` strictly **AAA / product objective**, NEVER an AA failure; still enforce `SC 2.2.2` A pause/stop/hide `> 5 s`). Under `forced-colors: active`, verify borders, focus outlines, and `currentColor` icons remain visible.
+4. **Assistive-technology boundary:** Real screen-reader ergonomics (VoiceOver, NVDA, JAWS), live-region verbosity, and cognitive clarity remain `UNVERIFIED_RUNTIME` unless tested live; log in `Obstacles`.
 
-## 3. Durable Owner Triple (`State AND Side-Effects AND Principal`) and Authz Probes
+## 3. Durable Owner Triple, Authz Probes, and Operational Stop Guards
 
-Success toasts, optimistic cache updates, HTTP `200` responses, and browser console errors do not prove durable server state.
+Toasts, optimistic UI, HTTP `200`s, and console errors do not prove durable server state.
 
-- **Durable Owner Triple (`State AND Side-Effects AND Principal`) with Authoritative Observers:** After every exploratory mutation or authorization probe, verify each claimed property through an **authoritative observer** (never a UI-only assumption):
-  - **State (Authoritative observer: clean API readback or direct DB query):** Confirm the intended state change persisted (or the rejected mutation left durable state untouched). *Warning:* a UI reload alone can rehydrate optimistic `localStorage`, IndexedDB, or service-worker cache and does not prove server durability.
-  - **Side-Effects (Authoritative observer: external sink, mailpit/sandbox, outbox, webhook log, or audit log):** Confirm zero forbidden side effects occurred (no duplicate rows, unintended emails, webhook fan-out, or leaked attributes). *Warning:* UI reload alone cannot prove external notifications were not delivered — if no sink/outbox observer was checked, record Side-Effects as **`unknown`** rather than claiming zero side effects.
-  - **Principal (Authoritative observer: independent session/token & tenant-scoped readback):** Confirm only the authorized actor and tenant performed and can observe the state.
-- **`"CORS != write failed"` (`Folklore/Debunked`):** Failed CORS preflights (`OPTIONS`) can prevent dispatch of non-simple requests, whereas **simple/CORS-safelisted requests** (such as HTML form posts or `text/plain` requests) and **post-preflight response CORS failures** still execute server-side before browsers block reading the response. Never assume a CORS console error stopped a server mutation; inspect durable server state via an authoritative observer.
-- **Authz / IDOR / Direct-Action Probes (strictly honoring Out-of-Band Execution-Boundary Guard):**
-  - *Logged-out direct URL (passive read-only):* Open protected routes and resource URLs unauthenticated; confirm `401`/redirect with zero leaked SSR HTML or JSON payload.
-  - *Cross-user / cross-tenant IDOR (verified isolated env):* Replay a valid resource ID from synthetic User A inside synthetic User B's session; confirm `403`/`404` and unchanged durable owner state.
-  - *UI-disabled privileged controls (verified isolated env):* Invoke the underlying endpoint or server action directly when a button is disabled or hidden in the UI; verify server-side enforcement does not rely on client guards.
-  - *Tenant isolation cue:* Escalate any cross-tenant aggregate or empty-context row leak for non-superuser RLS testing.
+- **Durable Owner Triple (`State AND Side-Effects AND Principal`) with correlated authoritative observers:**
+  - **State (clean API/DB readback):** Confirm durable persistence or unchanged state (UI reload can rehydrate `localStorage`/IndexedDB/SW cache).
+  - **Side-Effects (sink/mailpit/outbox/webhook/audit log):** **Correlated readback rule:** two browser requests alone prove a duplicate request, **NOT** a duplicate charge or duplicate row — require correlated authoritative owner/sink readback before graduating a durable-effect claim; if unchecked, record `effect_status: unknown`.
+  - **Principal (independent session/tenant readback):** Confirm only the authorized actor/tenant acted and observes state.
+  - **`"CORS != write failed"`:** Failed preflights can block non-simple dispatch, whereas simple/CORS-safelisted requests and post-preflight response failures still execute server-side before browsers hide the response; verify via authoritative observer.
+- **Pre-dispatch authority & operational stop guards (`SKILL.md` Invariant 1):**
+  - Pre-dispatch, bind probes to authorized actions, synthetic principals/sanitized fixtures (cloned real customer data is NOT safe), observers, and allowlist.
+  - **`429` / WAF / CAPTCHA / lockout guard:** Halt active/auth probes immediately on `429`, WAF block, CAPTCHA, or lockout; **cap failed auth probes `<= 2`** per principal/run.
+  - **Ban state-changing & metered `GET`s on Tiers `(b)/(c)`:** Never visit `/unsubscribe`, `/verify?token=...`, magic-link/confirmation URLs, metered exports, or paid/LLM/AI `GET`s.
+  - **Accidental-PII halt & purge:** If a prod/staging endpoint unexpectedly returns customer PII, **halt immediately**, purge unredacted payloads/captures without saving customer data, log sanitized metadata only (route template, status, field presence) as `P0`, and alert the operator.
+- **Tier-gated authz & session probes:**
+  - *Logged-out direct URL (active authz probe — **explicit operator authorization required on Tier `(c)` prod**; permitted on authorized non-prod):* Open protected routes unauthenticated; confirm `401`/redirect with zero leaked SSR HTML/JSON (run accidental-PII halt & purge if customer data appears).
+  - *Post-logout `Back` / `bfcache` & client-storage check (authorized non-prod / synthetic account):* After logout, hit **Back** (catch `bfcache`/cached authenticated DOM leaks) and check `localStorage`, `sessionStorage`, IndexedDB, and non-HttpOnly cookies for residual tokens or user state.
+  - *Cross-user/tenant IDOR & UI-disabled controls (`Verified isolated only`):* Replay synthetic User A resource ID under synthetic User B (`403`/`404` + unchanged durable state); invoke UI-disabled server actions directly; escalate tenant leaks for non-superuser RLS matrix testing.
 
 ## 4. Cross-Skill DRY Boundaries and Report-Only Fallbacks
 
-Keep live unscripted runtime probing here and automated CI specifications in their canonical owners so rules never duplicate across skills:
+Keep live unscripted probing here and hand off graduation specs to a **separate downstream `spec-tdd` editing session** (never editing repo files inside this QA session):
 
 | Concern | `exploratory-qa` (Live Manual Probes) | Canonical Automated Owner |
 | --- | --- | --- |
-| **WCAG 2.2 AA & Layout** | Unopened modals/errors, outermost-modal `Radix #1241` unlock, trigger-deletion focus, `320 px` reflow + clipping, Blink Testing | `spec-tdd` CI journeys & `stack-web-ui` web rendering/scanner wiring |
-| **Security, RLS & Authz** | Live direct-URL/IDOR probes, UI-disabled action checks, Durable Owner Triple & CORS state readback | `spec-tdd` 7-probe non-superuser RLS, authz matrix & negative TLS specs |
+| **WCAG 2.2 AA & Layout** | Unopened states, modal/popover/tooltip focus, `Radix #1241` live-click unlock, `320`/`256 px` reflow+clip, Blink | `spec-tdd`'s `references/a11y-visual-journeys.md` & `stack-web-ui`'s `references/a11y-rendering.md` |
+| **Security, RLS & Authz** | Direct-URL/IDOR/post-logout `bfcache`, UI-disabled action probes, Durable Owner Triple & CORS readback | `spec-tdd`'s `references/security-rls-authz.md` (non-superuser RLS matrix, authz matrix & negative TLS) |
 
-- **Automated WCAG 2.2 AA CI specs, visual baselines, and `@J0001` journeys:** Load `spec-tdd`'s `references/a11y-visual-journeys.md` if installed; otherwise **emit a report-only graduation spec** in the QA report specifying the exact target-matched real-browser assertions (keyboard traversal, focus return, `320 px` reflow + clipping, RTL) without editing repository files.
-- **Automated non-superuser 7-probe RLS, BOLA/BFLA authz matrices, and negative TLS specs:** Load `spec-tdd`'s `references/security-rls-authz.md` if installed; otherwise **emit a report-only graduation spec** in the QA report specifying exact `401`/`403`/`404` status codes and unchanged durable owner state without editing repository files.
-- **Web rendering patterns, automated WCAG scanner wiring, and `INP`/`LoAF` responsiveness:** Load `stack-web-ui`'s `references/a11y-rendering.md` if installed; otherwise run automated WCAG scans across open dynamic states and light/dark themes alongside real-browser keyboard, `LoAF`/`INP`, and reflow checks.
+- **Report-only fallbacks:** When `spec-tdd` is absent, keep complete graduation specs (target-matched browser assertions or exact `401`/`403`/`404` + durable-state oracles) in `<scratch>/report.md` with zero repo edits. When `stack-web-ui` is absent, pair open-state/theme scans with real-browser keyboard, Event Timing/LoAF, `CLS`, and reflow checks.

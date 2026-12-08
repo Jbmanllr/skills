@@ -1989,7 +1989,8 @@ test("parseLinuxCgroup handles cgroup v2 quotas, ancestor memory.high, inactive_
   assert.equal(v2.psiMemFull, 1.25);
   assert.equal(v2.psiCpuSome, 18.25);
 
-  // Absent cgroup v2 & absent PSI -> graceful host fallback and "unavailable" PSI
+  // Absent cgroup v2 & absent PSI: non-root cgroup v1 container hides unknown container headroom (null),
+  // while root cgroup v1 host falls back to host MemAvailable, and PSI reports "unavailable"
   const fallback = parseLinuxCgroup({
     hostNproc: 4,
     procMeminfo: `MemTotal:        8388608 kB\nMemAvailable:    6291456 kB\n`,
@@ -2001,10 +2002,20 @@ test("parseLinuxCgroup handles cgroup v2 quotas, ancestor memory.high, inactive_
   assert.equal(fallback.cgroupVersion, "fallback");
   assert.equal(fallback.cEff, 4);
   assert.equal(fallback.mEffGb, 8);
-  assert.equal(fallback.mHeadroomGb, 6);
+  assert.equal(fallback.mHeadroomGb, null);
   assert.equal(fallback.psiMemSome, "unavailable");
   assert.equal(fallback.psiMemFull, "unavailable");
   assert.equal(fallback.psiCpuSome, "unavailable");
+
+  const rootFallback = parseLinuxCgroup({
+    hostNproc: 4,
+    procMeminfo: `MemTotal:        8388608 kB\nMemAvailable:    6291456 kB\n`,
+    procSelfCgroup: "1:memory:/\n",
+    cgroupControllers: null,
+    memoryPressure: null,
+    cpuPressure: null,
+  });
+  assert.equal(rootFallback.mHeadroomGb, 6);
 });
 
 test("computeWorkers implements REF-11 2c/7GiB ts-build W=2, 7 profiles, hysteresis, anti-starvation, and hard refusals (CAP-15v2)", async () => {
@@ -4666,19 +4677,25 @@ test("withGateStateLock serializes concurrent .gate-state.json read-modify-write
     assert.equal(ranInside, true);
     assert.equal(existsSync(lockDir), false, "Lock dir must be cleaned up after callback");
 
-    // 2. Stale age lockdir (different hostname, expired acquiredAtMs) is reclaimed
+    // 2. Stale age lockdir from a foreign host fails closed by default (C-18 host-local safety)
+    //    and is only reclaimed when allowForeignHostReclaim: true is explicitly opted in
     mkdirSync(lockDir, { recursive: true });
     writeFileSync(
       join(lockDir, "owner.json"),
       JSON.stringify({ pid: 12345, hostname: "remote-stale-host.invalid", acquiredAtMs: Date.now() - 60_000 }),
       "utf8",
     );
+    await assert.rejects(
+      () => withGateStateLock(stateFile, async () => {}, { staleMs: 500, timeoutMs: 250 }),
+      /foreign-host/i,
+    );
+    assert.equal(existsSync(lockDir), true, "Foreign-host lock dir must not be deleted by default");
     await withGateStateLock(
       stateFile,
       async () => {
         assert.equal(existsSync(lockDir), true);
       },
-      { staleMs: 500 },
+      { staleMs: 500, allowForeignHostReclaim: true },
     );
     assert.equal(existsSync(lockDir), false);
 

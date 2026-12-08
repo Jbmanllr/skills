@@ -11,51 +11,52 @@ metadata:
 
 # Untangle & Evolve (Safe Refactoring Engine v2)
 
-Reduce structural debt via hotspot triage, immutable baselines, release-aware Expand-Contract transitions, trunk PR batches, and candidate-locked fresh review.
-
 ## Core Invariants
 
-1. **Fixed Closed-Loop Order:** `Baseline` -> `Migrate` -> **`Verify #1`** -> `Delete` -> **`Verify #2`** -> **`Candidate-Locked Review`**. Never delete before Verify #1 or review before Verify #2; re-verify and re-review after any pruning, rescue, or rebase.
-2. **Release-Status Switch:** Read `release_status` (`pre-release` vs `released`; default `released`) from `AGENTS.md`. Inventory explicit promises and persistent data first: replace in place (`pre-release`, resetting only confirmed disposable data), or use `Expand -> Backfill -> Switch -> Contract` on `released` breaking DDL, APIs, queues, and SDKs (additive-only edits need no `contract`; `contract` requires prior switch/drain proof). Separate refactors from bug fixes.
-3. **Bounded-Context SSOT & L1–L2 Guard:** Enforce SSOT *inside* each Bounded Context with translated contracts across contexts. Protect proved L1–L2 resilience properties (idempotency, outboxes, locks, fencing, backoff+jitter, circuit breakers, cancellation); consolidate duplicated retries only after proving the surviving owner and attempt budget.
-4. **Premise Check, `DEFERRED_COLD`, & `diagnostic_noop`:** Verify docs against live code; mark stable code `DEFERRED_COLD`. Finish zero-edit/route-only runs via `mode: "diagnostic_noop"`. Store state in gitignored `.scratch/<run-id>/untangle-ledger.json` (`schema_version: "1.0"`, `artifact_type: "untangle-ledger"`); pass raw JSON, never prose.
-5. **`Apply` vs `Route` & `H1`:** Run mechanical fixes in `apply_queue[]`; log breaking contracts, ambiguities, irreversible migrations, cross-team boundaries, and unproven Tier-2 deletions in non-blocking `route_queue[]` for `H1`.
-6. **Fresh Context & Fallback:** Run diagnosis and Phase 4 review in a **fresh context window** (`<= 25–32K` tokens, `<= 10–15` turns). Without subagents (or `< 15K` LOC), use a clean reset; if the host lacks isolation, save revision-bound handoffs, run a read-only pass, and exit with independent review pending.
+1. **Closed-Loop Order:** `Baseline` -> `Migrate` -> **`Verify #1`** -> `Delete` -> **`Verify #2`** -> **`Candidate-Locked Review`**. Re-verify and re-review after any pruning, rescue, rebase, or same-PR Phase 5 edit.
+2. **Release Switch & `policy_source`:** Pin `policy_source` to `origin/<base>` tip (cite local base ref if no remote) and read `release_status` (`pre-release` vs `released`; default `released`) from `AGENTS.md`. Inventory promises/data first: replace in place (`pre-release`, disposable data only), or use **`Expand -> Backfill/Reconcile -> Switch -> Stop Legacy Writes / Relax Legacy Constraints -> Contract`** on `released` breaking DDL/APIs/queues/SDKs (keep dual-write through `Switch` for `N-1` rollback). Separate refactors from bug fixes.
+3. **Bounded-Context SSOT & L1–L2:** Keep SSOT *inside* one Bounded Context; translate across contexts. Protect proved L1–L2 resilience controls; consolidate stacked retries only with a proved owner and attempt budget.
+4. **Premise Check, `DEFERRED_COLD`, & `diagnostic_noop`:** Verify docs against live code; mark cold files `DEFERRED_COLD`. Finish zero-edit/route-only runs as `mode: "diagnostic_noop"` (clean worktree outside `.scratch/`). Pass raw JSON in gitignored `.scratch/<run-id>/untangle-ledger.json` (`schema_version: "1.0"`, `artifact_type: "untangle-ledger"`).
+5. **`Apply` vs `Route` (`H1`):** Run mechanical slices in `apply_queue[]`; log owner-authority escalations in non-blocking `route_queue[]`.
+6. **Fresh Context (All Repo Sizes):** Run diagnosis and Phase 4 review in a **fresh context window** (`<= 25–32K` tokens, `<= 10–15` turns). Without subagents, use a clean reset; without isolation, save handoffs, run a read-only pass, and exit `PENDING_INDEPENDENT_REVIEW`.
 
-## Closed-Loop Workflow (Phases 0–5)
+## Workflow (Phases 0–5)
 
-- **Phase 0 — Hotspots & `V0`:** Pin `release_status`, `base_branch`, `stop_budget`; run repo `V0`. Mine hotspots/`S7` seams into `.scratch/<run-id>/phase0-diag/` via `evidence-review`'s `scripts/pass0-ledger.mjs` *(fallback: `git rev-parse HEAD HEAD^{tree}`, `git ls-files`, 90d `git log --numstat`)*. Mark cold code `DEFERRED_COLD`; init `untangle-ledger.json`.
-- **Phase 1 — Diagnosis:** Ask *"should these change together?"* (`hidden_link`, `needless_link`, `surplus`, `special_case_synthesis`), compare `>= 2` options with the Deletion Test, check L1–L2 invariants, and split `apply_queue[]` vs `route_queue[]`.
-- **Phase 2 — Immutable Baseline:** Derive spec oracles (load `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` if installed) and observational characterization tests; commit separately (`characterization_baseline_sha`), lock existing `locked_baseline_test_paths[]` across every commit, and hold configurable local coverage policy (`<= 2.5 pp`, max `5.0 pp`, inspired by FreshBrew).
-- **Phase 3 — Trunk PR Batch:** 1 slice = 1 short-lived worktree on `base_branch` within `stop_budget`:
-  1. **Migrate (`step1_migrate_sha`):** Move callers obeying Expand-Contract (retaining old interfaces during `expand`/`backfill` is valid).
-  2. **Verify #1:** Run gates via `harness-gating`'s `scripts/harness-gate.mjs` (`--lock-tests-from <sha> --lock-test-paths <csv>`) and its `scripts/floor-guard.mjs` *(fallback: `bash -euo pipefail`, `executed_tests >= 1`, baselines untouched)*; bind `tested_sha`/`tested_tree_oid`.
-  3. **Delete (`step3_delete_sha`):** Remove retired paths in a separate commit obeying Chesterton 2-tier proofs; keep `tier2_quarantined` on disk.
-  4. **Verify #2:** Re-run gates bound to `step3_delete_sha` (or `candidate_sha` after opt-in `proof-pruning`/rescue).
-- **Phase 4 — Candidate-Locked Review & Gate:** In a **fresh** `.scratch/<run-id>/phase4-review/` at the merge candidate SHA (never reusing Phase 0 artifacts), run `evidence-review`'s `references/pass3-refutation-and-preservation.md` and its `scripts/pass3-verify-gate.mjs` (`--mode untangle --repo <repo> --format json > pass3-receipt.json`; *fallback:* clean-reset audit), then run from the installed skill dir:
+- **Phase 0 — Hotspots & `V0`:** Pin `policy_source`, `release_status`, `base_branch`, `diagnostic_start_sha`, `stop_budget`; run repo `V0`. Mine hotspots/`S7` seams into `.scratch/<run-id>/phase0-diag/` via `evidence-review`'s `scripts/pass0-ledger.mjs` *(fallback: `git rev-parse HEAD HEAD^{tree}`, `git ls-files`, 90d `git log --numstat`)*. Init `untangle-ledger.json`.
+- **Phase 1 — Diagnosis:** Classify (`hidden_link`, `needless_link`, `surplus`, `special_case_synthesis`), compare `>= 2` options via the Deletion Test, check L1–L2 invariants, and split `apply_queue[]` / `route_queue[]`.
+- **Phase 2 — Immutable Baseline:** Derive spec oracles (`spec-tdd`'s `references/pack-a-oracles-and-doubles.md` if installed) and characterization tests; commit tests/fixtures only (`characterization_baseline_sha`), lock regular-file `locked_baseline_test_paths[]`, and hold local coverage policy (`<= 2.5 pp`, ceiling `5.0 pp`).
+- **Phase 3 — Trunk PR Batch:** 1 slice = 1 worktree on `base_branch` inside `stop_budget`:
+  1. **Migrate (`step1_migrate_sha`):** Move callers per Expand-Contract; keep retired paths intact through Verify #1.
+  2. **Verify #1:** Run `harness-gating`'s `scripts/harness-gate.mjs` (`--lock-tests-from <sha> --lock-test-paths <csv>`) and its `scripts/floor-guard.mjs` *(fallback: native test runner exit `0`, `executed_tests >= 1`, baselines untouched)*; bind `tested_sha`/`tested_tree_oid`.
+  3. **Delete (`step3_delete_sha`):** Retire paths in a separate commit with Chesterton 2-tier proofs; keep `tier2_quarantined` symbols on disk (quarantine-only batches need no separate commit).
+  4. **Verify #2:** Re-run gates bound to `step3_delete_sha` (or post-pruning/Phase-5 `candidate_sha`).
+- **Phase 4 — Candidate-Locked Review & Gate:** In a **fresh** `.scratch/<run-id>/phase4-review/` (never reusing Phase 0), run `evidence-review`'s `scripts/pass0-ledger.mjs --base <base-sha>`, its `references/pass3-refutation-and-preservation.md`, and its `scripts/pass3-verify-gate.mjs`:
   ```bash
-  node <skill-dir>/scripts/untangle-transition-gate.mjs --repo <repo> --ledger <repo>/.scratch/<run-id>/untangle-ledger.json --batch <BATCH-ID> --candidate-sha <sha> --pass3-receipt <repo>/.scratch/<run-id>/phase4-review/pass3-receipt.json --check-legacy-pattern "<symbol>" --format json
+  node skills/evidence-review/scripts/pass3-verify-gate.mjs --run-dir <repo>/.scratch/<run-id>/phase4-review --repo <repo> --mode untangle --base <base-sha> --expected-delete-sha <candidate-sha> --format json
   ```
-  *Flags:* default binds `HEAD` (`--allow-historical-sha`); SHA-1/SHA-256; excludes changelogs/ADRs (`--include-docs`); `--quarantine-allowlist <json>` checks disk existence. *Exits:* `0` PASS · `1` runtime · `2` CLI/schema · `3` SHA/HEAD/tree · `13` loop/Pass 3/baseline/Expand-Contract/Chesterton · `14` legacy · `15` caps.
-- **Phase 5 — CI Ratchet & Maps:** Prove CI rules Red-Green (firing logic), calibrate `< 10%` eFP over adjudicated advisory alerts + `unused_suppressions: 0`, script-generate maps, and write boundary ADRs (`system-architect`).
+  Consume `<repo>/.scratch/<run-id>/phase4-review/pass3-gate-receipt.json` directly (never redirect stdout over it; *fallback:* clean-reset audit or `PENDING_INDEPENDENT_REVIEW`; resolve blocking `UNVERIFIED_RUNTIME` probes), then run:
+  ```bash
+  node <skill-dir>/scripts/untangle-transition-gate.mjs --repo <repo> --ledger <repo>/.scratch/<run-id>/untangle-ledger.json --batch <BATCH-ID> --candidate-sha <sha> --pass3-receipt <repo>/.scratch/<run-id>/phase4-review/pass3-gate-receipt.json --check-legacy-pattern "<symbol>" --format json
+  ```
+- **Phase 5 — CI Ratchet & Maps:** Prove CI rules Red-Green, calibrate `< 10%` eFP + `unused_suppressions: 0`, script-generate maps, and write boundary ADRs (`system-architect`). Land same-PR edits before Verify #2 + Phase 4, or re-run both at the new SHA.
 
-## Reference Routing (One per Phase)
+## Reference Routing
 
-| Phase or Trigger | Reference |
+| Trigger | Reference |
 | :--- | :--- |
-| Phase 0–1: Hotspots, `DEFERRED_COLD`, lens, L1–L2, Bounded-Context SSOT | [references/diagnostic-lens-and-hotspots.md](references/diagnostic-lens-and-hotspots.md) |
-| Phase 3 (Migrate): Release switch, Expand-Contract, compatibility, deprecation | [references/release-switch-and-expand-contract.md](references/release-switch-and-expand-contract.md) |
-| Phase 2–4 (Delete): Chesterton 2-tier, quarantine, baselines, parity, `Law T4` | [references/chesterton-two-tier-deletion.md](references/chesterton-two-tier-deletion.md) |
-| Phase 3 (Batches): Trunk PRs, `Apply`/`Route`, `diagnostic_noop`, ledger & Pass 3 | [references/trunk-based-pr-batches.md](references/trunk-based-pr-batches.md) |
-| Phase 5: Calibrated CI ratchets, Red-Green proof, script maps, ADRs | [references/fitness-ratchet-and-adr.md](references/fitness-ratchet-and-adr.md) |
-| Phase 4 Gate: Deterministic Untangle v2 state-machine & batch-cap checker | [scripts/untangle-transition-gate.mjs](scripts/untangle-transition-gate.mjs) |
+| Phase 0–1: Hotspots, lens, L1–L2, SSOT | [diagnostic-lens-and-hotspots.md](references/diagnostic-lens-and-hotspots.md) |
+| Phase 3 (Migrate): Release switch, Expand-Contract | [release-switch-and-expand-contract.md](references/release-switch-and-expand-contract.md) |
+| Phase 2–4 (Delete): Chesterton 2-tier, `Law T4` | [chesterton-two-tier-deletion.md](references/chesterton-two-tier-deletion.md) |
+| Phase 3–4 (Batches): Caps, queues, ledger, exits | [trunk-based-pr-batches.md](references/trunk-based-pr-batches.md) |
+| Phase 5: Calibrated CI ratchets, maps, ADRs | [fitness-ratchet-and-adr.md](references/fitness-ratchet-and-adr.md) |
+| Phase 4 Gate: Deterministic Untangle v2 checker | [untangle-transition-gate.mjs](scripts/untangle-transition-gate.mjs) |
 
-## Peer & Stack Handoffs (DRY, Optional)
+## Peer & Stack Handoffs (Optional)
 
 - **Core peers:** `evidence-review`, `spec-tdd`, `harness-gating`, `proof-pruning`, `software-design`, `system-architect`.
-- **Stack packs (1 slot/worker; fallback to manifests):** Pick one active slot from `stack-typescript`, `stack-python`, `stack-go`, `stack-postgres-data`, `stack-web-ui`, `stack-rust`, or `stack-c-cpp` (its `references/v0-toolchain.md`); use a separate slice returning its receipt for `stack-postgres-data`'s `references/migrations-rls.md` (DDL/RLS) or `stack-web-ui`'s `references/a11y-rendering.md` (UI a11y).
+- **Stack packs (1 slot/worker; manifest fallback):** Pick one from `stack-typescript`, `stack-python`, `stack-go`, `stack-postgres-data`, `stack-web-ui`, `stack-rust`, `stack-c-cpp` (its `references/v0-toolchain.md`); open a separate slice returning its receipt for `stack-postgres-data`'s `references/migrations-rls.md` or `stack-web-ui`'s `references/a11y-rendering.md`.
 
 ## Done When
 
-1. **Edit batch:** Ancestry holds; baselines untouched across all commits; Verify #1/#2 bound to tested SHAs; fresh Phase 4 review / `--pass3-receipt` passed at merge candidate; gate exits `0`; `route_queue[]` surfaced for `H1`.
-2. **Diagnostic no-op / route-only:** `mode: "diagnostic_noop"` records `0` edits with clean/`DEFERRED_COLD` evidence + `route_queue[]` and gate exits `0`.
+1. **Edit batch:** Regular-file baselines untouched; Verify #1/#2 SHA-bound; fresh `pass3-gate-receipt.json` (`mode: "untangle"`, `0` blocking `UNVERIFIED_RUNTIME` probes) passed at merge candidate; gate exits `0`; `route_queue[]` surfaced for `H1`.
+2. **No-op / route-only:** `mode: "diagnostic_noop"` pins `base_branch`/`diagnostic_start_sha` on a clean worktree (`0` edits) and exits `0`.

@@ -3,6 +3,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
   existsSync,
+  lstatSync,
   mkdirSync,
   readFileSync,
   realpathSync,
@@ -11,12 +12,13 @@ import {
   statSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { tmpdir } from "node:os";
+import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage: diff-intake-and-route.mjs [options]
 
-Sanitize an untrusted PR diff, pin base-ref policy files from merge-base,
+Sanitize an untrusted PR diff, pin trusted base-ref policy files from --base,
 emit not_applied privilege/hidden-text alerts, and compute monotonic T0-T3
 risk routing with semantic risk-ordered file lists.
 
@@ -27,9 +29,10 @@ Options:
   --out-dir <dir>                Required output directory for artifacts
   --pr-meta-file <json>          Optional PR metadata JSON file to sanitize
   --redact-pr-metadata           Quarantine PR title/body/comments for security scans
-  --policy-files <csv>           Comma-separated policy files to pin from merge-base
-                                 (default: AGENTS.md)
-  --purge-clone-hooks <dir>      Optional disposable clone dir to strip harness configs
+  --policy-files <csv>           Comma-separated policy files to pin from --base
+                                 (default: AGENTS.md,TESTING.md,SECURITY.md)
+  --purge-clone-hooks <dir>      Optional disposable git clone inside OS temp root
+                                 carrying .evidence-review-disposable-clone at --head
   --confirm-disposable-clone     Required confirmation flag for --purge-clone-hooks
   --format <json|text>           Output format on stdout (default: json)
   -h, --help                     Show this help message and exit 0
@@ -78,7 +81,26 @@ const PRIVILEGE_DIR_PREFIXES = [
 
 const PRIVILEGE_EXACT_PATHS = new Set([".gitlab-ci.yml"]);
 
-const DOCS_EXTENSIONS = new Set([".md", ".mdx", ".markdown", ".txt", ".rst", ".adoc"]);
+const PURE_PROSE_DOC_EXTENSIONS = new Set([".md", ".markdown", ".rst", ".adoc"]);
+
+const EDITORIAL_DOC_BASENAMES = new Set([
+  "readme",
+  "readme.txt",
+  "license",
+  "license.txt",
+  "copying",
+  "copying.txt",
+  "changelog",
+  "changelog.txt",
+  "notice",
+  "notice.txt",
+  "authors",
+  "authors.txt",
+]);
+
+const DISPOSABLE_CLONE_MARKER = ".evidence-review-disposable-clone";
+
+const DEFAULT_POLICY_FILES = ["AGENTS.md", "TESTING.md", "SECURITY.md"];
 
 const RGI_SUBDIVISION_FLAGS = [
   [0x1f3f4, 0xe0067, 0xe0062, 0xe0065, 0xe006e, 0xe0067, 0xe007f], // England
@@ -142,8 +164,8 @@ const RISK_DIMENSIONS = [
   {
     id: "systems_unsafe_ffi",
     score: 65,
-    pathRe: /(?:^|\/)(?:ffi|unsafe|bindgen|native)\b/i,
-    hunkRe: /\b(?:unsafe\s*\{|extern\s+"C"|ctypes\.|cgo)\b/,
+    pathRe: /(?:\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|def)$|(?:^|\/)(?:abi|ffi|unsafe|bindgen|native|include)(?:\/|\.|$))/i,
+    hunkRe: /\b(?:unsafe\s*\{|extern\s+"C"|ctypes\.|cgo)\b|#\[\s*(?:no_mangle|repr\s*\(\s*C\s*\))\s*\]|__declspec\s*\(\s*dllexport\s*\)/,
   },
 ];
 
@@ -194,6 +216,40 @@ function toPosix(relPath) {
 function isSameOrContains(parentPath, childPath) {
   const rel = relative(parentPath, childPath);
   return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function isStrictlyInside(parentPath, childPath) {
+  const rel = relative(parentPath, childPath);
+  return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
+}
+
+function canonicalRealpath(targetPath) {
+  let resolved =
+    typeof realpathSync.native === "function" ? realpathSync.native(targetPath) : realpathSync(targetPath);
+  if (process.platform === "win32") {
+    resolved = resolved.replace(/^\\\\\?\\/, "");
+    if (/^[A-Z]:/.test(resolved)) {
+      resolved = resolved[0].toLowerCase() + resolved.slice(1);
+    }
+  }
+  return resolved;
+}
+
+function sameCanonicalPath(a, b) {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
+function canonicalizeMaybeMissing(targetPath) {
+  const abs = resolve(targetPath);
+  const tail = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  return join(canonicalRealpath(cur), ...tail);
 }
 
 function matchRgiFlagAt(text, idx) {
@@ -512,10 +568,37 @@ function isPrivilegePath(relPath) {
   return false;
 }
 
-function isDocsPath(relPath) {
+function isPureProseDocPath(relPath) {
   if (isPrivilegePath(relPath)) return false;
   const ext = extname(relPath).toLowerCase();
-  return DOCS_EXTENSIONS.has(ext);
+  if (PURE_PROSE_DOC_EXTENSIONS.has(ext)) return true;
+  const baseLower = basename(relPath).toLowerCase();
+  return EDITORIAL_DOC_BASENAMES.has(baseLower);
+}
+
+function hasExecutableMdxContent(text) {
+  if (!text) return false;
+  const fencedLines = computeFenceLineSet(text);
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  for (let i = 0; i < lines.length; i += 1) {
+    if (fencedLines.has(i + 1)) continue;
+    const raw = lines[i];
+    if (/^\s*(?:import|export)\s+/.test(raw)) {
+      return true;
+    }
+    // Remove inline code spans so backticked examples in prose do not false-positive
+    const withoutInlineCode = raw.replace(/`+[^`]*`+/g, "");
+    if (/<\/?[A-Z][A-Za-z0-9_.-]*(?:\s|\/|>|$)|<>|<\/>/.test(withoutInlineCode)) {
+      return true;
+    }
+    if (/<[a-z][A-Za-z0-9_-]*\b[^>]*=\s*\{/.test(withoutInlineCode)) {
+      return true;
+    }
+    if (/\{[^{}\n]+\}/.test(withoutInlineCode)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function computeFenceLineSet(text) {
@@ -699,18 +782,94 @@ function sanitizePrMetadata(rawMeta, redact, alerts) {
   };
 }
 
+function validateDisposableCloneTarget(purgeTarget, repoReal, headSha) {
+  let lstat;
+  try {
+    lstat = lstatSync(purgeTarget);
+  } catch {
+    return `ERROR: --purge-clone-hooks target is not an existing directory: ${purgeTarget}`;
+  }
+  if (lstat.isSymbolicLink() || !lstat.isDirectory()) {
+    return `ERROR: --purge-clone-hooks target must be a real non-symlink directory: ${purgeTarget}`;
+  }
+
+  const purgeReal = canonicalRealpath(purgeTarget);
+  if (isSameOrContains(purgeReal, repoReal) || isSameOrContains(repoReal, purgeReal)) {
+    return `ERROR: Refusing to purge hooks inside or containing primary repository (${purgeReal} vs ${repoReal}).`;
+  }
+
+  const tmpReal = canonicalRealpath(tmpdir());
+  if (!isStrictlyInside(tmpReal, purgeReal)) {
+    return `ERROR: Refusing to purge hooks outside OS temp root (${purgeReal} not strictly inside ${tmpReal}).`;
+  }
+
+  const markerPath = join(purgeReal, DISPOSABLE_CLONE_MARKER);
+  let markerStat;
+  try {
+    markerStat = lstatSync(markerPath);
+  } catch {
+    return `ERROR: Refusing to purge directory lacking explicit disposable marker (${DISPOSABLE_CLONE_MARKER}): ${purgeReal}`;
+  }
+  if (markerStat.isSymbolicLink() || !markerStat.isFile()) {
+    return `ERROR: Disposable marker ${DISPOSABLE_CLONE_MARKER} must be a regular non-symlink file: ${purgeReal}`;
+  }
+
+  const markerText = readFileSync(markerPath, "utf8").trim();
+  if (markerText.startsWith("{")) {
+    try {
+      const markerObj = JSON.parse(markerText);
+      if (markerObj?.head_sha && markerObj.head_sha !== headSha) {
+        return `ERROR: Disposable clone marker head_sha (${markerObj.head_sha}) does not match reviewed head (${headSha}).`;
+      }
+    } catch {
+      return `ERROR: Malformed JSON in ${DISPOSABLE_CLONE_MARKER} at ${purgeReal}.`;
+    }
+  }
+
+  const topRes = runGit(purgeReal, ["rev-parse", "--show-toplevel"], { allowFail: true });
+  if (!topRes.ok || !topRes.stdout.trim()) {
+    return `ERROR: Refusing to purge non-git directory (${purgeReal}); target must be a disposable git clone.`;
+  }
+  const cloneTopReal = canonicalRealpath(topRes.stdout.trim());
+  if (!sameCanonicalPath(cloneTopReal, purgeReal)) {
+    return `ERROR: Refusing to purge subdirectory of a git repo (${purgeReal} !== ${cloneTopReal}).`;
+  }
+
+  const cloneHeadRes = runGit(purgeReal, ["rev-parse", "--verify", "HEAD^{commit}"], { allowFail: true });
+  if (!cloneHeadRes.ok || cloneHeadRes.stdout.trim() !== headSha) {
+    return `ERROR: Refusing to purge disposable clone whose HEAD (${cloneHeadRes.stdout.trim() || "unresolved"}) does not match reviewed HEAD (${headSha}).`;
+  }
+
+  return null;
+}
+
 function purgeDisposableClone(cloneDir) {
+  const cloneReal = canonicalRealpath(cloneDir);
   const removed = [];
   for (const dirName of HARNESS_CONFIG_DIRS) {
-    const target = join(cloneDir, dirName);
-    if (existsSync(target)) {
+    const target = join(cloneReal, dirName);
+    let st;
+    try {
+      st = lstatSync(target);
+    } catch {
+      continue;
+    }
+    if (st.isSymbolicLink()) {
+      rmSync(target, { force: true });
+      removed.push(dirName);
+    } else if (sameCanonicalPath(canonicalRealpath(dirname(target)), cloneReal)) {
       rmSync(target, { recursive: true, force: true });
       removed.push(dirName);
     }
   }
   for (const fileName of [".mcp.json", "mcp.json", ".cursorrules"]) {
-    const target = join(cloneDir, fileName);
-    if (existsSync(target)) {
+    const target = join(cloneReal, fileName);
+    try {
+      lstatSync(target);
+    } catch {
+      continue;
+    }
+    if (sameCanonicalPath(canonicalRealpath(dirname(target)), cloneReal)) {
       rmSync(target, { force: true });
       removed.push(fileName);
     }
@@ -766,29 +925,33 @@ function main() {
     process.exit(2);
   }
 
+  const repoReal = canonicalRealpath(repoDir);
   const purgeTarget = opts["purge-clone-hooks"] ? resolve(opts["purge-clone-hooks"]) : null;
-  if (purgeTarget !== null) {
-    if (!opts["confirm-disposable-clone"]) {
-      process.stderr.write(
-        "ERROR: --purge-clone-hooks requires explicit --confirm-disposable-clone confirmation.\n",
-      );
+  if (purgeTarget !== null && !opts["confirm-disposable-clone"]) {
+    process.stderr.write(
+      "ERROR: --purge-clone-hooks requires explicit --confirm-disposable-clone confirmation.\n",
+    );
+    process.exit(2);
+  }
+
+  // Confine --out-dir inside repo to gitignored directories
+  const outParentExisting = canonicalizeMaybeMissing(outDir);
+  if (isSameOrContains(repoReal, outParentExisting)) {
+    const relOut = toPosix(relative(repoReal, outParentExisting));
+    if (relOut === "") {
+      process.stderr.write("ERROR: --out-dir must not be the repository root itself.\n");
       process.exit(2);
     }
-    if (!existsSync(purgeTarget) || !statSync(purgeTarget).isDirectory()) {
-      process.stderr.write(`ERROR: --purge-clone-hooks target is not an existing directory: ${purgeTarget}\n`);
-      process.exit(2);
-    }
-    const repoReal = realpathSync(repoDir);
-    const purgeReal = realpathSync(purgeTarget);
-    if (isSameOrContains(purgeReal, repoReal) || isSameOrContains(repoReal, purgeReal)) {
+    const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", relOut], { allowFail: true });
+    if (!ignRes.ok) {
       process.stderr.write(
-        `ERROR: Refusing to purge hooks inside or containing primary repository (${purgeReal} vs ${repoReal}).\n`,
+        `ERROR: --out-dir inside repository must be gitignored (got "${relOut}").\n`,
       );
       process.exit(2);
     }
   }
 
-  const rawPolicyList = opts["policy-files"]?.length ? opts["policy-files"] : ["AGENTS.md"];
+  const rawPolicyList = opts["policy-files"]?.length ? opts["policy-files"] : DEFAULT_POLICY_FILES;
   const policyFiles = rawPolicyList
     .flatMap((entry) => entry.split(","))
     .map((s) => s.trim())
@@ -820,6 +983,14 @@ function main() {
   }
   const mergeBaseSha = mbRes.stdout.trim();
   const headTreeOid = treeRes.stdout.trim();
+
+  if (purgeTarget !== null) {
+    const purgeErr = validateDisposableCloneTarget(purgeTarget, repoReal, headSha);
+    if (purgeErr) {
+      process.stderr.write(`${purgeErr}\n`);
+      process.exit(2);
+    }
+  }
 
   // Compute cumulative diff stats and patch (unquoted UTF-8 paths + NUL-delimited rename handling)
   const nameStatusRaw = runGit(repoDir, [
@@ -904,10 +1075,10 @@ function main() {
   const alerts = [];
   const { sanitizedPatch, fileHunks } = parseAndSanitizeUnifiedDiff(rawPatch, alerts);
 
-  // Pin base policy files strictly from merge-base
+  // Pin trusted base policy files strictly from --base ref (origin/<base>), never PR HEAD
   const pinnedPolicyFiles = [];
   for (const relPolicy of policyFiles) {
-    const showRes = runGit(repoDir, ["show", `${mergeBaseSha}:${relPolicy}`], { allowFail: true });
+    const showRes = runGit(repoDir, ["show", `${baseSha}:${relPolicy}`], { allowFail: true });
     const modifiedInPr = statusByPath.has(relPolicy) || renamedOldPaths.has(relPolicy);
     if (showRes.ok) {
       const dest = join(outDir, "pinned-base-policy", relPolicy);
@@ -916,6 +1087,8 @@ function main() {
       pinnedPolicyFiles.push({
         path: relPolicy,
         pinned_path: dest,
+        source_ref: opts.base,
+        source_sha: baseSha,
         sha256,
         status: "pinned",
         modified_in_pr: modifiedInPr,
@@ -924,6 +1097,8 @@ function main() {
       pinnedPolicyFiles.push({
         path: relPolicy,
         pinned_path: null,
+        source_ref: opts.base,
+        source_sha: baseSha,
         sha256: null,
         status: "absent_at_base",
         modified_in_pr: modifiedInPr,
@@ -939,7 +1114,7 @@ function main() {
         kind: "not_applied_policy_edit",
         path: isPrivilegePath(relPath) ? relPath : oldPath,
         line: null,
-        detail: `PR (${status}) modifies policy, harness, hook, or CI file; base policy pinned to merge-base and T3 escalation forced`,
+        detail: `PR (${status}) modifies policy, harness, hook, or CI file; base policy pinned to --base ref and T3 escalation forced`,
       });
     } else if (relPath === "package.json" || relPath.endsWith("/package.json")) {
       const hunks = fileHunks.get(relPath);
@@ -995,9 +1170,6 @@ function main() {
     totalDeleted += stat.deleted;
     directories.add(dirname(relPath));
 
-    const docsFile = isDocsPath(relPath);
-    if (!docsFile) allDocsOnly = false;
-
     const hunks = fileHunks.get(relPath) ?? {
       addedText: [],
       deletedText: [],
@@ -1006,16 +1178,24 @@ function main() {
     };
 
     let fencedCodeChanged = false;
+    let executableMdx = false;
     const ext = extname(relPath).toLowerCase();
-    if (ext === ".md" || ext === ".mdx" || ext === ".markdown") {
+    const oldPathForRisk = renamedFromByPath.get(relPath);
+    const oldExt = oldPathForRisk ? extname(oldPathForRisk).toLowerCase() : "";
+
+    let headTextForMd = null;
+    let baseTextForMd = null;
+    if (ext === ".md" || ext === ".mdx" || ext === ".markdown" || oldExt === ".mdx") {
       const headShow = runGit(repoDir, ["show", `${headSha}:${relPath}`], { allowFail: true });
       const baseShow = runGit(
         repoDir,
-        ["show", `${mergeBaseSha}:${renamedFromByPath.get(relPath) ?? relPath}`],
+        ["show", `${mergeBaseSha}:${oldPathForRisk ?? relPath}`],
         { allowFail: true },
       );
-      const headFences = headShow.ok ? computeFenceLineSet(headShow.stdout) : new Set();
-      const baseFences = baseShow.ok ? computeFenceLineSet(baseShow.stdout) : new Set();
+      if (headShow.ok) headTextForMd = headShow.stdout;
+      if (baseShow.ok) baseTextForMd = baseShow.stdout;
+      const headFences = headTextForMd !== null ? computeFenceLineSet(headTextForMd) : new Set();
+      const baseFences = baseTextForMd !== null ? computeFenceLineSet(baseTextForMd) : new Set();
       if (
         hunks.addedLineNums.some((n) => headFences.has(n)) ||
         hunks.deletedLineNums.some((n) => baseFences.has(n))
@@ -1025,10 +1205,30 @@ function main() {
       }
     }
 
+    if (ext === ".mdx" || oldExt === ".mdx") {
+      const hunkCombined = [...hunks.addedText, ...hunks.deletedText].join("\n");
+      executableMdx =
+        hasExecutableMdxContent(headTextForMd) ||
+        hasExecutableMdxContent(baseTextForMd) ||
+        hasExecutableMdxContent(hunkCombined);
+    }
+
+    const newIsProse =
+      (isPureProseDocPath(relPath) || (ext === ".mdx" && !isPrivilegePath(relPath) && !executableMdx));
+    const oldIsProse =
+      !oldPathForRisk ||
+      isPureProseDocPath(oldPathForRisk) ||
+      (oldExt === ".mdx" && !isPrivilegePath(oldPathForRisk) && !executableMdx);
+    const docsFile = newIsProse && oldIsProse;
+    if (!docsFile) allDocsOnly = false;
+
     const riskReasons = [];
     let riskScore = docsFile ? 10 : /(?:^|\/)(?:tests?|__tests__|spec)\//i.test(relPath) || /\.(?:test|spec)\./i.test(relPath) ? 20 : 40;
 
-    const oldPathForRisk = renamedFromByPath.get(relPath);
+    if (executableMdx) {
+      riskReasons.push("executable_mdx");
+    }
+
     if (isPrivilegePath(relPath) || (oldPathForRisk && isPrivilegePath(oldPathForRisk))) {
       riskScore = Math.max(riskScore, 100);
       riskReasons.push("privilege_or_policy_edit");
@@ -1037,7 +1237,11 @@ function main() {
 
     const combinedHunkText = [...hunks.addedText, ...hunks.deletedText].join("\n");
     for (const dim of RISK_DIMENSIONS) {
-      if (dim.pathRe.test(relPath) || (combinedHunkText && dim.hunkRe.test(combinedHunkText))) {
+      if (
+        dim.pathRe.test(relPath) ||
+        (oldPathForRisk && dim.pathRe.test(oldPathForRisk)) ||
+        (combinedHunkText && dim.hunkRe.test(combinedHunkText))
+      ) {
         riskScore = Math.max(riskScore, dim.score);
         riskReasons.push(dim.id);
         globalTierReasons.add(dim.id);
@@ -1051,7 +1255,8 @@ function main() {
       deleted_lines: stat.deleted,
       risk_score: riskScore,
       risk_reasons: riskReasons,
-      is_docs_only: docsFile,
+      is_docs_only: docsFile && riskReasons.length === 0,
+      executable_mdx: executableMdx,
       fenced_code_changed: fencedCodeChanged,
     });
   }
@@ -1070,7 +1275,8 @@ function main() {
     globalTierReasons.add("large_blast_radius");
   }
 
-  const effectiveDocsOnly = allDocsOnly && alerts.length === 0;
+  // Single authoritative invariant: docs_only is true iff tier === "T0" (zero risk triggers, zero alerts, all pure prose)
+  const effectiveDocsOnly = allDocsOnly && alerts.length === 0 && globalTierReasons.size === 0;
   let tier = "T2";
   if (globalTierReasons.size > 0) {
     tier = "T3";
@@ -1081,6 +1287,7 @@ function main() {
   } else {
     tier = "T2";
   }
+  const fastExitEligible = tier === "T0" && effectiveDocsOnly && !anyFencedCodeChanged && alerts.length === 0;
 
   const exitCode = alerts.length > 0 ? 10 : 0;
 
@@ -1104,9 +1311,17 @@ function main() {
     base_ref: opts.base,
     base_sha: baseSha,
     merge_base_sha: mergeBaseSha,
+    policy_source: {
+      ref: opts.base,
+      sha: baseSha,
+      merge_base_sha: mergeBaseSha,
+      basis: "base_ref",
+      base_tip_differs_from_merge_base: baseSha !== mergeBaseSha,
+    },
     tier,
     tier_reasons: Array.from(globalTierReasons).sort(),
     docs_only: effectiveDocsOnly,
+    fast_exit_eligible: fastExitEligible,
     fenced_code_changed: anyFencedCodeChanged,
     total_added_lines: totalAdded,
     total_deleted_lines: totalDeleted,

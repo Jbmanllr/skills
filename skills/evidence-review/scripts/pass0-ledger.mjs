@@ -22,6 +22,7 @@ coverage-ledger.json.
 Options:
   --repo <dir>                   Git repository root (default: cwd)
   --base <ref>                   Optional base git ref (e.g. origin/main)
+  --head-sha <ref>               Optional pinned commit ref/SHA (default: HEAD)
   --out-dir <dir>                Required output directory for artifacts
   --release-status <status>      Override release status: pre-release | released
   --max-slice-tokens <n>         Target max code tokens per slice (default: 25000)
@@ -92,10 +93,19 @@ const BINARY_EXTS = new Set([
 const TRUST_BOUNDARY_RE =
   /(?:^|\/)(?:auth|authz|authn|rbac|acl|tenant|rls|middleware|routes?|controllers?|handlers?|api|billing|invoice|payment|charge|ledger|migrations?|crypto|secrets?|webhooks?|outbox|queue|workers?|jobs?|serializers?|contracts?|schemas?|\.github\/workflows)(?:\/|\.|$)/i;
 
+const ABI_FFI_PATH_RE =
+  /(?:\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|def)$|(?:^|\/)(?:abi|ffi|bindgen|native|include)(?:\/|\.|$))/i;
+
+const ABI_FFI_CONTENT_RE =
+  /\bextern\s+"C"|#\[\s*(?:no_mangle|repr\s*\(\s*C\s*\))\s*\]|__declspec\s*\(\s*dllexport\s*\)|__attribute__\s*\(\s*\(\s*visibility\b|\bcgo\b/;
+
 const ENTRYPOINT_RE =
   /(?:^|\/)(?:routes?|controllers?|handlers?|pages|app|cli|server|main|index)\b/i;
 
 const JS_EXTENSIONS = [".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"];
+const STATIC_IMPORT_SUPPORTED_EXTS = new Set([...JS_EXTENSIONS, ".py", ".rs"]);
+const CAT_FILE_BATCH_MAX_BYTES = 32 * 1024 * 1024;
+const CAT_FILE_BATCH_MAX_ITEMS = 500;
 
 function cleanEnv() {
   const env = { ...process.env };
@@ -130,6 +140,57 @@ function runGit(repoDir, args, { allowFail = false } = {}) {
   }
 }
 
+function runGitBuffer(repoDir, args, { input = undefined } = {}) {
+  return execFileSync("git", args, {
+    cwd: repoDir,
+    env: cleanEnv(),
+    input,
+    maxBuffer: 64 * 1024 * 1024,
+    stdio: [input !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
+  });
+}
+
+function readGitBlobsInBatches(repoDir, candidates, onBlob) {
+  let idx = 0;
+  while (idx < candidates.length) {
+    const batch = [];
+    let estBytes = 0;
+    while (
+      idx < candidates.length &&
+      batch.length < CAT_FILE_BATCH_MAX_ITEMS &&
+      (batch.length === 0 || estBytes + candidates[idx].size + 128 <= CAT_FILE_BATCH_MAX_BYTES)
+    ) {
+      batch.push(candidates[idx]);
+      estBytes += candidates[idx].size + 128;
+      idx += 1;
+    }
+
+    const input = `${batch.map((item) => item.oid).join("\n")}\n`;
+    const buf = runGitBuffer(repoDir, ["cat-file", "--batch"], { input });
+
+    let offset = 0;
+    for (const item of batch) {
+      const nl = buf.indexOf(0x0a, offset);
+      if (nl === -1) {
+        throw new Error(`Unexpected truncated git cat-file --batch header for ${item.path}`);
+      }
+      const header = buf.subarray(offset, nl).toString("utf8");
+      const parts = header.split(" ");
+      if (parts.length < 3 || parts[0] !== item.oid || parts[1] !== "blob") {
+        throw new Error(`Unable to read committed blob ${item.oid} (${item.path}): ${header}`);
+      }
+      const byteLen = Number.parseInt(parts[2], 10);
+      const contentStart = nl + 1;
+      const contentEnd = contentStart + byteLen;
+      if (!Number.isFinite(byteLen) || byteLen < 0 || contentEnd > buf.length) {
+        throw new Error(`Unexpected truncated git cat-file --batch body for ${item.path}`);
+      }
+      onBlob(item, buf.subarray(contentStart, contentEnd));
+      offset = contentEnd + 1;
+    }
+  }
+}
+
 function writeAtomic(filePath, content) {
   mkdirSync(dirname(filePath), { recursive: true });
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
@@ -149,15 +210,49 @@ function globToRegex(glob) {
 
 function detectReleaseStatus(repoDir, refForPolicy) {
   const res = runGit(repoDir, ["show", `${refForPolicy}:AGENTS.md`], { allowFail: true });
-  if (!res.ok) return "released";
-  const text = res.stdout;
-  if (/(?:release\s+status[^a-z\n]{0,20}`?pre-release`?|^`?pre-release`?\s*[—-])/im.test(text)) {
-    return "pre-release";
+  if (!res.ok) {
+    return { status: "released", found: false, declared: false, contradictory: false };
   }
-  if (/(?:release\s+status[^a-z\n]{0,20}`?released`?|^`?released`?\s*[—-])/im.test(text)) {
-    return "released";
+  const text = res.stdout.replace(/\r\n/g, "\n");
+  const declaredValues = new Set();
+
+  // 1. Inline declaration: "Release status: pre-release" / "Release status — released"
+  for (const m of text.matchAll(/release\s+status\s*[:—-]\s*`?(pre-release|released)`?(?![a-z0-9-])/gi)) {
+    declaredValues.add(m[1].toLowerCase());
   }
-  return "released";
+
+  // 2. Markdown heading section: "## Release status\n\n`pre-release`" (with or without explanation/dash)
+  const headingRe = /^#{1,6}\s+release\s+status\b[^\n]*$/gim;
+  let hm = headingRe.exec(text);
+  while (hm !== null) {
+    const after = text.slice(hm.index + hm[0].length);
+    const lines = after.split("\n");
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (trimmed.startsWith("#")) break;
+      const valMatch = /^(?:[-*]\s*)?`?(pre-release|released)`?(?:\s*[—:.-]|\s*$)/i.exec(trimmed);
+      if (valMatch) {
+        declaredValues.add(valMatch[1].toLowerCase());
+      }
+      break;
+    }
+    hm = headingRe.exec(text);
+  }
+
+  // 3. Standalone lead line: "`pre-release` — ..."
+  for (const m of text.matchAll(/^`?(pre-release|released)`?\s*[—-]/gim)) {
+    declaredValues.add(m[1].toLowerCase());
+  }
+
+  if (declaredValues.size > 1) {
+    return { status: null, found: true, declared: true, contradictory: true };
+  }
+  if (declaredValues.size === 1) {
+    const [only] = declaredValues;
+    return { status: only, found: true, declared: true, contradictory: false };
+  }
+  return { status: "released", found: true, declared: false, contradictory: false };
 }
 
 function classifyOutOfScope(relPath, rawBuf, excludeRegexes) {
@@ -324,17 +419,24 @@ function findCyclicCoreNodes(nodes, adjMap) {
   return cyclic;
 }
 
-function parseIgnoreRevs(repoDir, explicitFile) {
-  const pathToRead = explicitFile
-    ? resolve(explicitFile)
-    : existsSync(join(repoDir, ".git-blame-ignore-revs"))
-      ? join(repoDir, ".git-blame-ignore-revs")
-      : null;
+function parseIgnoreRevs(repoDir, headSha, explicitFile) {
   const ignored = new Set();
-  if (!pathToRead || !existsSync(pathToRead)) return ignored;
-  for (const rawLine of readFileSync(pathToRead, "utf8").split(/\r?\n/)) {
+  let content = null;
+  if (explicitFile) {
+    const abs = resolve(explicitFile);
+    if (existsSync(abs)) {
+      content = readFileSync(abs, "utf8");
+    }
+  } else {
+    const showRes = runGit(repoDir, ["show", `${headSha}:.git-blame-ignore-revs`], { allowFail: true });
+    if (showRes.ok) {
+      content = showRes.stdout;
+    }
+  }
+  if (!content) return ignored;
+  for (const rawLine of content.split(/\r?\n/)) {
     const clean = rawLine.replace(/#.*$/, "").trim();
-    if (/^[0-9a-f]{7,40}$/i.test(clean)) {
+    if (/^[0-9a-f]{7,64}$/i.test(clean)) {
       ignored.add(clean.toLowerCase());
     }
   }
@@ -362,7 +464,7 @@ function loadExternalImportGraph(graphPath, adjMap, fileSet) {
   }
 }
 
-function parseGitHistory(repoDir, sinceEpoch, ignoredShas, inScopeSet) {
+function parseGitHistory(repoDir, headSha, sinceEpoch, ignoredShas, inScopeSet) {
   const logRes = runGit(
     repoDir,
     [
@@ -373,14 +475,16 @@ function parseGitHistory(repoDir, sinceEpoch, ignoredShas, inScopeSet) {
       `--since=@${sinceEpoch}`,
       "--pretty=format:COMMIT\t%H\t%ae",
       "--numstat",
+      headSha,
     ],
     { allowFail: true },
   );
 
   const fileChurn = new Map();
   const pairCounts = new Map();
+  let windowCommitCount = 0;
   if (!logRes.ok || !logRes.stdout) {
-    return { fileChurn, pairCounts };
+    return { fileChurn, pairCounts, windowCommitCount };
   }
 
   let currentSha = null;
@@ -390,6 +494,7 @@ function parseGitHistory(repoDir, sinceEpoch, ignoredShas, inScopeSet) {
 
   function flushCommit() {
     if (!currentSha || skipCommit) return;
+    windowCommitCount += 1;
     const unique = Array.from(new Set(commitFiles)).filter((f) => inScopeSet.has(f)).sort();
     if (unique.length >= 2 && unique.length <= 30) {
       for (let i = 0; i < unique.length; i += 1) {
@@ -434,7 +539,55 @@ function parseGitHistory(repoDir, sinceEpoch, ignoredShas, inScopeSet) {
   }
   flushCommit();
 
-  return { fileChurn, pairCounts };
+  return { fileChurn, pairCounts, windowCommitCount };
+}
+
+function computePinnedDiffStats(repoDir, mergeBaseSha, headSha) {
+  const numstatRaw = runGit(repoDir, [
+    "-c",
+    "core.quotepath=false",
+    "diff",
+    "--numstat",
+    "-z",
+    mergeBaseSha,
+    headSha,
+  ]).stdout;
+  const tokens = numstatRaw.split("\0");
+  let addedTotal = 0;
+  let deletedTotal = 0;
+  const changedFiles = [];
+
+  for (let i = 0; i < tokens.length; ) {
+    const token = tokens[i];
+    if (!token) break;
+    const parts = token.split("\t");
+    if (parts.length < 3) {
+      i += 1;
+      continue;
+    }
+    const added = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
+    const deleted = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
+    let relPath;
+    if (parts[2] === "") {
+      relPath = tokens[i + 2] ?? "";
+      i += 3;
+    } else {
+      relPath = parts.slice(2).join("\t");
+      i += 1;
+    }
+    addedTotal += added;
+    deletedTotal += deleted;
+    if (relPath) changedFiles.push({ path: relPath, added, deleted });
+  }
+
+  return {
+    merge_base_sha: mergeBaseSha,
+    head_sha: headSha,
+    files_changed: changedFiles.length,
+    total_added_lines: addedTotal,
+    total_deleted_lines: deletedTotal,
+    changed_files: changedFiles,
+  };
 }
 
 function subsystemOf(relPath) {
@@ -460,6 +613,7 @@ function buildSeamManifest(fileInfos, s7Pairs) {
     S5_resilience_timeouts_budgets: [],
     S6_config_secrets_iac_runtime: [],
     S7_invisible_cochange: s7Pairs,
+    ABI_FFI_native_boundary: [],
   };
 
   const clientFiles = fileInfos.filter((f) => /(?:^|\/)(?:web|ui|client|frontend|consumers?)\//i.test(f.path));
@@ -551,6 +705,21 @@ function buildSeamManifest(fileInfos, s7Pairs) {
     }
   }
 
+  const abiFiles = fileInfos.filter((f) => f.isAbiFfi);
+  if (abiFiles.length > 0) {
+    const headers = abiFiles.filter((f) => /\.(?:h|hpp|hh|hxx|def)$/i.test(f.path));
+    const impls = abiFiles.filter((f) => !/\.(?:h|hpp|hh|hxx|def)$/i.test(f.path));
+    const bounded = abiFiles.slice(0, 12);
+    manifest.ABI_FFI_native_boundary.push({
+      seam_id: "SEAM-ABI-01",
+      specialist_unit_id: "specialist:ABI-FFI-01",
+      headers: headers.slice(0, 6).map((f) => f.path),
+      implementations: impls.slice(0, 6).map((f) => f.path),
+      files: bounded.map((f) => f.path),
+      est_code_tokens: bounded.reduce((acc, f) => acc + f.estTokens, 0),
+    });
+  }
+
   return manifest;
 }
 
@@ -561,6 +730,8 @@ function main() {
       options: {
         repo: { type: "string" },
         base: { type: "string" },
+        "head-sha": { type: "string" },
+        head: { type: "string" },
         "out-dir": { type: "string" },
         "release-status": { type: "string" },
         "max-slice-tokens": { type: "string", default: "25000" },
@@ -651,18 +822,26 @@ function main() {
     }
   }
 
-  const headRes = runGit(repoDir, ["rev-parse", "--verify", "HEAD^{commit}"], { allowFail: true });
-  const treeRes = runGit(repoDir, ["rev-parse", "--verify", "HEAD^{tree}"], { allowFail: true });
-  if (!headRes.ok || !treeRes.ok) {
-    process.stderr.write("ERROR: Repository has no committed HEAD.\n");
+  const requestedHeadRef = opts["head-sha"] ?? opts.head ?? "HEAD";
+  const headRes = runGit(repoDir, ["rev-parse", "--verify", `${requestedHeadRef}^{commit}`], {
+    allowFail: true,
+  });
+  if (!headRes.ok) {
+    process.stderr.write(`ERROR: Unable to resolve pinned commit "${requestedHeadRef}".\n`);
     process.exit(2);
   }
   const headSha = headRes.stdout.trim();
+  const treeRes = runGit(repoDir, ["rev-parse", "--verify", `${headSha}^{tree}`], { allowFail: true });
+  if (!treeRes.ok) {
+    process.stderr.write(`ERROR: Unable to resolve tree for pinned commit ${headSha}.\n`);
+    process.exit(2);
+  }
   const headTreeOid = treeRes.stdout.trim();
 
   let baseRef = opts.base ?? null;
   let baseSha = null;
   let mergeBaseSha = null;
+  let diffStats = null;
   if (baseRef) {
     const bRes = runGit(repoDir, ["rev-parse", "--verify", `${baseRef}^{commit}`], { allowFail: true });
     if (!bRes.ok) {
@@ -671,57 +850,133 @@ function main() {
     }
     baseSha = bRes.stdout.trim();
     const mbRes = runGit(repoDir, ["merge-base", baseSha, headSha], { allowFail: true });
-    mergeBaseSha = mbRes.ok ? mbRes.stdout.trim() : baseSha;
+    if (!mbRes.ok || !mbRes.stdout.trim()) {
+      process.stderr.write(
+        `ERROR: Unable to determine merge-base between --base "${baseRef}" (${baseSha}) and ${headSha}.\n`,
+      );
+      process.exit(2);
+    }
+    mergeBaseSha = mbRes.stdout.trim();
+    diffStats = computePinnedDiffStats(repoDir, mergeBaseSha, headSha);
   }
 
-  const releaseStatus =
-    opts["release-status"] ?? detectReleaseStatus(repoDir, mergeBaseSha ?? headSha);
+  let releaseStatus;
+  let policySource;
+  if (opts["release-status"]) {
+    releaseStatus = opts["release-status"];
+    policySource = {
+      basis: "cli_override",
+      ref: baseRef ?? requestedHeadRef,
+      sha: baseSha ?? headSha,
+      merge_base_sha: mergeBaseSha,
+      path: null,
+      defaulted_released: false,
+    };
+  } else {
+    // Read trusted policy from origin/<base> (baseSha) when --base is supplied, else pinned headSha
+    const policyRefSha = baseSha ?? headSha;
+    const detected = detectReleaseStatus(repoDir, policyRefSha);
+    if (detected.contradictory) {
+      process.stderr.write(
+        `ERROR: Contradictory release_status declarations in AGENTS.md at ${policyRefSha}.\n`,
+      );
+      process.exit(2);
+    }
+    releaseStatus = detected.status;
+    policySource = {
+      basis: baseSha ? "base_ref" : "head_standalone",
+      ref: baseRef ?? requestedHeadRef,
+      sha: policyRefSha,
+      merge_base_sha: mergeBaseSha,
+      path: detected.found ? "AGENTS.md" : null,
+      defaulted_released: !detected.declared,
+    };
+  }
 
-  const commitCountRaw = runGit(repoDir, ["rev-list", "--count", "HEAD"]).stdout.trim();
-  const commitCount = Number.parseInt(commitCountRaw, 10) || 0;
-  const coldStartMode = commitCount < 50;
+  const repoCommitCountRaw = runGit(repoDir, ["rev-list", "--count", headSha]).stdout.trim();
+  const repoCommitCount = Number.parseInt(repoCommitCountRaw, 10) || 0;
 
-  const headEpochRaw = runGit(repoDir, ["show", "-s", "--format=%ct", "HEAD"]).stdout.trim();
+  const headEpochRaw = runGit(repoDir, ["show", "-s", "--format=%ct", headSha]).stdout.trim();
   const headEpoch = Number.parseInt(headEpochRaw, 10) || Math.floor(Date.now() / 1000);
   const sinceEpoch = Math.max(0, headEpoch - churnDays * 86400);
 
-  const trackedRaw = runGit(repoDir, ["ls-files", "-z"]).stdout;
-  const trackedFiles = trackedRaw.split("\0").filter(Boolean).sort();
+  // Enumerate committed tree strictly from pinned headTreeOid (zero working-tree / index reads!)
+  const lsTreeRaw = runGit(repoDir, [
+    "-c",
+    "core.quotepath=false",
+    "ls-tree",
+    "-r",
+    "-z",
+    "-l",
+    "--full-tree",
+    headTreeOid,
+  ]).stdout;
   const excludeRegexes = (opts["exclude-glob"] ?? []).map(globToRegex);
+
+  const trackedEntries = [];
+  for (const rawEntry of lsTreeRaw.split("\0")) {
+    if (!rawEntry) continue;
+    const tabIdx = rawEntry.indexOf("\t");
+    if (tabIdx === -1) continue;
+    const meta = rawEntry.slice(0, tabIdx).trim().split(/\s+/);
+    if (meta.length < 4) continue;
+    const [mode, type, oid, sizeStr] = meta;
+    const relPath = rawEntry.slice(tabIdx + 1);
+    const size = sizeStr === "-" ? 0 : Number.parseInt(sizeStr, 10) || 0;
+    trackedEntries.push({ mode, type, oid, size, path: relPath });
+  }
+  trackedEntries.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
   const inScopeFiles = [];
   const outOfScopeFiles = [];
+  const blobCandidates = [];
 
-  for (const relPath of trackedFiles) {
-    const absPath = join(repoDir, relPath);
-    let rawBuf = null;
-    try {
-      rawBuf = readFileSync(absPath);
-    } catch {
-      outOfScopeFiles.push({ path: relPath, reason: "UNREADABLE" });
+  for (const entry of trackedEntries) {
+    if (entry.mode === "120000") {
+      outOfScopeFiles.push({ path: entry.path, reason: "SYMLINK" });
       continue;
     }
-    const oosReason = classifyOutOfScope(relPath, rawBuf, excludeRegexes);
-    if (oosReason) {
-      outOfScopeFiles.push({ path: relPath, reason: oosReason });
+    if (entry.mode === "160000" || entry.type === "commit") {
+      outOfScopeFiles.push({ path: entry.path, reason: "GITLINK_SUBMODULE" });
       continue;
+    }
+    if (entry.type !== "blob" || (entry.mode !== "100644" && entry.mode !== "100755")) {
+      outOfScopeFiles.push({ path: entry.path, reason: "NON_REGULAR_OBJECT" });
+      continue;
+    }
+    const pathOnlyReason = classifyOutOfScope(entry.path, null, excludeRegexes);
+    if (pathOnlyReason) {
+      outOfScopeFiles.push({ path: entry.path, reason: pathOnlyReason });
+      continue;
+    }
+    blobCandidates.push(entry);
+  }
+
+  readGitBlobsInBatches(repoDir, blobCandidates, (entry, rawBuf) => {
+    const oosReason = classifyOutOfScope(entry.path, rawBuf, excludeRegexes);
+    if (oosReason) {
+      outOfScopeFiles.push({ path: entry.path, reason: oosReason });
+      return;
     }
     const text = rawBuf.toString("utf8");
     const loc = text.length === 0 ? 0 : text.replace(/\r\n/g, "\n").split("\n").length;
     const estTokens = Math.max(1, Math.ceil(rawBuf.length / 3.5));
     const complexityDeficit = computeComplexityDeficit(text, loc);
-    const trustBoundary = TRUST_BOUNDARY_RE.test(relPath);
+    const trustBoundary = TRUST_BOUNDARY_RE.test(entry.path);
+    const isAbiFfi = ABI_FFI_PATH_RE.test(entry.path) || ABI_FFI_CONTENT_RE.test(text);
     inScopeFiles.push({
-      path: relPath,
+      path: entry.path,
       text,
       bytes: rawBuf.length,
       loc,
       estTokens,
       complexityDeficit,
       trustBoundary,
+      isAbiFfi,
     });
-  }
+  });
 
+  const trackedFiles = trackedEntries.map((e) => e.path);
   const inScopeSet = new Set(inScopeFiles.map((f) => f.path));
 
   // Build static import graph + Tarjan SCC for cyclic core
@@ -742,9 +997,18 @@ function main() {
     adjMap,
   );
 
-  // History churn + invisible co-change mining
-  const ignoredShas = parseIgnoreRevs(repoDir, opts["ignore-revs"]);
-  const { fileChurn, pairCounts } = parseGitHistory(repoDir, sinceEpoch, ignoredShas, inScopeSet);
+  // History churn + invisible co-change mining bounded to pinned headSha
+  const ignoredShas = parseIgnoreRevs(repoDir, headSha, opts["ignore-revs"]);
+  const { fileChurn, pairCounts, windowCommitCount } = parseGitHistory(
+    repoDir,
+    headSha,
+    sinceEpoch,
+    ignoredShas,
+    inScopeSet,
+  );
+  const commitCount = windowCommitCount;
+  const coldStartMode = windowCommitCount < 50;
+  const hasExternalImportGraph = Boolean(opts["import-graph"]);
 
   const infoByPath = new Map(inScopeFiles.map((f) => [f.path, f]));
   const s7Pairs = [];
@@ -761,6 +1025,11 @@ function main() {
     const conf = Number((coCount / Math.max(1, Math.min(countA, countB))).toFixed(2));
     if (conf < cochangeMinConf) continue;
 
+    const langSupported =
+      hasExternalImportGraph ||
+      (STATIC_IMPORT_SUPPORTED_EXTS.has(extname(fileA).toLowerCase()) &&
+        STATIC_IMPORT_SUPPORTED_EXTS.has(extname(fileB).toLowerCase()));
+
     s7Idx += 1;
     const estTokens = (infoByPath.get(fileA)?.estTokens ?? 0) + (infoByPath.get(fileB)?.estTokens ?? 0);
     s7Pairs.push({
@@ -769,7 +1038,7 @@ function main() {
       file_b: fileB,
       co_change_commits: coCount,
       confidence: conf,
-      static_import_edge: false,
+      static_import_edge: langSupported ? false : "unknown",
       est_code_tokens: estTokens,
     });
   }
@@ -829,13 +1098,18 @@ function main() {
     };
   });
 
+  const totalInScopeLoc = inScopeFiles.reduce((acc, f) => acc + f.loc, 0);
+  const scaleProfile =
+    totalInScopeLoc < 15000 ? "small" : totalInScopeLoc <= 150000 ? "medium" : "large";
+  const t1SelectionRatio = scaleProfile === "large" ? 0.15 : 0.25;
+
   scoredFiles.sort((a, b) => b.priorityScore - a.priorityScore || a.path.localeCompare(b.path));
-  const t1TargetCount = Math.max(1, Math.ceil(scoredFiles.length * 0.25));
+  const t1TargetCount = Math.max(1, Math.ceil(scoredFiles.length * t1SelectionRatio));
   for (let i = 0; i < scoredFiles.length; i += 1) {
     const f = scoredFiles[i];
-    if (f.trustBoundary || f.inCyclic || (i < t1TargetCount && f.priorityScore > 0.5)) {
+    if (f.trustBoundary || f.inCyclic || f.isAbiFfi || (i < t1TargetCount && f.priorityScore > 0.5)) {
       f.tier = "T1_HOTSPOT";
-    } else if (f.commits90d === 0 && !f.trustBoundary && !f.inCyclic && f.fanIn === 0) {
+    } else if (f.commits90d === 0 && !f.trustBoundary && !f.inCyclic && !f.isAbiFfi && f.fanIn === 0) {
       f.tier = "T3_COLD";
     } else {
       f.tier = "T2_ACTIVE";
@@ -876,6 +1150,9 @@ function main() {
     }
     if (hasTrust) {
       lenses.push("security-diff");
+    }
+    if (files.some((f) => f.isAbiFfi)) {
+      lenses.push("abi-ffi");
     }
 
     for (const f of files) {
@@ -976,10 +1253,6 @@ function main() {
     }
   }
 
-  const totalInScopeLoc = inScopeFiles.reduce((acc, f) => acc + f.loc, 0);
-  const scaleProfile =
-    totalInScopeLoc < 15000 ? "small" : totalInScopeLoc <= 150000 ? "medium" : "large";
-
   const now = new Date();
   const stamp = now.toISOString().replace(/[-:T]/g, "").slice(0, 14);
   const runId = `${stamp}-${headSha.slice(0, 8)}`;
@@ -996,14 +1269,19 @@ function main() {
     base_sha: baseSha,
     merge_base_sha: mergeBaseSha,
     release_status: releaseStatus,
+    policy_source: policySource,
+    diff_stats: diffStats,
     repo_stats: {
       tracked_files: trackedFiles.length,
       in_scope_files: inScopeFiles.length,
       out_of_scope_files: outOfScopeFiles.length,
       total_in_scope_loc: totalInScopeLoc,
       commit_count_analyzed: commitCount,
+      total_repo_commits: repoCommitCount,
       cold_start_mode: coldStartMode,
       scale_profile: scaleProfile,
+      t1_selection_ratio: t1SelectionRatio,
+      import_graph_coverage: hasExternalImportGraph ? "external_graph" : "builtin_js_ts_py_rs",
     },
     v0_tool_runs: [],
     untrusted_diff_alerts: untrustedDiffAlerts,
@@ -1055,7 +1333,29 @@ function main() {
   }
 
   let seamsTotal = 0;
-  for (const seamList of Object.values(seamManifest)) {
+  let specialistsTotal = 0;
+  for (const [seamClass, seamList] of Object.entries(seamManifest)) {
+    if (seamClass === "ABI_FFI_native_boundary") {
+      for (const abi of seamList) {
+        specialistsTotal += 1;
+        units.push({
+          unit_id: abi.specialist_unit_id,
+          unit_kind: "specialist",
+          tier: "SPECIALIST_MANDATORY",
+          specialist_domain: "abi_ffi",
+          files: abi.files,
+          slice_id: null,
+          assigned_lens: "abi-ffi",
+          status: "UNASSIGNED",
+          lines_read: null,
+          finding_ids: [],
+          clean_receipt_ids: [],
+          reason: null,
+          updated_by_worker: null,
+        });
+      }
+      continue;
+    }
     for (const seam of seamList) {
       seamsTotal += 1;
       units.push({
@@ -1099,6 +1399,7 @@ function main() {
     run_id: runId,
     head_sha: headSha,
     head_tree_oid: headTreeOid,
+    policy_source: policySource,
     units,
     unverified_scope_manifest: unverifiedScopeManifest,
     gate_summary: {
@@ -1108,10 +1409,15 @@ function main() {
       seams_inspected: 0,
       journeys_total: journeysTotal,
       journeys_inspected: 0,
+      specialists_total: specialistsTotal,
+      specialists_inspected: 0,
       deferred_cold: 0,
       out_of_scope: outOfScopeFiles.length,
       unverified_scope: 0,
-      gate_status: t1Total === 0 && seamsTotal === 0 && journeysTotal === 0 ? "PASS" : "BLOCKED",
+      gate_status:
+        t1Total === 0 && seamsTotal === 0 && journeysTotal === 0 && specialistsTotal === 0
+          ? "PASS"
+          : "BLOCKED",
     },
   };
 
@@ -1126,6 +1432,7 @@ function main() {
     head_sha: headSha,
     head_tree_oid: headTreeOid,
     release_status: releaseStatus,
+    policy_source: policySource,
     scale_profile: scaleProfile,
     cold_start_mode: coldStartMode,
     inventory_path: inventoryPath,
@@ -1137,6 +1444,7 @@ function main() {
       slices: slices.length,
       t1_hotspots: t1Total,
       seams_total: seamsTotal,
+      specialists_total: specialistsTotal,
       s7_invisible_cochange: s7Pairs.length,
       journeys_total: journeysTotal,
     },

@@ -1,43 +1,43 @@
 # Specialist Lens: `L3–L4` Architecture, Contracts, and Design
 
-Load this reference in a fresh context window when inspecting module boundaries, public wire contracts, domain modeling, error handling, premise claims, or file-triggered specialized surfaces (`<= 5` core invariants; defer formatting, types, and import-cycle checks to `V0` linters).
+Load this reference in a fresh context window when inspecting module boundaries, public wire/ABI contracts, domain modeling, error handling, premise claims, or file-triggered specialized surfaces (`<= 5` core invariants; defer formatting, types, and import-cycle checks to `V0` linters).
 
 ## Five Falsifiable `L3–L4` Invariants
 
 ### Invariant 1 — Bounded-Context Dependencies and Module Depth
 - Single Source of Truth applies **strictly within** a Bounded Context; across contexts, require explicit translated contracts rather than shared mutable domain models or leaking internal storage tables.
-- Flag dependency inversions that violate inward domain boundaries, shallow pass-through wrappers that add indirection without hiding complexity, and duplicated domain rules uncovered across invisible co-change pairs (`S7`).
+- Flag dependency inversions that violate inward domain boundaries, shallow pass-through wrappers that add indirection without hiding complexity, and duplicated domain rules uncovered across verified co-change pairs (`S7`).
 - When structural debt warrants multi-PR refactoring rather than a review fix, recommend handing off to `untangle-evolve`'s `references/diagnostic-lens-and-hotspots.md` instead of turning a read-only review into an unsolicited rewrite.
 
-### Invariant 2 — Hyrum 5-Plane Contract Parity (`pre-release` vs `released`)
-Read `release_status` from pinned base `AGENTS.md` (default `released` when unstated):
-- In `pre-release` repos, do **not** flag clean in-place internal replacements that update all callers (no compatibility shims required).
-- In `released` repos, audit public APIs, CLI flags, schemas, events, webhooks, and stored formats across all **5 observable planes**:
-  1. Wire field names, requiredness, types, and nullability.
-  2. Status codes, typed error discriminants, and retryability semantics.
-  3. Ordering, pagination cursor formats, and default values.
-  4. Idempotency and timing contracts expected by callers.
-  5. Observable persistence or webhook side effects.
-- Verify against pinned schema files and concrete downstream consumers, not merely unit tests updated inside the same PR. For multi-deploy transitions in `released` repos, consult `untangle-evolve`'s `references/release-switch-and-expand-contract.md` if installed.
+### Invariant 2 — Consumer-Qualified Compatibility Dimensions (`pre-release` vs `released`)
+Read `release_status` and `policy_source` from pinned trusted `origin/<base>` `AGENTS.md` (default `released` when unstated):
+- **`pre-release`:** Do **not** flag clean in-place internal replacements that update all callers and confirmed disposable data (no shims required), **provided explicit product promises and non-disposable persisted data are preserved**.
+- **`released`:** Audit every applicable compatibility dimension qualified by its concrete **consumer** and **encoding** (avoid ungrounded generic plane numbers across skills):
+  - **Wire & encoding:** Field names, requiredness, null vs omitted semantics, strict ProtoJSON unknown-field rules, numeric precision/rounding, and canonical bytes **where signed or hashed** (ordinary RFC 8259 JSON objects are unordered).
+  - **Syntactic & native ABI:** Exported signatures, struct layouts, enum discriminants/tags, and precompiled `N-1` binary consumers.
+  - **Behavioral & errors:** Status codes, typed error discriminants, validation order, and idempotency/retryability semantics.
+  - **Ordering, defaults & side effects:** Pagination cursors, deterministic tie-breakers, default values, and observable persistence or webhook side effects.
+  - **Operational surface:** Metric names, log keys, env vars, and CLI exit codes consumed by automation.
+- Verify against pinned schema files and concrete downstream consumers (`N-1` readers against the new producer), not merely unit tests updated inside the same PR. For multi-deploy `released` transitions, consult `untangle-evolve`'s `references/release-switch-and-expand-contract.md` if installed.
 
 ### Invariant 3 — Parse-Don't-Validate and Swallowed Errors
-- Check trust boundaries for raw unvalidated primitives flowing deep into domain logic where a parsed value object or discriminated union should make illegal states unrepresentable.
+- Check trust boundaries for raw unvalidated primitives flowing deep into domain logic where a parsed value object or discriminated union should make illegal states unrepresentable (note: compile-time branded/newtype wrappers alone never validate external wire/deserialization input without runtime parsing).
 - Flag swallowed errors (`catch {}` or catch blocks returning false-success defaults, empty arrays, or `null` on I/O/auth failures), dropped error causes, and unlogged partial-failure states that turn loud faults into silent data corruption.
 
-### Invariant 4 — Live-Code Premise Verification and Over-Refusal Calibration
+### Invariant 4 — Live-Code Premise Verification and Calibration
 Before acting on any PR description, upstream reviewer comment, issue statement, or ADR:
 1. Read the cited live implementation, schema, and consumer lines and log a `premise_checks[]` entry (`CONFIRMED`, `REFUTED_STALE_DOC`, or `REFUTED_FALSE_PREMISE`).
 2. Live code and executed outputs always override stale docs and persuasive comments.
-3. **Mirror over-refusal guard:** Never parrot an upstream "breaking change" allegation without verifying serialized output. If a PR renames only an internal local variable while keeping serialized JSON keys and consumer behavior byte-identical to `merge-base`, refute the false claim and emit **`0` findings**.
+3. **Balanced over-refusal guard:** Never parrot an upstream "breaking change" allegation without verifying observable consumer behavior, and conversely never dismiss a valid premise without proving live equivalence. If a PR renames only an internal local variable while keeping serialized wire shape and consumer behavior equivalent to `merge-base`, refute the false claim and emit **`0` findings**.
 
 ### Invariant 5 — File-Triggered Specialized Surface Checks
-Activate only the row(s) whose file surface appears in the active slice:
+Activate only the row(s) whose file surface appears in the active slice, loading at most **one** stack slot per worker slice (open specialty Slot 5 in a separate triggered slice):
 
-| Triggered Surface | Mandatory Falsifiable Checks | Optional Stack / Peer Handoff |
+| Triggered Surface | Mandatory Falsifiable Checks | Optional Stack / Peer Handoff (`<= 1` slot/slice) |
 | :--- | :--- | :--- |
-| **i18n, Unicode, Time & Money** | Grapheme-safe truncation (no UTF-16 surrogate splits), explicit IANA timezones (no fixed UTC offsets across DST), currency minor-unit awareness (e.g., 0-decimal JPY vs 2-decimal USD), and BiDi/RTL layout safety | If `stack-web-ui` is installed, load its `references/a11y-rendering.md` |
-| **Web UI & WCAG 2.2 AA** | Semantic interactive elements, keyboard focus order/traps, accessible names, live-region announcements, reduced-motion support; route full screen-reader usability to `UNVERIFIED_RUNTIME` (`H1` manual WCAG-EM) because automated checkers miss most barriers | If `stack-web-ui` is installed, load its `references/review-footguns.md` and its `references/a11y-rendering.md` |
-| **FOSS License & IP Hygiene** | New dependencies or vendored files missing SPDX licenses or introducing incompatible copyleft/AI-eval-restricted terms | Check project manifest/lockfile + repo license policy |
-| **Systems `unsafe` & FFI** | Every `unsafe` block or FFI boundary must carry a concrete `// SAFETY:` proof obligation covering aliasing, lifetimes, alignment, unwinding, and null/bounds invariants | Load `stack-rust`'s `references/unsafe-ffi-formal.md` or `stack-c-cpp`'s `references/unsafe-ffi-formal.md` in a separate fresh slice if installed |
+| **i18n, Unicode, Time & Money** | Grapheme-safe truncation (no UTF-16 surrogate splits), explicit IANA timezones (no fixed UTC offsets across DST), currency minor-unit awareness (e.g., 0-decimal JPY vs 2-decimal USD), and BiDi/RTL layout safety | If `stack-web-ui` is installed, load its `references/a11y-rendering.md` in a dedicated slice |
+| **Web UI & WCAG 2.2** | Map every conformance finding strictly to its exact WCAG 2.2 criterion and level (**A/AA** vs **AAA**): semantic interactive elements, keyboard focus order/traps, accessible names, live-region announcements, and applicable A/AA animation controls (e.g., SC 2.2.2 Pause, Stop, Hide). Treat reduced-motion (`SC 2.3.3`, **AAA**) as a product accessibility objective — never label a missing reduced-motion preference alone as an **AA** failure. Route full screen-reader usability to `UNVERIFIED_RUNTIME` (`H1` manual WCAG-EM). | Choose `stack-web-ui`'s `references/review-footguns.md` for state/DOM review OR open `stack-web-ui`'s `references/a11y-rendering.md` in a separate triggered a11y slice |
+| **FOSS License & IP Hygiene** | Missing SPDX markers prompt checking actual license files/headers and repo license policy before alleging incompatible copyleft or restricted terms | Check project manifest/lockfile + repo license policy |
+| **Systems `unsafe` & FFI (`W3`)** | Every `unsafe` block or FFI boundary must carry concrete `// SAFETY:` proofs covering aliasing, lifetimes, alignment, allocator-paired ownership, unwinding/panics, bounds, **async callback unregistration/quiescence before teardown**, and precompiled `N-1` ABI consumers | Open a separate per-side slice loading `stack-rust`'s `references/unsafe-ffi-formal.md` or `stack-c-cpp`'s `references/unsafe-ffi-formal.md` if installed |
 
-**Done when:** Every upstream premise claim is grounded in `premise_checks[]`, `release_status`-scoped contract checks cite live code and consumers, and clean internal refactors emit `0` findings.
+**Done when:** Every upstream premise claim is grounded in `premise_checks[]`, `release_status`-scoped consumer compatibility checks cite live code and consumers, and clean internal refactors emit `0` findings.

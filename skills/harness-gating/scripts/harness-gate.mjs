@@ -1,23 +1,28 @@
 #!/usr/bin/env node
 import { spawn, spawnSync } from "node:child_process";
+import { randomBytes } from "node:crypto";
 import {
+  chmodSync,
+  createWriteStream,
   existsSync,
   mkdirSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
-  writeFileSync,
 } from "node:fs";
 import { constants as osConstants, hostname, tmpdir } from "node:os";
 import { isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import {
+  NARROWING_ENV_VARS,
   WORKLOAD_PROFILES,
   checkFreeDiskGb,
   checkGitHooksIntegrity,
   computeWorkers,
+  detectActiveNarrowingEnvVars,
   evaluatePreflight,
+  flushAndExit,
   handlePreflightMode,
   handleProbeMode,
   handleWorkersForMode,
@@ -28,7 +33,6 @@ import {
   isPathInsideDir,
   isPidAlive,
   isProcessGroupAlive,
-  listDirtyPaths,
   normalizeRepoPath,
   parseLinuxCgroup,
   parseMacVmStat,
@@ -46,6 +50,7 @@ import {
   VALID_STAGE1_RUNNERS,
   buildStage1Plan,
   canReuseStep,
+  computeDeclaredEnvDigest,
   computeDefaultHostFingerprint,
   computeLptShards,
   computeProofStampKey,
@@ -53,18 +58,22 @@ import {
   evaluateFailFast,
   evaluateStage1Exit,
   evaluateStepReuse,
+  extractDeclaredEnvMap,
   handleResumePlanMode,
   handleShardJunitsMode,
   handleShardPlanMode,
   handleUpdateDurationsMode,
+  isPlaywrightLastFailedFileNonEmpty,
   isPytestLastFailedCacheNonEmpty,
   loadGateState,
   parseJunitXml,
   persistGateStepState,
   resolveCommandArgv,
+  resolveDigestExcludePaths,
   resolveStateFilePath,
   runPlanMode,
   splitCommandArgs,
+  supersedeProofStamp,
   updateDurationEwma,
   validateProofStamp,
   verifyShardCompleteness,
@@ -73,30 +82,45 @@ import {
 } from "./gate-resume.mjs";
 
 export {
+  NARROWING_ENV_VARS,
   WORKLOAD_PROFILES,
+  acquireHeavySlot,
   buildStage1Plan,
   canReuseStep,
+  checkLockedBaselineTests,
+  computeDeclaredEnvDigest,
   computeDefaultHostFingerprint,
   computeLptShards,
   computeProofStampKey,
   computeWorkers,
   computeWorkingTreeDigest,
+  detectActiveNarrowingEnvVars,
   evaluateFailFast,
   evaluatePreflight,
   evaluateStage1Exit,
   evaluateStepReuse,
+  flushAndExit,
   isCriticalPressure,
+  isPlaywrightLastFailedFileNonEmpty,
   isPytestLastFailedCacheNonEmpty,
+  killProcessTree,
   loadGateState,
+  parseCoverageFile,
+  parseCtestTests,
   parseExecutedTests,
   parseGoTests,
   parseJunitXml,
   parseLinuxCgroup,
   parseMacVmStat,
   parsePlaywrightTests,
+  parsePytestTests,
+  parseSwiftTests,
   probeHostResources,
   readLinuxCgroupTree,
+  releaseHeavySlot,
+  resolveDefaultTmpNamespaceDir,
   signalExitCode,
+  supersedeProofStamp,
   updateDurationEwma,
   validateProofStamp,
   verifyShardCompleteness,
@@ -105,23 +129,23 @@ export {
 
 const HELP_TEXT = `Usage:
   Execution mode:
-    node skills/harness-gating/scripts/harness-gate.mjs --cmd <command> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --cmd <command> [options]
 
   Probe & Adaptive Workers mode (delegates to gate-probe.mjs):
-    node skills/harness-gating/scripts/harness-gate.mjs --probe [--sample-sec 0|1] [options]
-    node skills/harness-gating/scripts/harness-gate.mjs --workers-for <profile> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --probe [--sample-sec 0|1] [options]
+    node <skill-dir>/scripts/harness-gate.mjs --workers-for <profile> [options]
 
   Preflight mode (delegates to gate-probe.mjs):
-    node skills/harness-gating/scripts/harness-gate.mjs --preflight [options]
+    node <skill-dir>/scripts/harness-gate.mjs --preflight [options]
 
   Plan & 2-Stage Resume mode (delegates resume/sharding to gate-resume.mjs):
-    node skills/harness-gating/scripts/harness-gate.mjs --plan [options]
-    node skills/harness-gating/scripts/harness-gate.mjs --resume-plan [--state-file <path>] [options]
+    node <skill-dir>/scripts/harness-gate.mjs --plan [options]
+    node <skill-dir>/scripts/harness-gate.mjs --resume-plan [--state-file <path>] [options]
 
   LPT Sharding & Duration EWMA mode (delegates to gate-resume.mjs):
-    node skills/harness-gating/scripts/harness-gate.mjs --shard-plan --tests-file <path> --shards <K> [options]
-    node skills/harness-gating/scripts/harness-gate.mjs --tests-file <path> --shard-junits <csv> [options]
-    node skills/harness-gating/scripts/harness-gate.mjs --update-durations --durations-file <path> --shard-junits <csv> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --shard-plan --tests-file <path> --shards <K> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --tests-file <path> --shard-junits <csv> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --update-durations --durations-file <path> --shard-junits <csv> [options]
 
 Cross-OS test execution wrapper, adaptive CPU/RAM/cgroup sizing, fast preflight,
 2-stage post-fix resume, 3-regime fail-fast, LPT sharding with stale-key pruning,
@@ -134,13 +158,17 @@ Execution Options:
   --repo <dir>                    Repository / working directory (default: cwd)
   --log-dir <dir>                 Directory for full stdout/stderr logs
   --min-tests <n>                 Minimum executed tests required (default: 1)
-  --parser <kind>                 auto|node|vitest|jest|playwright|pytest|nextest|go|swift|none (default: auto)
-  --baseline-coverage <pct>       Baseline line coverage percentage (0-100)
+  --parser <kind>                 auto|node|vitest|jest|playwright|pytest|nextest|go|swift|ctest|none (default: auto)
+  --baseline-coverage <pct>       Baseline coverage percentage (0-100)
   --coverage-file <path>          Path to lcov.info, coverage-summary.json, or cobertura XML
-  --max-drop-pp <n>               Max allowed coverage drop in percentage points (default: 2.5, max: 5.0)
+  --coverage-metric <kind>        Coverage metric: line | branch (default: line)
+  --max-drop-pp <n>               Max allowed coverage drop in percentage points (default: 0.5, --freshbrew: 2.5, max: 5.0)
+  --freshbrew                     Use FreshBrew coverage tolerance preset (default --max-drop-pp 2.5)
   --lock-tests-from <sha>         Git baseline SHA for read-only locked test check
-  --lock-test-paths <csv>         Comma-separated repo-relative paths locked since --lock-tests-from
+  --lock-test-paths <csv>         Comma-separated repo-relative paths or dirs locked since --lock-tests-from
   --check-hooks                   Verify core.hooksPath is not redirected to /dev/null or missing dir
+  --allow-narrowed-env            Allow execution when narrowing env vars are set (blocks proof/Stage-2 publication)
+  --declared-env <csv>            Comma-separated env var names folded into inputDigest and proofKey
   --heavy-slot                    Serialize execution behind an atomic cross-OS lockdir + disk floor
   --slot-name <name>              Heavy-slot lock name (default: default)
   --slot-timeout-sec <n>          Max seconds to wait for heavy-slot lock (default: 60)
@@ -154,9 +182,9 @@ Execution Options:
   --step-inputs <csv>             Comma-separated working-tree input paths (empty/unmapped fails open)
   --retried                       Mark step as retried (blocks Stage 2 cache reuse)
   --stochastic                    Mark step as stochastic (blocks cross-commit Stage 2 reuse)
-  --junit-file <path>             JUnit XML report path to record failed test IDs in state
-  --runner <name>                 auto|vitest|playwright|jest|nextest|pytest|go|xcodebuild
-  --regime <kind>                 Fail-fast regime: preflight | local | ci
+  --junit-file <path>             JUnit XML report path to record failed test IDs and executed count
+  --runner <name>                 auto|vitest|playwright|jest|nextest|pytest|go|xcodebuild|ctest
+  --regime <kind>                 Post-run advisory fail-fast regime: preflight | local | ci
   --max-failures <n>              CI regime circuit-breaker failure threshold (default: 15)
   --max-failed-pkgs <n>           CI regime circuit-breaker package threshold (default: 3)
   --format <fmt>                  json | text (default: json)
@@ -181,6 +209,8 @@ Plan & Resume Options:
   --vitest-version <semver>       Installed Vitest version (enables --last-failed on >= 5.1 with --vitest-cache)
   --vitest-cache                  Indicate Vitest failure cache is present
   --last-failed-file <path>       Playwright last-run JSON file (verified non-empty before --last-failed)
+  --pytest-last-failed-file <p>   pytest .pytest_cache/v/cache/lastfailed path (verified non-empty before --lf)
+  --playwright-project <name>     Optional Playwright project name to verify against .last-run.json metadata
 
 LPT Sharding & Duration EWMA Options:
   --shard-plan, --lpt-plan        Build balanced Graham LPT shards with break-even gate
@@ -190,6 +220,8 @@ LPT Sharding & Duration EWMA Options:
   --boot-sec <n>                  Per-shard boot overhead in seconds for 2*K*boot break-even check (default: 0)
   --update-durations              Update durations file via clamped EWMA with stale-key pruning
   --shard-junits <csv>            Comma-separated JUnit XML files for completeness check and/or duration update
+  --shard-exit-codes <csv>        Comma-separated integer shard exit codes matching --shard-junits
+  --allow-missing-shard-exits     Opt in to --shard-junits verification without --shard-exit-codes
   --full-run                      Mark duration update as a full suite run (prunes missing keys immediately)
   --stalled                       Mark run as stalled (skips EWMA update to prevent outlier poisoning)
   --critical-pressure             Mark run as under critical pressure (skips EWMA update)
@@ -200,11 +232,12 @@ Exit codes:
   0    Pass
   1    Wrapped command failed, shard mismatch, or runtime error
   2    Usage or parse error
+  5    pytest NO_TESTS_COLLECTED (widen Stage 1 to full suite)
   7    Executed test count below --min-tests
-  8    Coverage drop exceeded --max-drop-pp
+  8    Coverage drop exceeded --max-drop-pp (or stale coverage file)
   9    Locked baseline test modified
   11   Tampered or invalid core.hooksPath
-  75   Infra/admission failure (heavy-slot busy, low disk, critical pressure, preflight fault)
+  75   Infra/admission failure (heavy-slot busy, low disk, critical pressure, narrowing env, preflight fault)
   124  Command wall-clock timeout exceeded
   129  Terminated by SIGHUP after process-group teardown
   130  Terminated by SIGINT / SIGBREAK after process-group teardown
@@ -243,9 +276,9 @@ function checkLockedBaselineTests(repoDir, baseSha, pathsCsv) {
 
   const changed = new Set();
   for (const args of [
-    ["diff", "--name-only", `${baseSha}..HEAD`],
-    ["diff", "--name-only", baseSha],
-    ["ls-files", "--others", "--exclude-standard"],
+    ["-c", "core.quotepath=false", "diff", "--name-only", `${baseSha}..HEAD`],
+    ["-c", "core.quotepath=false", "diff", "--name-only", baseSha],
+    ["-c", "core.quotepath=false", "ls-files", "--others", "--exclude-standard"],
   ]) {
     const res = runGit(repoDir, args);
     if (res.status === 0) {
@@ -258,14 +291,11 @@ function checkLockedBaselineTests(repoDir, baseSha, pathsCsv) {
 
   const modified = [];
   for (const locked of lockedPaths) {
-    if (locked.endsWith("/")) {
-      for (const ch of changed) {
-        if (ch.startsWith(locked)) {
-          modified.push(ch);
-        }
+    const dirPrefix = locked.endsWith("/") ? locked : `${locked}/`;
+    for (const ch of changed) {
+      if (ch === locked || ch.startsWith(dirPrefix)) {
+        modified.push(ch);
       }
-    } else if (changed.has(locked)) {
-      modified.push(locked);
     }
   }
 
@@ -278,8 +308,22 @@ function checkLockedBaselineTests(repoDir, baseSha, pathsCsv) {
   };
 }
 
+function resolveDefaultTmpNamespaceDir() {
+  const uid = typeof process.getuid === "function" ? String(process.getuid()) : "user";
+  const nsDir = join(tmpdir(), `harness-gate-${uid}`);
+  mkdirSync(nsDir, { recursive: true, mode: 0o700 });
+  if (process.platform !== "win32") {
+    try {
+      chmodSync(nsDir, 0o700);
+    } catch {
+      // Ignore chmod failure if not owner
+    }
+  }
+  return nsDir;
+}
+
 async function acquireHeavySlot(params) {
-  const { repoDir, slotName, slotTimeoutSec, minDiskGb } = params;
+  const { repoDir, slotName, slotTimeoutSec, minDiskGb, orphanStaleMs = 5000 } = params;
   const freeDiskGb = checkFreeDiskGb(repoDir);
   if (freeDiskGb < minDiskGb) {
     return {
@@ -289,14 +333,17 @@ async function acquireHeavySlot(params) {
       minDiskGb,
       slotName,
       lockDir: null,
+      token: null,
+      acquiredIno: null,
       staleLockReclaimed: false,
       holder: null,
     };
   }
 
   const safeSlot = slotName.replace(/[^a-zA-Z0-9._-]/g, "_");
-  const lockDir = join(tmpdir(), `harness-gate-slot-${safeSlot}.lock`);
+  const lockDir = join(resolveDefaultTmpNamespaceDir(), `harness-gate-slot-${safeSlot}.lock`);
   const ownerPath = join(lockDir, "owner.json");
+  const token = `${process.pid}-${Date.now()}-${randomBytes(8).toString("hex")}`;
   const deadline = Date.now() + slotTimeoutSec * 1000;
   let staleLockReclaimed = false;
   let reclaimSeq = 0;
@@ -315,10 +362,17 @@ async function acquireHeavySlot(params) {
 
   while (true) {
     try {
-      mkdirSync(lockDir);
+      mkdirSync(lockDir, { mode: 0o700 });
+      let acquiredIno = null;
+      try {
+        acquiredIno = statSync(lockDir, { bigint: true }).ino.toString();
+      } catch {
+        acquiredIno = null;
+      }
       const ownerRecord = {
         pid: process.pid,
         hostname: hostname(),
+        token,
         startedAt: new Date().toISOString(),
       };
       writeFileAtomic(ownerPath, `${JSON.stringify(ownerRecord, null, 2)}\n`);
@@ -329,6 +383,8 @@ async function acquireHeavySlot(params) {
         minDiskGb,
         slotName: safeSlot,
         lockDir,
+        token,
+        acquiredIno,
         staleLockReclaimed,
         holder: ownerRecord,
       };
@@ -337,32 +393,37 @@ async function acquireHeavySlot(params) {
         throw err;
       }
 
-      // Capture lock inode before inspecting holder to prevent ABA reclamation races
+      // Capture lock inode & age before inspecting holder to prevent ABA reclamation races
+      let observedStat = null;
       let observedIno = null;
       try {
-        observedIno = statSync(lockDir, { bigint: true }).ino;
+        observedStat = statSync(lockDir, { bigint: true });
+        observedIno = observedStat.ino;
       } catch (statErr) {
         if (statErr && statErr.code === "ENOENT" && Date.now() < deadline) {
           continue;
         }
       }
 
-      // Inspect lock holder for stale PID reclamation
+      // Inspect lock holder for dead local PID or orphan empty lockdir reclamation
       const holder = readOwnerRecord(lockDir);
       lastHolder = holder;
+      const lockAgeMs = observedStat ? Date.now() - Number(observedStat.mtimeMs) : 0;
 
-      if (
-        holder &&
+      const isDeadLocalHolder =
+        holder !== null &&
         typeof holder.hostname === "string" &&
         holder.hostname === hostname() &&
         Number.isInteger(holder.pid) &&
-        !isPidAlive(holder.pid)
-      ) {
-        const guardKey = `${holder.pid}-${observedIno ?? 0n}`;
+        !isPidAlive(holder.pid);
+      const isOrphanEmptyLock = holder === null && observedStat !== null && lockAgeMs > orphanStaleMs;
+
+      if (isDeadLocalHolder || isOrphanEmptyLock) {
+        const guardKey = `${holder?.pid ?? "orphan"}-${observedIno ?? 0n}`;
         const claimGuardDir = `${lockDir}.reclaim-guard-${guardKey}`;
         let guardAcquired = false;
         try {
-          mkdirSync(claimGuardDir);
+          mkdirSync(claimGuardDir, { mode: 0o700 });
           guardAcquired = true;
         } catch (guardErr) {
           if (guardErr && guardErr.code === "EEXIST") {
@@ -389,25 +450,38 @@ async function acquireHeavySlot(params) {
           let reclaimedNow = false;
           let lockVanished = false;
           try {
+            let currentStat = null;
             let currentIno = null;
             try {
-              currentIno = statSync(lockDir, { bigint: true }).ino;
+              currentStat = statSync(lockDir, { bigint: true });
+              currentIno = currentStat.ino;
             } catch (reStatErr) {
               if (reStatErr && reStatErr.code === "ENOENT") {
                 lockVanished = true;
               }
             }
             const currentHolder = lockVanished ? null : readOwnerRecord(lockDir);
-            const stillSameStaleLock =
+            const inodeMatches =
+              observedIno === null || observedIno === 0n || currentIno === observedIno;
+            const stillSameDeadHolder =
               !lockVanished &&
-              (observedIno === null || observedIno === 0n || currentIno === observedIno) &&
+              isDeadLocalHolder &&
+              inodeMatches &&
               currentHolder &&
               currentHolder.hostname === holder.hostname &&
               currentHolder.pid === holder.pid &&
               currentHolder.startedAt === holder.startedAt &&
+              currentHolder.token === holder.token &&
               !isPidAlive(currentHolder.pid);
+            const stillOrphanEmpty =
+              !lockVanished &&
+              isOrphanEmptyLock &&
+              inodeMatches &&
+              currentHolder === null &&
+              currentStat !== null &&
+              Date.now() - Number(currentStat.mtimeMs) > orphanStaleMs;
 
-            if (stillSameStaleLock) {
+            if (stillSameDeadHolder || stillOrphanEmpty) {
               reclaimSeq += 1;
               const reclaimDir = `${lockDir}.reclaim-${process.pid}-${Date.now()}-${reclaimSeq}`;
               let renamed = false;
@@ -455,6 +529,8 @@ async function acquireHeavySlot(params) {
           minDiskGb,
           slotName: safeSlot,
           lockDir,
+          token: null,
+          acquiredIno: null,
           staleLockReclaimed,
           holder: lastHolder,
         };
@@ -473,29 +549,51 @@ async function acquireHeavySlot(params) {
   }
 }
 
-function releaseHeavySlot(lockDir) {
-  if (!lockDir) return;
+function releaseHeavySlot(lockDir, expectedToken = null, expectedIno = null) {
+  if (!lockDir) return false;
   try {
-    const ownerPath = join(lockDir, "owner.json");
-    if (existsSync(ownerPath)) {
+    if (!existsSync(lockDir)) return false;
+    if (expectedIno !== null && expectedIno !== undefined) {
       try {
-        const owner = JSON.parse(readFileSync(ownerPath, "utf8"));
+        const currentIno = statSync(lockDir, { bigint: true }).ino.toString();
+        if (currentIno !== String(expectedIno)) {
+          return false;
+        }
+      } catch {
+        return false;
+      }
+    }
+    const ownerPath = join(lockDir, "owner.json");
+    if (!existsSync(ownerPath)) {
+      if (expectedToken) {
+        return false;
+      }
+    } else {
+      let owner;
+      try {
+        owner = JSON.parse(readFileSync(ownerPath, "utf8"));
+      } catch {
+        if (expectedToken) return false;
+        owner = null;
+      }
+      if (owner) {
         if (
-          owner &&
           typeof owner.hostname === "string" &&
           owner.hostname === hostname() &&
           Number.isInteger(owner.pid) &&
           owner.pid !== process.pid
         ) {
-          return;
+          return false;
         }
-      } catch {
-        // Proceed with cleanup if owner record is unreadable
+        if (expectedToken && owner.token !== expectedToken) {
+          return false;
+        }
       }
     }
     rmSync(lockDir, { recursive: true, force: true });
+    return true;
   } catch {
-    // Best effort cleanup
+    return false;
   }
 }
 
@@ -564,24 +662,50 @@ function parseJestTests(cleanText) {
 }
 
 function parsePytestTests(cleanText) {
-  if (/no tests ran\b|collected 0 items\b/i.test(cleanText)) {
+  const summaryMatches = [
+    ...cleanText.matchAll(
+      /=+\s*([^=\n]*\b\d+\s+(?:passed|failed|errors?|xfailed|xpassed)\b[^=\n]*)\s*=+/gi,
+    ),
+  ];
+  if (summaryMatches.length > 0) {
+    const last = summaryMatches.at(-1)[1];
+    const passedM = /(\d+)\s+passed\b/i.exec(last);
+    const failedM = /(\d+)\s+failed\b/i.exec(last);
+    const errM = /(\d+)\s+errors?\b/i.exec(last);
+    const xfailM = /(\d+)\s+xfailed\b/i.exec(last);
+    const xpassM = /(\d+)\s+xpassed\b/i.exec(last);
+    return {
+      parser: "pytest",
+      executedTests:
+        (passedM ? Number(passedM[1]) : 0) +
+        (failedM ? Number(failedM[1]) : 0) +
+        (errM ? Number(errM[1]) : 0) +
+        (xfailM ? Number(xfailM[1]) : 0) +
+        (xpassM ? Number(xpassM[1]) : 0),
+    };
+  }
+  if (
+    /=+\s*[^=\n]*\bno tests ran\b[^=\n]*=+/i.test(cleanText) ||
+    /^\s*(?:collected 0 items\b|no tests ran\b)/im.test(cleanText)
+  ) {
     return { parser: "pytest", executedTests: 0 };
   }
-  const summaryMatches = [
-    ...cleanText.matchAll(/=+\s*([^=\n]*\b(?:passed|failed|error)\b[^=\n]*)\s*=+/gi),
+  return null;
+}
+
+function parseCtestTests(cleanText) {
+  const matches = [
+    ...cleanText.matchAll(
+      /\b\d+%\s+tests?\s+passed,\s+(\d+)\s+tests?\s+failed\s+out\s+of\s+(\d+)\b/gi,
+    ),
   ];
-  if (summaryMatches.length === 0) return null;
-  const last = summaryMatches.at(-1)[1];
-  const passedM = /(\d+)\s+passed\b/i.exec(last);
-  const failedM = /(\d+)\s+failed\b/i.exec(last);
-  const errM = /(\d+)\s+errors?\b/i.exec(last);
-  return {
-    parser: "pytest",
-    executedTests:
-      (passedM ? Number(passedM[1]) : 0) +
-      (failedM ? Number(failedM[1]) : 0) +
-      (errM ? Number(errM[1]) : 0),
-  };
+  if (matches.length > 0) {
+    return { parser: "ctest", executedTests: Number(matches.at(-1)[2]) };
+  }
+  if (/\bNo tests were found!*/i.test(cleanText)) {
+    return { parser: "ctest", executedTests: 0 };
+  }
+  return null;
 }
 
 function parseSwiftTests(cleanText) {
@@ -589,9 +713,16 @@ function parseSwiftTests(cleanText) {
   if (swiftTesting.length > 0) {
     return { parser: "swift", executedTests: Number(swiftTesting.at(-1)[1]) };
   }
-  const xcTest = [...cleanText.matchAll(/Executed (\d+) tests?,\s+with (\d+) failures?/gi)];
+  const xcTest = [
+    ...cleanText.matchAll(
+      /Executed (\d+) tests?,\s+with (?:(\d+) tests? skipped and )?(\d+) failures?/gi,
+    ),
+  ];
   if (xcTest.length > 0) {
-    return { parser: "swift", executedTests: Number(xcTest.at(-1)[1]) };
+    const last = xcTest.at(-1);
+    const total = Number(last[1]);
+    const skipped = last[2] ? Number(last[2]) : 0;
+    return { parser: "swift", executedTests: Math.max(0, total - skipped) };
   }
   return null;
 }
@@ -701,14 +832,11 @@ function parseGoTests(cleanText, options = {}) {
   return null;
 }
 
-function parsePlaywrightTests(cleanText) {
-  const trimmed = cleanText.trim();
-  if (!trimmed) return null;
-
-  // 1. Playwright JSON reporter output
-  if (trimmed.startsWith("{")) {
+function tryParsePlaywrightJson(trimmed) {
+  if (!trimmed.endsWith("}")) return null;
+  const tryAt = (idx) => {
     try {
-      const obj = JSON.parse(trimmed);
+      const obj = JSON.parse(trimmed.slice(idx));
       if (
         obj &&
         typeof obj === "object" &&
@@ -722,19 +850,48 @@ function parsePlaywrightTests(cleanText) {
         const expected = Number(obj.stats.expected) || 0;
         const unexpected = Number(obj.stats.unexpected) || 0;
         const flaky = Number(obj.stats.flaky) || 0;
-        return { parser: "playwright", executedTests: expected + unexpected + flaky };
+        return {
+          parser: "playwright",
+          executedTests: expected + unexpected + flaky,
+          flaky,
+          retried: flaky > 0,
+        };
       }
     } catch {
-      // Not single JSON payload; fall through to text/XML parsing
+      return null;
     }
+    return null;
+  };
+  if (trimmed.startsWith("{")) {
+    const direct = tryAt(0);
+    if (direct) return direct;
   }
+  const braceStartRe = /^[ \t]*\{/gm;
+  let m;
+  let attempts = 0;
+  while ((m = braceStartRe.exec(trimmed)) !== null && attempts < 64) {
+    const braceIdx = m.index + m[0].length - 1;
+    const candidate = tryAt(braceIdx);
+    if (candidate) return candidate;
+    attempts += 1;
+  }
+  return null;
+}
+
+function parsePlaywrightTests(cleanText) {
+  const trimmed = cleanText.trim();
+  if (!trimmed) return null;
+
+  // 1. Playwright JSON reporter output (including after leading dotenv/setup banners)
+  const jsonParsed = tryParsePlaywrightJson(trimmed);
+  if (jsonParsed) return jsonParsed;
 
   // 2. JUnit XML reporter output emitted to stdout
   if (trimmed.startsWith("<") && /<(?:testsuites|testsuite)\b/i.test(trimmed)) {
     try {
       const cases = parseJunitXml(trimmed);
       const executed = cases.filter((tc) => tc.status !== "skipped").length;
-      return { parser: "playwright", executedTests: executed };
+      return { parser: "playwright", executedTests: executed, flaky: 0, retried: false };
     } catch {
       // Fall through
     }
@@ -742,7 +899,7 @@ function parsePlaywrightTests(cleanText) {
 
   // 3. Playwright zero-tests error line
   if (/^(?:Error:\s*)?No tests found\.?\s*$/im.test(cleanText)) {
-    return { parser: "playwright", executedTests: 0 };
+    return { parser: "playwright", executedTests: 0, flaky: 0, retried: false };
   }
 
   // 4. Playwright list / line / dot summary lines (e.g. "  4 passed (2.3s)", "  1 failed", "  1 flaky", "  2 skipped (0.5s)")
@@ -752,9 +909,10 @@ function parsePlaywrightTests(cleanText) {
   const failedRe = new RegExp(`^\\s*(\\d+)\\s+failed(?:\\s+${durationRe})?\\s*$`, "i");
   const flakyRe = new RegExp(`^\\s*(\\d+)\\s+flaky(?:\\s+${durationRe})?\\s*$`, "i");
   const auxSummaryRe = new RegExp(
-    `^\\s*\\d+\\s+(?:skipped|did not run|interrupted)(?:\\s+${durationRe})?\\s*$`,
+    `^\\s*\\d+\\s+(?:skipped|did not run|interrupted|timed out)(?:\\s+${durationRe})?\\s*$`,
     "i",
   );
+  const nonTitleDetailRe = /^\s*(?:Error:|Expected:|Received:|Call log:|at\s+|\d+\)\s+)/;
 
   const lines = cleanText.split(/\r?\n/);
   const hasPlaywrightBanner = /^\s*Running\s+\d+\s+tests?\s+using\s+\d+\s+workers?\b/im.test(cleanText);
@@ -775,25 +933,40 @@ function parsePlaywrightTests(cleanText) {
   let passed = 0;
   let failed = 0;
   let flaky = 0;
-  // Walk backward across contiguous epilogue summary lines (allowing blank separator lines)
+  let skippedListingLines = 0;
+  // Walk backward across epilogue summary lines, allowing indented test titles under flaky/failed headings
   for (let i = anchorIdx; i >= 0; i -= 1) {
     const line = lines[i];
     if (!line.trim()) continue;
     let m;
     if ((m = passedTimedRe.exec(line))) {
       passed += Number(m[1]);
+      skippedListingLines = 0;
     } else if ((m = failedRe.exec(line))) {
       failed += Number(m[1]);
+      skippedListingLines = 0;
     } else if ((m = flakyRe.exec(line))) {
       flaky += Number(m[1]);
+      skippedListingLines = 0;
     } else if (skippedTimedRe.test(line) || auxSummaryRe.test(line)) {
-      // Valid epilogue line; skipped/did-not-run tests are excluded from executed count
+      skippedListingLines = 0;
+    } else if (
+      /^\s{4,}\S/.test(line) &&
+      !nonTitleDetailRe.test(line) &&
+      skippedListingLines < 500
+    ) {
+      skippedListingLines += 1;
     } else {
       break;
     }
   }
 
-  return { parser: "playwright", executedTests: passed + failed + flaky };
+  return {
+    parser: "playwright",
+    executedTests: passed + failed + flaky,
+    flaky,
+    retried: flaky > 0,
+  };
 }
 
 function parseExecutedTests(combinedOutput, parserKind, options = {}) {
@@ -809,20 +982,25 @@ function parseExecutedTests(combinedOutput, parserKind, options = {}) {
     playwright: (text) => parsePlaywrightTests(text),
     pytest: (text) => parsePytestTests(text),
     swift: (text) => parseSwiftTests(text),
+    ctest: (text) => parseCtestTests(text),
     go: (text) => parseGoTests(text, options),
   };
   if (parserKind !== "auto") {
     const res = parsers[parserKind](cleanText);
     return res ?? { parser: parserKind, executedTests: 0 };
   }
-  for (const kind of ["node", "nextest", "vitest", "jest", "pytest", "swift", "go", "playwright"]) {
+  for (const kind of ["node", "nextest", "vitest", "jest", "go", "ctest", "swift", "pytest", "playwright"]) {
     const res = parsers[kind](cleanText);
     if (res !== null) return res;
   }
   return { parser: null, executedTests: 0 };
 }
 
-function parseCoverageFile(filePath) {
+function parseCoverageFile(filePath, options = {}) {
+  const metric = options?.metric ?? "line";
+  if (metric !== "line" && metric !== "branch") {
+    throw new Error(`Invalid coverage metric "${metric}" (expected "line" or "branch")`);
+  }
   if (!existsSync(filePath)) {
     throw new Error(`Coverage file not found: ${filePath}`);
   }
@@ -840,62 +1018,175 @@ function parseCoverageFile(filePath) {
     } catch (err) {
       throw new Error(`Invalid coverage JSON: ${err.message}`);
     }
-    const pct = data?.total?.lines?.pct;
+    const key = metric === "branch" ? "branches" : "lines";
+    const pct = data?.total?.[key]?.pct;
     if (typeof pct !== "number" || !Number.isFinite(pct)) {
-      throw new Error("Invalid coverage-summary.json: missing numeric total.lines.pct");
+      throw new Error(`Invalid coverage-summary.json: missing numeric total.${key}.pct`);
     }
-    return { format: "coverage-summary", currentPct: Number(pct.toFixed(4)) };
+    return { format: "coverage-summary", metric, currentPct: Number(pct.toFixed(4)) };
   }
 
   // 2. Cobertura XML
   if (trimmed.startsWith("<")) {
-    const m = /\bline-rate\s*=\s*"([0-9.]+)"/.exec(trimmed);
+    const rootTagMatch = /<coverage\b[^>]*>/i.exec(trimmed);
+    const scope = rootTagMatch ? rootTagMatch[0] : trimmed;
+    const attrName = metric === "branch" ? "branch-rate" : "line-rate";
+    const attrRe = new RegExp(`\\b${attrName}\\s*=\\s*"([0-9.]+)"`);
+    const m = attrRe.exec(scope) ?? attrRe.exec(trimmed);
     if (!m) {
-      throw new Error("Invalid coverage XML: missing line-rate attribute");
+      throw new Error(`Invalid coverage XML: missing ${attrName} attribute`);
     }
     const rate = Number(m[1]);
     if (!Number.isFinite(rate)) {
-      throw new Error(`Invalid XML line-rate: ${m[1]}`);
+      throw new Error(`Invalid XML ${attrName}: ${m[1]}`);
     }
-    return { format: "cobertura", currentPct: Number((rate * 100).toFixed(4)) };
+    return { format: "cobertura", metric, currentPct: Number((rate * 100).toFixed(4)) };
   }
 
-  // 3. lcov.info
-  let lfTotal = 0;
-  let lhTotal = 0;
-  let sawLf = false;
-  let daTotal = 0;
-  let daHit = 0;
+  // 3. lcov.info (accumulate LF/LH vs DA and BRF/BRH vs BRDA per end_of_record block)
+  let totalLinesFound = 0;
+  let totalLinesHit = 0;
+  let totalBranchesFound = 0;
+  let totalBranchesHit = 0;
+  let sawBranchData = false;
   let sawLcovMarker = false;
 
+  let recHasLf = false;
+  let recLf = 0;
+  let recLh = 0;
+  let recDaTotal = 0;
+  let recDaHit = 0;
+  let recHasBrf = false;
+  let recBrf = 0;
+  let recBrh = 0;
+  let recBrdaTotal = 0;
+  let recBrdaHit = 0;
+  let recDirty = false;
+
+  const flushRecord = () => {
+    if (!recDirty) return;
+    if (recHasLf) {
+      totalLinesFound += recLf;
+      totalLinesHit += recLh;
+    } else {
+      totalLinesFound += recDaTotal;
+      totalLinesHit += recDaHit;
+    }
+    if (recHasBrf) {
+      sawBranchData = true;
+      totalBranchesFound += recBrf;
+      totalBranchesHit += recBrh;
+    } else if (recBrdaTotal > 0) {
+      sawBranchData = true;
+      totalBranchesFound += recBrdaTotal;
+      totalBranchesHit += recBrdaHit;
+    }
+    recHasLf = false;
+    recLf = 0;
+    recLh = 0;
+    recDaTotal = 0;
+    recDaHit = 0;
+    recHasBrf = false;
+    recBrf = 0;
+    recBrh = 0;
+    recBrdaTotal = 0;
+    recBrdaHit = 0;
+    recDirty = false;
+  };
+
   for (const line of raw.split(/\r?\n/)) {
-    if (line.startsWith("SF:") || line === "end_of_record" || line.startsWith("TN:")) {
+    if (line.startsWith("SF:")) {
+      if (recDirty) flushRecord();
       sawLcovMarker = true;
+    } else if (line.startsWith("TN:")) {
+      sawLcovMarker = true;
+    } else if (line === "end_of_record") {
+      sawLcovMarker = true;
+      flushRecord();
     } else if (line.startsWith("LF:")) {
-      sawLf = true;
       sawLcovMarker = true;
-      lfTotal += Number(line.slice(3).trim()) || 0;
+      recHasLf = true;
+      recDirty = true;
+      recLf += Number(line.slice(3).trim()) || 0;
     } else if (line.startsWith("LH:")) {
-      sawLf = true;
       sawLcovMarker = true;
-      lhTotal += Number(line.slice(3).trim()) || 0;
+      recHasLf = true;
+      recDirty = true;
+      recLh += Number(line.slice(3).trim()) || 0;
     } else if (line.startsWith("DA:")) {
       sawLcovMarker = true;
+      recDirty = true;
       const parts = line.slice(3).split(",");
       if (parts.length >= 2) {
-        daTotal += 1;
-        if ((Number(parts[1]) || 0) > 0) daHit += 1;
+        recDaTotal += 1;
+        if ((Number(parts[1]) || 0) > 0) recDaHit += 1;
+      }
+    } else if (line.startsWith("BRF:")) {
+      sawLcovMarker = true;
+      recHasBrf = true;
+      recDirty = true;
+      recBrf += Number(line.slice(4).trim()) || 0;
+    } else if (line.startsWith("BRH:")) {
+      sawLcovMarker = true;
+      recHasBrf = true;
+      recDirty = true;
+      recBrh += Number(line.slice(4).trim()) || 0;
+    } else if (line.startsWith("BRDA:")) {
+      sawLcovMarker = true;
+      recDirty = true;
+      const parts = line.slice(5).split(",");
+      if (parts.length >= 4) {
+        recBrdaTotal += 1;
+        const taken = parts[3].trim();
+        if (taken !== "-" && (Number(taken) || 0) > 0) {
+          recBrdaHit += 1;
+        }
       }
     }
   }
+  flushRecord();
 
   if (!sawLcovMarker) {
     throw new Error(`Unrecognized coverage format in ${filePath}`);
   }
-  const denom = sawLf ? lfTotal : daTotal;
-  const numer = sawLf ? lhTotal : daHit;
-  const pct = denom === 0 ? 0 : (numer / denom) * 100;
-  return { format: "lcov", currentPct: Number(pct.toFixed(4)) };
+  if (metric === "branch") {
+    if (!sawBranchData) {
+      throw new Error(`Invalid lcov.info: branch coverage (BRF/BRH or BRDA) is absent in ${filePath}`);
+    }
+    const pct = totalBranchesFound === 0 ? 0 : (totalBranchesHit / totalBranchesFound) * 100;
+    return { format: "lcov", metric, currentPct: Number(pct.toFixed(4)) };
+  }
+  const pct = totalLinesFound === 0 ? 0 : (totalLinesHit / totalLinesFound) * 100;
+  return { format: "lcov", metric, currentPct: Number(pct.toFixed(4)) };
+}
+
+function captureFileFingerprint(filePath) {
+  if (!filePath || !existsSync(filePath)) {
+    return { existed: false, mtimeMs: null, ctimeMs: null, size: null, ino: null };
+  }
+  try {
+    const st = statSync(filePath, { bigint: true });
+    return {
+      existed: true,
+      mtimeMs: st.mtimeNs,
+      ctimeMs: st.ctimeNs,
+      size: st.size,
+      ino: st.ino,
+    };
+  } catch {
+    return { existed: false, mtimeMs: null, ctimeMs: null, size: null, ino: null };
+  }
+}
+
+function isFileModifiedDuringRun(preFp, postFp) {
+  if (!postFp || !postFp.existed) return false;
+  if (!preFp || !preFp.existed) return true;
+  return (
+    postFp.mtimeMs !== preFp.mtimeMs ||
+    postFp.ctimeMs !== preFp.ctimeMs ||
+    postFp.size !== preFp.size ||
+    postFp.ino !== preFp.ino
+  );
 }
 
 // ============================================================================
@@ -920,6 +1211,89 @@ function signalExitCode(sig) {
   return 128;
 }
 
+const MAX_TAIL_BYTES = 16 * 1024 * 1024;
+
+function closeWriteStream(stream) {
+  if (!stream) return Promise.resolve();
+  return new Promise((resolveStream) => {
+    if (stream.writableFinished || stream.closed || stream.destroyed) {
+      resolveStream();
+      return;
+    }
+    let settled = false;
+    const done = () => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(fallbackTimer);
+      resolveStream();
+    };
+    const fallbackTimer = setTimeout(done, 1000);
+    if (typeof fallbackTimer.unref === "function") {
+      fallbackTimer.unref();
+    }
+    stream.once("close", done);
+    stream.once("finish", done);
+    stream.once("error", done);
+    try {
+      stream.end();
+    } catch {
+      done();
+    }
+  });
+}
+
+function killProcessTree(params) {
+  const {
+    pid,
+    platform = process.platform,
+    useProcessGroup = platform !== "win32",
+    signalName = "SIGTERM",
+    spawnSyncFn = spawnSync,
+    killFn = process.kill,
+    childKillFn = null,
+  } = params ?? {};
+
+  if (!Number.isInteger(pid) || pid <= 0) {
+    return {
+      teardownMode: platform === "win32" ? "windows_taskkill_force" : "posix_process_group",
+      ok: false,
+    };
+  }
+
+  if (platform === "win32") {
+    try {
+      const res = spawnSyncFn("taskkill", ["/PID", String(pid), "/T", "/F"], {
+        stdio: "ignore",
+        windowsHide: true,
+      });
+      return {
+        teardownMode: "windows_taskkill_force",
+        ok: Boolean(res && !res.error && res.status === 0),
+      };
+    } catch {
+      return { teardownMode: "windows_taskkill_force", ok: false };
+    }
+  }
+
+  try {
+    if (useProcessGroup) {
+      killFn(-pid, signalName);
+      return { teardownMode: "posix_process_group", ok: true };
+    }
+    if (typeof childKillFn === "function") {
+      childKillFn(signalName);
+    } else {
+      killFn(pid, signalName);
+    }
+    return { teardownMode: "direct_child", ok: true };
+  } catch {
+    return {
+      teardownMode: useProcessGroup ? "posix_process_group" : "direct_child",
+      ok: false,
+    };
+  }
+}
+
 function runWrappedCommand(params) {
   const {
     cmd,
@@ -928,6 +1302,8 @@ function runWrappedCommand(params) {
     timeoutSec,
     drainMs = DEFAULT_DRAIN_MS,
     env,
+    logFile = null,
+    maxTailBytes = MAX_TAIL_BYTES,
     onRegisterTerminator = null,
   } = params;
   return new Promise((resolvePromise, rejectPromise) => {
@@ -947,7 +1323,20 @@ function runWrappedCommand(params) {
       spawnArgs = tokens.slice(1);
     }
 
+    const logStream = logFile ? createWriteStream(logFile, { flags: "w" }) : null;
+    if (logStream) {
+      logStream.on("error", () => {
+        // Avoid uncaught stream error if log path becomes unwritable
+      });
+    }
+
     const useProcessGroup = process.platform !== "win32";
+    const teardownMode =
+      process.platform === "win32"
+        ? "windows_taskkill_force"
+        : useProcessGroup
+          ? "posix_process_group"
+          : "direct_child";
     const child = spawn(spawnBin, spawnArgs, {
       cwd: repoDir,
       env,
@@ -956,13 +1345,45 @@ function runWrappedCommand(params) {
       stdio: ["ignore", "pipe", "pipe"],
     });
 
-    const chunks = [];
-    child.stdout.on("data", (chunk) => chunks.push(chunk));
-    child.stderr.on("data", (chunk) => chunks.push(chunk));
+    const tailChunks = [];
+    let tailBytes = 0;
+    let outputTruncated = false;
+    const capBytes = Math.max(1024, Number(maxTailBytes) || MAX_TAIL_BYTES);
+    const appendChunk = (chunk) => {
+      const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+      if (logStream && !logStream.destroyed && !logStream.writableEnded) {
+        logStream.write(buf);
+      }
+      if (buf.length >= capBytes) {
+        tailChunks.length = 0;
+        tailChunks.push(buf.subarray(buf.length - capBytes));
+        tailBytes = capBytes;
+        outputTruncated = true;
+        return;
+      }
+      tailChunks.push(buf);
+      tailBytes += buf.length;
+      while (tailBytes > capBytes && tailChunks.length > 0) {
+        const excess = tailBytes - capBytes;
+        const head = tailChunks[0];
+        if (head.length <= excess) {
+          tailChunks.shift();
+          tailBytes -= head.length;
+        } else {
+          tailChunks[0] = head.subarray(excess);
+          tailBytes -= excess;
+        }
+        outputTruncated = true;
+      }
+    };
+    child.stdout.on("data", appendChunk);
+    child.stderr.on("data", appendChunk);
 
     let timedOut = false;
     let childClosed = false;
     let spawnFailed = false;
+    let leakedDescendantsSwept = false;
+    let windowsTaskkillExecuted = false;
     let terminatePromise = null;
     const rawTimeoutMs = Math.round(timeoutSec * 1000);
     const timeoutMs = Math.min(
@@ -982,29 +1403,24 @@ function runWrappedCommand(params) {
     const killGroupOrChild = (signalName) => {
       const pid = getValidChildPid();
       if (pid === null) return;
-      try {
-        if (process.platform === "win32") {
-          const taskkillArgs =
-            signalName === "SIGKILL"
-              ? ["/PID", String(pid), "/T", "/F"]
-              : ["/PID", String(pid), "/T"];
-          const res = spawnSync("taskkill", taskkillArgs, { stdio: "ignore" });
-          if (res.error || res.status !== 0) {
-            child.kill(signalName);
-          }
-        } else if (useProcessGroup) {
-          process.kill(-pid, signalName);
-        } else {
-          child.kill(signalName);
-        }
-      } catch {
-        // Child or process group may already have exited
+      if (process.platform === "win32") {
+        windowsTaskkillExecuted = true;
       }
+      killProcessTree({
+        pid,
+        platform: process.platform,
+        useProcessGroup,
+        signalName,
+        childKillFn: (sig) => child.kill(sig),
+      });
     };
 
     const isGroupTerminated = () => {
       if (spawnFailed) return true;
       const pid = getValidChildPid();
+      if (process.platform === "win32") {
+        return childClosed && windowsTaskkillExecuted;
+      }
       if (useProcessGroup && pid !== null) {
         return childClosed && !isProcessGroupAlive(pid);
       }
@@ -1016,7 +1432,7 @@ function runWrappedCommand(params) {
         return terminatePromise;
       }
       if (isGroupTerminated()) {
-        return Promise.resolve();
+        return closeWriteStream(logStream);
       }
       terminatePromise = new Promise((resolveTerminate) => {
         let settled = false;
@@ -1042,7 +1458,7 @@ function runWrappedCommand(params) {
           }
           child.off("close", onCheckTerminated);
           child.off("error", onChildError);
-          resolveTerminate();
+          closeWriteStream(logStream).then(resolveTerminate, resolveTerminate);
         };
 
         const onCheckTerminated = () => {
@@ -1060,7 +1476,12 @@ function runWrappedCommand(params) {
         child.once("close", onCheckTerminated);
         child.once("error", onChildError);
 
-        killGroupOrChild("SIGTERM");
+        if (process.platform === "win32") {
+          killGroupOrChild("SIGKILL");
+          onCheckTerminated();
+        } else {
+          killGroupOrChild("SIGTERM");
+        }
 
         if (useProcessGroup && getValidChildPid() !== null) {
           pollTimer = setInterval(onCheckTerminated, 25);
@@ -1120,7 +1541,10 @@ function runWrappedCommand(params) {
       childClosed = true;
       clearTimeout(timer);
       cleanupSignalHooks();
-      rejectPromise(err);
+      closeWriteStream(logStream).then(
+        () => rejectPromise(err),
+        () => rejectPromise(err),
+      );
     });
 
     child.on("close", (code, signal) => {
@@ -1128,14 +1552,50 @@ function runWrappedCommand(params) {
       clearTimeout(timer);
       const finalizeClose = () => {
         cleanupSignalHooks();
-        const output = Buffer.concat(chunks).toString("utf8");
-        const commandExitCode = typeof code === "number" ? code : signal ? signalExitCode(signal) : 1;
-        resolvePromise({ commandExitCode, signal, timedOut, output });
+        closeWriteStream(logStream).then(
+          () => {
+            const output = Buffer.concat(tailChunks).toString("utf8");
+            const commandExitCode =
+              typeof code === "number" ? code : signal ? signalExitCode(signal) : 1;
+            resolvePromise({
+              commandExitCode,
+              signal,
+              timedOut,
+              output,
+              outputTruncated,
+              teardownMode,
+              leakedDescendantsSwept,
+            });
+          },
+          () => {
+            const output = Buffer.concat(tailChunks).toString("utf8");
+            const commandExitCode =
+              typeof code === "number" ? code : signal ? signalExitCode(signal) : 1;
+            resolvePromise({
+              commandExitCode,
+              signal,
+              timedOut,
+              output,
+              outputTruncated,
+              teardownMode,
+              leakedDescendantsSwept,
+            });
+          },
+        );
       };
       if (terminatePromise) {
         terminatePromise.then(finalizeClose, finalizeClose);
       } else {
-        finalizeClose();
+        const pid = getValidChildPid();
+        if (useProcessGroup && pid !== null && isProcessGroupAlive(pid)) {
+          leakedDescendantsSwept = true;
+          process.stderr.write(
+            `[harness-gate] Warning: sweeping leaked descendant process(es) in process group -${pid} after child exit\n`,
+          );
+          terminateChild().then(finalizeClose, finalizeClose);
+        } else {
+          finalizeClose();
+        }
       }
     });
   });
@@ -1158,12 +1618,8 @@ function formatExecText(result) {
 }
 
 function emitAndExit(format, payload) {
-  if (format === "json") {
-    process.stdout.write(`${JSON.stringify(payload, null, 2)}\n`);
-  } else {
-    process.stdout.write(formatExecText(payload));
-  }
-  process.exit(payload.exitCode);
+  const out = format === "json" ? `${JSON.stringify(payload, null, 2)}\n` : formatExecText(payload);
+  return flushAndExit(out, payload.exitCode);
 }
 
 async function main() {
@@ -1181,7 +1637,9 @@ async function main() {
         parser: { type: "string", default: "auto" },
         "baseline-coverage": { type: "string" },
         "coverage-file": { type: "string" },
-        "max-drop-pp": { type: "string", default: "2.5" },
+        "coverage-metric": { type: "string", default: "line" },
+        "max-drop-pp": { type: "string" },
+        freshbrew: { type: "boolean", default: false },
         "lock-tests-from": { type: "string" },
         "lock-test-paths": { type: "string" },
         "check-hooks": { type: "boolean", default: false },
@@ -1205,6 +1663,8 @@ async function main() {
         "state-file": { type: "string" },
         "step-id": { type: "string" },
         "step-inputs": { type: "string" },
+        "declared-env": { type: "string" },
+        "allow-narrowed-env": { type: "boolean", default: false },
         retried: { type: "boolean", default: false },
         stochastic: { type: "boolean", default: false },
         "junit-file": { type: "string" },
@@ -1212,6 +1672,7 @@ async function main() {
         "vitest-version": { type: "string" },
         "vitest-cache": { type: "boolean", default: false },
         "last-failed-file": { type: "string" },
+        "playwright-project": { type: "string" },
         "pytest-last-failed-file": { type: "string" },
         regime: { type: "string" },
         "max-failures": { type: "string", default: "15" },
@@ -1224,6 +1685,8 @@ async function main() {
         "boot-sec": { type: "string", default: "0" },
         "update-durations": { type: "boolean", default: false },
         "shard-junits": { type: "string" },
+        "shard-exit-codes": { type: "string" },
+        "allow-missing-shard-exits": { type: "boolean", default: false },
         "full-run": { type: "boolean", default: false },
         stalled: { type: "boolean", default: false },
         "critical-pressure": { type: "boolean", default: false },
@@ -1244,8 +1707,7 @@ async function main() {
 
   const opts = parsed.values;
   if (opts.help) {
-    process.stdout.write(HELP_TEXT);
-    process.exit(0);
+    return flushAndExit(HELP_TEXT, 0);
   }
 
   const format = opts.format;
@@ -1382,6 +1844,16 @@ async function main() {
     handleShardJunitsMode(opts, resumeCtx);
     return;
   }
+  let explicitStampTtlSec = null;
+  if (typeof opts["stamp-ttl-sec"] === "string") {
+    explicitStampTtlSec = parseStrictNumber(opts["stamp-ttl-sec"], { integer: true, min: 1 });
+    if (explicitStampTtlSec === null) {
+      process.stderr.write("Usage error: --stamp-ttl-sec must be a positive integer\n");
+      process.exit(2);
+    }
+  }
+  const stampTtlSec = explicitStampTtlSec ?? DEFAULT_STAMP_TTL_SEC;
+
   if (opts["resume-plan"]) {
     if (!VALID_PARSERS.has(opts.parser)) {
       process.stderr.write(`Usage error: invalid --parser "${opts.parser}"\n`);
@@ -1396,19 +1868,29 @@ async function main() {
       ...resumeCtx,
       parser: opts.parser,
       minTests: resumeMinTests,
+      stampTtlSec: explicitStampTtlSec,
     });
     return;
   }
 
-  let explicitStampTtlSec = null;
-  if (typeof opts["stamp-ttl-sec"] === "string") {
-    explicitStampTtlSec = parseStrictNumber(opts["stamp-ttl-sec"], { integer: true, min: 1 });
-    if (explicitStampTtlSec === null) {
-      process.stderr.write("Usage error: --stamp-ttl-sec must be a positive integer\n");
-      process.exit(2);
-    }
+  const coverageMetric = opts["coverage-metric"];
+  if (coverageMetric !== "line" && coverageMetric !== "branch") {
+    process.stderr.write(
+      `Usage error: --coverage-metric must be "line" or "branch" (got "${coverageMetric}")\n`,
+    );
+    process.exit(2);
   }
-  const stampTtlSec = explicitStampTtlSec ?? DEFAULT_STAMP_TTL_SEC;
+  const rawMaxDropPp =
+    typeof opts["max-drop-pp"] === "string"
+      ? opts["max-drop-pp"]
+      : opts.freshbrew
+        ? "2.5"
+        : "0.5";
+  const maxDropPp = parseStrictNumber(rawMaxDropPp, { min: 0, max: 5.0 });
+  if (maxDropPp === null) {
+    process.stderr.write("Usage error: --max-drop-pp must be between 0 and 5.0\n");
+    process.exit(2);
+  }
 
   if (opts.plan) {
     if (!VALID_PARSERS.has(opts.parser)) {
@@ -1420,11 +1902,25 @@ async function main() {
       process.stderr.write("Usage error: --min-tests must be a non-negative integer\n");
       process.exit(2);
     }
+    let planCoveragePolicy = null;
+    if (typeof opts["baseline-coverage"] === "string") {
+      const planBaseline = parseStrictNumber(opts["baseline-coverage"], { min: 0, max: 100 });
+      if (planBaseline === null) {
+        process.stderr.write("Usage error: --baseline-coverage must be a number in [0, 100]\n");
+        process.exit(2);
+      }
+      planCoveragePolicy = {
+        metric: coverageMetric,
+        baseline: planBaseline,
+        maxDropPp,
+      };
+    }
     try {
       runPlanMode(opts, runnerOpt, {
         parser: opts.parser,
         minTests: planMinTests,
         stampTtlSec: explicitStampTtlSec,
+        coveragePolicy: planCoveragePolicy,
       });
     } catch (err) {
       process.stderr.write(`Error: ${err.message}\n`);
@@ -1500,11 +1996,6 @@ async function main() {
   }
 
   let baselineCoverage = null;
-  const maxDropPp = parseStrictNumber(opts["max-drop-pp"], { min: 0, max: 5.0 });
-  if (maxDropPp === null) {
-    process.stderr.write("Usage error: --max-drop-pp must be between 0 and 5.0\n");
-    process.exit(2);
-  }
   if (hasBaselineCov) {
     baselineCoverage = parseStrictNumber(opts["baseline-coverage"], { min: 0, max: 100 });
     if (baselineCoverage === null) {
@@ -1532,14 +2023,30 @@ async function main() {
     executedTests: null,
     minTests,
     parser: opts.parser,
+    retried: Boolean(opts.retried),
     logFile: null,
     hooksCheck: null,
     lockedTests: null,
     heavySlot: null,
     coverage: null,
     stampWritten: null,
+    stampSkippedReason: null,
+    teardownMode: null,
+    leakedDescendantsSwept: false,
+    narrowingEnvVars: [],
+    reason: null,
     error: null,
   };
+
+  // 0. Narrowing env protection (exit 75 unless --allow-narrowed-env)
+  const activeNarrowingEnv = detectActiveNarrowingEnvVars(process.env);
+  baseResult.narrowingEnvVars = activeNarrowingEnv;
+  if (activeNarrowingEnv.length > 0 && !opts["allow-narrowed-env"]) {
+    baseResult.exitCode = 75;
+    baseResult.reason = "narrowing_env_active";
+    baseResult.error = `Narrowing env var(s) active (${activeNarrowingEnv.join(", ")}); unset them or pass --allow-narrowed-env`;
+    return emitAndExit(format, baseResult);
+  }
 
   // 1. Hook integrity check (exit 11)
   if (opts["check-hooks"]) {
@@ -1548,7 +2055,7 @@ async function main() {
     if (!hooksCheck.ok) {
       baseResult.exitCode = 11;
       baseResult.error = hooksCheck.reason;
-      emitAndExit(format, baseResult);
+      return emitAndExit(format, baseResult);
     }
   }
 
@@ -1569,12 +2076,14 @@ async function main() {
     if (!lockedCheck.ok) {
       baseResult.exitCode = 9;
       baseResult.error = `Locked baseline test(s) modified: ${lockedCheck.modified.join(", ")}`;
-      emitAndExit(format, baseResult);
+      return emitAndExit(format, baseResult);
     }
   }
 
   // 3. Unconditional fatal-signal teardown + optional heavy-slot admission lock (exit 75)
   let acquiredLockDir = null;
+  let acquiredLockToken = null;
+  let acquiredLockIno = null;
   let activeTerminateChild = null;
   let fatalSignalInFlight = false;
   const fatalSignals =
@@ -1582,8 +2091,10 @@ async function main() {
       ? ["SIGINT", "SIGTERM", "SIGBREAK"]
       : ["SIGINT", "SIGTERM", "SIGHUP"];
   const cleanupLock = () => {
-    releaseHeavySlot(acquiredLockDir);
+    releaseHeavySlot(acquiredLockDir, acquiredLockToken, acquiredLockIno);
     acquiredLockDir = null;
+    acquiredLockToken = null;
+    acquiredLockIno = null;
   };
   const onFatalSignal = (sig) => {
     if (fatalSignalInFlight) return;
@@ -1637,9 +2148,11 @@ async function main() {
         slotResult.reason === "disk_below_floor"
           ? `Free disk ${slotResult.freeDiskGb} GiB is below --min-disk-gb=${minDiskGb}`
           : `Heavy-slot "${slotResult.slotName}" busy after ${slotTimeoutSec}s`;
-      emitAndExit(format, baseResult);
+      return emitAndExit(format, baseResult);
     }
     acquiredLockDir = slotResult.lockDir;
+    acquiredLockToken = slotResult.token;
+    acquiredLockIno = slotResult.acquiredIno;
   }
 
   try {
@@ -1648,10 +2161,89 @@ async function main() {
       ? isAbsolute(opts["log-dir"])
         ? opts["log-dir"]
         : resolve(repoDir, opts["log-dir"])
-      : join(tmpdir(), "harness-gate-logs");
-    mkdirSync(logDir, { recursive: true });
+      : join(resolveDefaultTmpNamespaceDir(), "logs");
+    mkdirSync(logDir, { recursive: true, mode: 0o700 });
     const logFile = join(logDir, `gate-${Date.now()}-${process.pid}.log`);
     baseResult.logFile = logFile;
+
+    // Pre-run TOCTOU snapshot for proof stamp & Stage-2 state publication
+    const stampDirResolved = opts["stamp-dir"]
+      ? isAbsolute(opts["stamp-dir"])
+        ? opts["stamp-dir"]
+        : resolve(repoDir, opts["stamp-dir"])
+      : null;
+    const stateFileResolved =
+      typeof opts["state-file"] === "string" || typeof opts["step-id"] === "string"
+        ? resolveStateFilePath(repoDir, opts["state-file"])
+        : null;
+    const gateId =
+      typeof opts["step-id"] === "string" && opts["step-id"].trim()
+        ? opts["step-id"].trim()
+        : "default";
+    const canonicalArgv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
+    const hostFingerprint = computeDefaultHostFingerprint();
+    const stepInputs =
+      typeof opts["step-inputs"] === "string"
+        ? opts["step-inputs"]
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean)
+        : [];
+    const declaredEnvMap = extractDeclaredEnvMap(opts["declared-env"], process.env);
+    const declaredEnvDigest = computeDeclaredEnvDigest(opts["declared-env"], process.env);
+    const coveragePolicy = hasBaselineCov
+      ? { metric: coverageMetric, baseline: baselineCoverage, maxDropPp }
+      : null;
+
+    const covPathResolved = hasBaselineCov
+      ? isAbsolute(opts["coverage-file"])
+        ? opts["coverage-file"]
+        : resolve(repoDir, opts["coverage-file"])
+      : null;
+    const junitPathResolved =
+      typeof opts["junit-file"] === "string" && opts["junit-file"].trim()
+        ? isAbsolute(opts["junit-file"])
+          ? opts["junit-file"]
+          : resolve(repoDir, opts["junit-file"])
+        : null;
+    const preCovFp = covPathResolved ? captureFileFingerprint(covPathResolved) : null;
+    const preJunitFp = junitPathResolved ? captureFileFingerprint(junitPathResolved) : null;
+
+    const excludedForClean = [];
+    if (stampDirResolved) excludedForClean.push(stampDirResolved);
+    excludedForClean.push(logDir);
+    if (stateFileResolved) excludedForClean.push(stateFileResolved, `${stateFileResolved}.lock`);
+    const digestExcludes = resolveDigestExcludePaths(
+      repoDir,
+      opts,
+      stateFileResolved,
+      stampDirResolved ?? logDir,
+    );
+    if (!digestExcludes.includes(logDir)) {
+      digestExcludes.push(logDir);
+    }
+
+    const needsProofOrState = Boolean(stampDirResolved || stateFileResolved);
+    let preClean = null;
+    let preTreeHash = null;
+    let preHeadSha = null;
+    let preDigestInfo = null;
+    if (needsProofOrState) {
+      preClean = inspectGitCleanTree(repoDir, excludedForClean);
+      const preTreeRes = runGit(repoDir, ["rev-parse", "HEAD^{tree}"]);
+      const preHeadRes = runGit(repoDir, ["rev-parse", "HEAD"]);
+      preTreeHash = preTreeRes.status === 0 ? preTreeRes.stdout.trim() : null;
+      preHeadSha = preHeadRes.status === 0 ? preHeadRes.stdout.trim() : null;
+      preDigestInfo = computeWorkingTreeDigest({
+        repoDir,
+        stepId: gateId,
+        argv: canonicalArgv,
+        hostFingerprint,
+        inputPaths: stepInputs,
+        declaredEnv: declaredEnvMap,
+        excludePaths: digestExcludes,
+      });
+    }
 
     let runRes;
     const runStartedAt = Date.now();
@@ -1663,6 +2255,7 @@ async function main() {
         timeoutSec,
         drainMs,
         env: sanitizedEnv(),
+        logFile,
         onRegisterTerminator: (fn) => {
           activeTerminateChild = fn;
         },
@@ -1681,9 +2274,34 @@ async function main() {
     }
 
     if (runRes !== null) {
-      writeFileSync(logFile, runRes.output, "utf8");
       baseResult.commandExitCode = runRes.commandExitCode;
       baseResult.timedOut = runRes.timedOut;
+      baseResult.teardownMode = runRes.teardownMode;
+      baseResult.leakedDescendantsSwept = Boolean(runRes.leakedDescendantsSwept);
+
+      // Evaluate JUnit freshness & parse when --junit-file was specified
+      let junitFresh = true;
+      let junitStale = false;
+      let parsedJunitCases = null;
+      let junitParseError = null;
+      if (junitPathResolved) {
+        const postJunitFp = captureFileFingerprint(junitPathResolved);
+        if (postJunitFp.existed) {
+          if (!isFileModifiedDuringRun(preJunitFp, postJunitFp)) {
+            junitFresh = false;
+            junitStale = true;
+            baseResult.junitStale = true;
+          } else {
+            try {
+              parsedJunitCases = parseJunitXml(readFileSync(junitPathResolved, "utf8"));
+            } catch (err) {
+              junitParseError = err.message;
+            }
+          }
+        } else {
+          junitFresh = false;
+        }
+      }
 
       if (runRes.timedOut) {
         baseResult.exitCode = 124;
@@ -1692,6 +2310,17 @@ async function main() {
         const parsedTests = parseExecutedTests(runRes.output, opts.parser, { cmd: opts.cmd });
         baseResult.parser = parsedTests.parser;
         baseResult.executedTests = parsedTests.executedTests;
+        baseResult.retried = Boolean(opts.retried) || Boolean(parsedTests.retried);
+
+        if (opts.parser !== "none" && parsedJunitCases !== null) {
+          const junitExecuted = parsedJunitCases.filter((tc) => tc.status !== "skipped").length;
+          if (parsedTests.parser === null || opts.parser === "auto") {
+            baseResult.executedTests = junitExecuted;
+            if (parsedTests.parser === null) {
+              baseResult.parser = "junit";
+            }
+          }
+        }
 
         const isPytestRun =
           runnerOpt === "pytest" || opts.parser === "pytest" || parsedTests.parser === "pytest";
@@ -1699,7 +2328,7 @@ async function main() {
           const stage1 = evaluateStage1Exit({
             runner: "pytest",
             exitCode: 5,
-            executedTests: parsedTests.executedTests,
+            executedTests: baseResult.executedTests,
             minExpectedTests: minTests,
           });
           baseResult.exitCode = stage1.exitCode;
@@ -1710,156 +2339,264 @@ async function main() {
         } else if (runRes.commandExitCode !== 0) {
           baseResult.exitCode = 1;
           baseResult.error = `Wrapped command failed with exit code ${runRes.commandExitCode}`;
+        } else if (junitStale) {
+          baseResult.exitCode = 1;
+          baseResult.reason = "stale_junit_file";
+          baseResult.error = `stale_junit_file: JUnit file was not modified during this run (${junitPathResolved})`;
+        } else if (junitParseError !== null) {
+          baseResult.exitCode = 1;
+          baseResult.reason = "invalid_junit_file";
+          baseResult.error = `Invalid JUnit XML in ${junitPathResolved}: ${junitParseError}`;
         } else if (
           opts.parser !== "none" &&
           minTests > 0 &&
-          (parsedTests.executedTests === null || parsedTests.executedTests < minTests)
+          (baseResult.executedTests === null || baseResult.executedTests < minTests)
         ) {
           // 5. Executed-test floor check (exit 7)
           baseResult.exitCode = 7;
-          baseResult.error = `Executed tests (${parsedTests.executedTests ?? 0}) below --min-tests=${minTests}`;
+          baseResult.error = `Executed tests (${baseResult.executedTests ?? 0}) below --min-tests=${minTests}`;
         } else {
-          // 6. FreshBrew coverage drop floor (exit 8)
+          // 6. Coverage drop floor (exit 8)
           let covFailed = false;
           if (hasBaselineCov) {
-            const covPath = isAbsolute(opts["coverage-file"])
-              ? opts["coverage-file"]
-              : resolve(repoDir, opts["coverage-file"]);
-            let covParsed;
-            try {
-              covParsed = parseCoverageFile(covPath);
-            } catch (err) {
-              process.stderr.write(`Error: ${err.message}\n`);
+            const postCovFp = captureFileFingerprint(covPathResolved);
+            if (!postCovFp.existed) {
+              const msg = `Coverage file not found: ${covPathResolved}`;
+              process.stderr.write(`Error: ${msg}\n`);
               baseResult.exitCode = 2;
-              baseResult.error = err.message;
+              baseResult.error = msg;
               covFailed = true;
-            }
-            if (!covFailed && covParsed) {
-              const dropPp = Number((baselineCoverage - covParsed.currentPct).toFixed(4));
+            } else if (!isFileModifiedDuringRun(preCovFp, postCovFp)) {
+              baseResult.exitCode = 8;
+              baseResult.reason = "stale_coverage_file";
               baseResult.coverage = {
-                format: covParsed.format,
+                ok: false,
+                stale: true,
+                reason: "stale_coverage_file",
+                metric: coverageMetric,
                 baselinePct: baselineCoverage,
-                currentPct: covParsed.currentPct,
-                dropPp,
                 maxDropPp,
+                file: covPathResolved,
               };
-              if (dropPp > maxDropPp) {
-                baseResult.exitCode = 8;
-                baseResult.error = `Coverage dropped by ${dropPp} pp (${baselineCoverage}% -> ${covParsed.currentPct}%), exceeding --max-drop-pp=${maxDropPp}`;
+              baseResult.error = `stale_coverage_file: coverage file was not modified during this run (${covPathResolved})`;
+              covFailed = true;
+            } else {
+              let covParsed;
+              try {
+                covParsed = parseCoverageFile(covPathResolved, { metric: coverageMetric });
+              } catch (err) {
+                process.stderr.write(`Error: ${err.message}\n`);
+                baseResult.exitCode = 2;
+                baseResult.error = err.message;
                 covFailed = true;
+              }
+              if (!covFailed && covParsed) {
+                const dropPp = Number((baselineCoverage - covParsed.currentPct).toFixed(4));
+                baseResult.coverage = {
+                  format: covParsed.format,
+                  metric: covParsed.metric,
+                  baselinePct: baselineCoverage,
+                  currentPct: covParsed.currentPct,
+                  dropPp,
+                  maxDropPp,
+                };
+                if (dropPp > maxDropPp) {
+                  baseResult.exitCode = 8;
+                  baseResult.error = `Coverage (${covParsed.metric}) dropped by ${dropPp} pp (${baselineCoverage}% -> ${covParsed.currentPct}%), exceeding --max-drop-pp=${maxDropPp}`;
+                  covFailed = true;
+                }
               }
             }
           }
 
-          // 7. Optional composite HEAD^{tree} pass stamp on clean repo
           if (!covFailed && !fatalSignalInFlight) {
-            const canMintProofStamp =
-              opts.parser !== "none" &&
-              baseResult.parser !== "none" &&
-              typeof baseResult.parser === "string" &&
-              baseResult.parser.trim().length > 0 &&
-              !opts.retried &&
-              !opts.stochastic &&
-              typeof baseResult.executedTests === "number" &&
-              Number.isInteger(baseResult.executedTests) &&
-              baseResult.executedTests >= Math.max(1, minTests);
-            if (opts["stamp-dir"] && canMintProofStamp) {
-              const stampDir = isAbsolute(opts["stamp-dir"])
-                ? opts["stamp-dir"]
-                : resolve(repoDir, opts["stamp-dir"]);
-              const excludedForClean = [stampDir, logDir];
-              if (typeof opts["state-file"] === "string" && opts["state-file"].trim()) {
-                const sf = resolveStateFilePath(repoDir, opts["state-file"]);
-                excludedForClean.push(sf, `${sf}.lock`);
-              }
-              const dirtyPaths = listDirtyPaths(repoDir, excludedForClean);
-              const treeRes = runGit(repoDir, ["rev-parse", "HEAD^{tree}"]);
-              const headRes = runGit(repoDir, ["rev-parse", "HEAD"]);
-              if (dirtyPaths.length === 0 && treeRes.status === 0 && headRes.status === 0) {
-                const treeHash = treeRes.stdout.trim();
-                const hostFingerprint = computeDefaultHostFingerprint();
-                const gateId =
-                  typeof opts["step-id"] === "string" && opts["step-id"].trim()
-                    ? opts["step-id"].trim()
-                    : "default";
-                const canonicalArgv = resolveCommandArgv(opts.cmd, Boolean(opts.shell));
-                const proofKey = computeProofStampKey({
-                  treeHash,
-                  gateId,
-                  canonicalArgv,
-                  parser: opts.parser,
-                  minTests,
-                  hostFingerprint,
-                });
-                const stampPath = join(stampDir, `${treeHash}-${proofKey.slice(0, 16)}.json`);
-                writeFileAtomic(
-                  stampPath,
-                  `${JSON.stringify(
-                    {
-                      schemaVersion: 2,
-                      proofKey,
-                      treeHash,
-                      headSha: headRes.stdout.trim(),
-                      gateId,
-                      cmd: opts.cmd,
-                      canonicalArgv,
-                      requestedParser: opts.parser,
-                      parser: baseResult.parser,
-                      minTests,
-                      executedTests: baseResult.executedTests,
-                      ok: true,
-                      retried: false,
-                      stochastic: false,
-                      hostFingerprint,
-                      passedAt: new Date().toISOString(),
-                      ttlSeconds: stampTtlSec,
-                    },
-                    null,
-                    2,
-                  )}\n`,
-                );
-                baseResult.stampWritten = stampPath;
-                baseResult.proofKey = proofKey;
-              }
-            }
-
             baseResult.ok = true;
             baseResult.exitCode = 0;
           }
         }
       }
 
-      // 8. Optional atomic locked .gate-state.json persistence (2-Stage Resume)
-      if (!fatalSignalInFlight && (typeof opts["state-file"] === "string" || typeof opts["step-id"] === "string")) {
-        const persisted = await persistGateStepState({
+      // 7. Post-run TOCTOU check, composite pass stamp minting, or failure supersession
+      let postClean = null;
+      let postTreeHash = null;
+      let postHeadSha = null;
+      let postDigestInfo = null;
+      let gitStatusFailed = false;
+      let inFlightTreeDrift = false;
+      if (needsProofOrState && !fatalSignalInFlight) {
+        postClean = inspectGitCleanTree(repoDir, excludedForClean);
+        const postTreeRes = runGit(repoDir, ["rev-parse", "HEAD^{tree}"]);
+        const postHeadRes = runGit(repoDir, ["rev-parse", "HEAD"]);
+        postTreeHash = postTreeRes.status === 0 ? postTreeRes.stdout.trim() : null;
+        postHeadSha = postHeadRes.status === 0 ? postHeadRes.stdout.trim() : null;
+        postDigestInfo = computeWorkingTreeDigest({
           repoDir,
-          opts,
-          logFile,
-          runnerOpt,
-          baseResult,
-          runStartedAt,
+          stepId: gateId,
+          argv: canonicalArgv,
+          hostFingerprint,
+          inputPaths: stepInputs,
+          declaredEnv: declaredEnvMap,
+          excludePaths: digestExcludes,
         });
-        baseResult.stateFile = persisted.stateFile;
-        baseResult.stepInputDigest = persisted.stepInputDigest;
+        gitStatusFailed =
+          preClean?.reason === "git_status_failed" || postClean?.reason === "git_status_failed";
+        inFlightTreeDrift =
+          (preTreeHash !== null && postTreeHash !== preTreeHash) ||
+          (preDigestInfo !== null &&
+            postDigestInfo !== null &&
+            postDigestInfo.digest !== preDigestInfo.digest) ||
+          (preClean?.ok === true &&
+            postClean?.ok === false &&
+            postClean?.reason !== "git_status_failed");
+      }
+
+      const effectiveTreeHash = preTreeHash ?? postTreeHash;
+      const effectiveHeadSha = preHeadSha ?? postHeadSha;
+      const effectiveProofKey =
+        stampDirResolved && effectiveTreeHash
+          ? computeProofStampKey({
+              treeHash: effectiveTreeHash,
+              gateId,
+              canonicalArgv,
+              parser: opts.parser,
+              minTests,
+              hostFingerprint,
+              inputDigest: preDigestInfo?.digest ?? null,
+              declaredEnvDigest,
+              coveragePolicy,
+            })
+          : null;
+      const effectiveStampPath =
+        stampDirResolved && effectiveTreeHash && effectiveProofKey
+          ? join(stampDirResolved, `${effectiveTreeHash}-${effectiveProofKey.slice(0, 16)}.json`)
+          : null;
+
+      if (!fatalSignalInFlight && stampDirResolved) {
+        if (baseResult.ok) {
+          const narrowingBlocked =
+            Boolean(opts["allow-narrowed-env"]) || activeNarrowingEnv.length > 0;
+          const canMintProofStamp =
+            opts.parser !== "none" &&
+            baseResult.parser !== "none" &&
+            typeof baseResult.parser === "string" &&
+            baseResult.parser.trim().length > 0 &&
+            !baseResult.retried &&
+            !opts.stochastic &&
+            !narrowingBlocked &&
+            typeof baseResult.executedTests === "number" &&
+            Number.isInteger(baseResult.executedTests) &&
+            baseResult.executedTests >= Math.max(1, minTests);
+
+          if (narrowingBlocked) {
+            baseResult.stampSkippedReason = "narrowing_env_allowed";
+          } else if (baseResult.retried) {
+            baseResult.stampSkippedReason = "step_retried";
+          } else if (opts.stochastic) {
+            baseResult.stampSkippedReason = "step_stochastic";
+          } else if (gitStatusFailed) {
+            baseResult.stampSkippedReason = "git_status_failed";
+          } else if (inFlightTreeDrift) {
+            baseResult.stampSkippedReason = "in_flight_tree_drift";
+          } else if (!preClean?.ok || !postClean?.ok) {
+            baseResult.stampSkippedReason =
+              preClean?.reason || postClean?.reason || "dirty_working_tree";
+          } else if (
+            canMintProofStamp &&
+            effectiveTreeHash &&
+            effectiveHeadSha &&
+            effectiveProofKey &&
+            effectiveStampPath
+          ) {
+            writeFileAtomic(
+              effectiveStampPath,
+              `${JSON.stringify(
+                {
+                  schemaVersion: 2,
+                  outcome: "pass",
+                  proofKey: effectiveProofKey,
+                  treeHash: effectiveTreeHash,
+                  headSha: effectiveHeadSha,
+                  gateId,
+                  cmd: opts.cmd,
+                  canonicalArgv,
+                  requestedParser: opts.parser,
+                  parser: baseResult.parser,
+                  minTests,
+                  executedTests: baseResult.executedTests,
+                  inputDigest: preDigestInfo?.digest ?? null,
+                  declaredEnvDigest,
+                  coveragePolicy,
+                  ok: true,
+                  retried: false,
+                  stochastic: false,
+                  hostFingerprint,
+                  passedAt: new Date().toISOString(),
+                  ttlSeconds: stampTtlSec,
+                },
+                null,
+                2,
+              )}\n`,
+            );
+            baseResult.stampWritten = effectiveStampPath;
+            baseResult.proofKey = effectiveProofKey;
+          }
+        } else if (effectiveStampPath && effectiveProofKey) {
+          supersedeProofStamp(effectiveStampPath, {
+            proofKey: effectiveProofKey,
+            treeHash: effectiveTreeHash,
+            headSha: effectiveHeadSha,
+            gateId,
+            exitCode: baseResult.exitCode,
+            cmd: opts.cmd,
+            reason: baseResult.error,
+          });
+          baseResult.stampSuperseded = effectiveStampPath;
+        }
+      }
+
+      // 8. Optional atomic locked .gate-state.json persistence (2-Stage Resume)
+      if (!fatalSignalInFlight && stateFileResolved) {
+        const narrowingBlocked =
+          Boolean(opts["allow-narrowed-env"]) || activeNarrowingEnv.length > 0;
+        const withholdStage2Pass =
+          baseResult.ok && (gitStatusFailed || inFlightTreeDrift || narrowingBlocked);
+        if (withholdStage2Pass) {
+          baseResult.stateSkippedReason = gitStatusFailed
+            ? "git_status_failed"
+            : inFlightTreeDrift
+              ? "in_flight_tree_drift"
+              : "narrowing_env_allowed";
+          if (!baseResult.stampSkippedReason) {
+            baseResult.stampSkippedReason = baseResult.stateSkippedReason;
+          }
+        } else {
+          const persisted = await persistGateStepState({
+            repoDir,
+            opts,
+            logFile,
+            runnerOpt,
+            baseResult,
+            runStartedAt,
+            stampTtlSec: explicitStampTtlSec,
+            junitFresh,
+            precomputedDigestInfo: postDigestInfo,
+          });
+          baseResult.stateFile = persisted.stateFile;
+          baseResult.stepInputDigest = persisted.stepInputDigest;
+        }
       }
 
       if (regime !== null) {
         let failedCount = baseResult.ok ? 0 : 1;
         let failedPackages = baseResult.ok ? 0 : 1;
-        if (typeof opts["junit-file"] === "string") {
-          const junitPath = isAbsolute(opts["junit-file"])
-            ? opts["junit-file"]
-            : resolve(repoDir, opts["junit-file"]);
-          if (existsSync(junitPath)) {
-            try {
-              const cases = parseJunitXml(readFileSync(junitPath, "utf8"));
-              const failedCases = cases.filter((tc) => tc.status === "fail" || tc.status === "error");
-              failedCount = failedCases.length;
-              failedPackages = new Set(failedCases.map((tc) => tc.classname || tc.file || "default")).size;
-            } catch {
-              // Keep command-level failure count
-            }
-          }
+        if (parsedJunitCases !== null) {
+          const failedCases = parsedJunitCases.filter(
+            (tc) => tc.status === "fail" || tc.status === "error",
+          );
+          failedCount = failedCases.length;
+          failedPackages = new Set(
+            failedCases.map((tc) => tc.classname || tc.file || "default"),
+          ).size;
         }
         const effectiveExit =
           runRes.commandExitCode === 137 || baseResult.exitCode === 75
@@ -1867,14 +2604,18 @@ async function main() {
               ? 137
               : 75
             : baseResult.exitCode;
-        baseResult.failFast = evaluateFailFast({
-          regime,
-          failedCount,
-          failedPackages,
-          exitCode: effectiveExit,
-          maxFailures,
-          maxFailedPkgs,
-        });
+        baseResult.failFast = {
+          ...evaluateFailFast({
+            regime,
+            failedCount,
+            failedPackages,
+            exitCode: effectiveExit,
+            maxFailures,
+            maxFailedPkgs,
+          }),
+          mode: "post_run_advisory",
+          note: "Post-run advisory evaluation; live mid-run circuit breaking requires native runner fail-fast flags or an external orchestrator",
+        };
       }
     }
   } finally {
@@ -1886,7 +2627,7 @@ async function main() {
     }
   }
 
-  emitAndExit(format, baseResult);
+  return emitAndExit(format, baseResult);
 }
 
 if (isMainModule(import.meta.url, process.argv[1])) {

@@ -26,12 +26,12 @@ Eliminate host-dependent flake sources at harness initialization:
 - **Bound browser concurrency against local backends:** Cap browser workers (typically `workers <= 2` when backed by a single local dev server and database) to prevent SQL lock contention and CPU starvation that trigger cascading timeout flakes.
 - **Lock dependency pre-bundling:** In browser component runners that optimize dependencies on the fly, declare pre-bundled dependencies explicitly and disable surprise mid-suite discovery reloads; guard the list with a fast unit self-test so newly added UI packages do not trigger reload flakes.
 - **Failure-only traces and media:** Keep video, full DOM traces, and verbose logs disabled on passing runs and capture them only on failure so disk I/O and free space stay bounded (`>= 5 GiB` disk floor).
-- **Serialize multi-worktree browser runs:** Launch full browser suites via `node scripts/harness-gate.mjs --heavy-slot` to avoid CPU and RAM thrashing across concurrent agents.
+- **Serialize multi-worktree browser runs:** Launch full browser suites via `node <skill-dir>/scripts/harness-gate.mjs --repo <target-repo> --heavy-slot --cmd "<browser-test-cmd>"` to avoid CPU and RAM thrashing across concurrent agents.
 
 ## 4. Wire-Level Network Interception
 
 - Intercept outbound browser/API requests at the **service-worker or loopback HTTP boundary** rather than monkey-patching internal client modules.
-- Configure strict fail-closed handling for unexpected traffic (`onUnhandledFrame: "error"` in MSW 3, or `onUnhandledRequest: "error"` in MSW 2) so tests cannot silently reach live external hosts.
+- **Fail-closed unexpected traffic (custom `onUnhandledFrame` ledger + `afterEach` assertion):** MSW 3 globally renamed `onUnhandledRequest` to `onUnhandledFrame`, and its built-in `"error"` strategy exempts common static HTTP assets AND delivers HTTP rejections back to application code — so a component `try/catch` that swallows the fetch error still lets the test pass. Configure a **custom `onUnhandledFrame` callback** that records every unexpected frame in a per-test ledger (making any static asset exemptions explicit), rejects the request, and **asserts the ledger is empty in `afterEach`** (matching `stack-typescript`'s `references/testing-and-perf.md` §2; on legacy MSW 2, apply the same custom ledger + `afterEach` assertion via `onUnhandledRequest`). Verify with a seeded control that an application-swallowed unhandled fetch fails the runner.
 - Reset per-test request overrides in an `afterEach` hook (`resetHandlers`) so a failure-injection stub in one test never leaks into subsequent tests.
 
 ## 5. Lightpanda `1.0.7` Optional Fast Smoke Pilot
@@ -44,7 +44,7 @@ Use Lightpanda `1.0.7` strictly as a **measured optional fast smoke pilot** (`*.
   ```bash
   LIGHTPANDA_DISABLE_TELEMETRY=true lightpanda serve --host 127.0.0.1 --port <ephemeral> --load-resources stylesheet
   ```
-  Raw CLI skips CSS unless `--load-resources stylesheet` is passed (note that `--load-resources stylesheet` may still omit non-stylesheet subresources such as auth iframes or workers; verify before opting a flow in). Poll `http://127.0.0.1:<port>/json/version` until ready, attach via `chromium.connectOverCDP(wsEndpoint)` — in `@playwright/test`, wire custom `test.extend` CDP fixtures rather than the default built-in launcher — and delegate `-pgid` process-group teardown to `scripts/harness-gate.mjs` ([adaptive-execution-and-resume.md](adaptive-execution-and-resume.md)).
+  Raw CLI skips CSS unless `--load-resources stylesheet` is passed (note that `--load-resources stylesheet` may still omit non-stylesheet subresources such as auth iframes or workers; verify before opting a flow in). Poll `http://127.0.0.1:<port>/json/version` until ready, attach via `chromium.connectOverCDP(wsEndpoint)` — in `@playwright/test`, wire custom `test.extend` CDP fixtures rather than the default built-in launcher — and delegate `-pgid` process-group teardown to `<skill-dir>/scripts/harness-gate.mjs` ([adaptive-execution-and-resume.md](adaptive-execution-and-resume.md)).
 - **Open `lightpanda-io/browser#3076` & `1.0.7` caveats (verify or keep on Chromium):**
   - **Multi-context isolation & per-context overrides:** Separate `BrowserContext` isolation and per-context `timezoneId`, `locale`, and `userAgent` overrides are not reliable across all flows.
   - **MSW service workers:** Browser-mode Service Worker interception (such as MSW in the browser) is unsupported/unreliable; use `page.route` or loopback HTTP stubs in pilot flows.

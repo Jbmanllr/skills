@@ -22,19 +22,28 @@ When protocol semantics (TLS, redirects, streaming, retries, HTTP/2 resets, webh
 
 For state machines, consensus, queues, outboxes, schedulers, and retry/backoff engines, replace nondeterministic OS calls with **four injected deterministic seams**:
 
-1. **Seeded PRNG seam:** Every random choice (jitter, IDs, task scheduling order, fault triggers) derives from a single explicit 64-bit seed printed at test start so any failure replays deterministically with one command (`--seed <N>`).
+1. **Seeded PRNG seam:** Every random choice (jitter, IDs, task scheduling order, fault triggers) derives from a single explicit 64-bit seed printed at test start so failures replay deterministically on the same build (`--seed <N>`).
 2. **Virtual clock seam:** Drive both monotonic timers and wall-clock timestamps from a deterministic discrete-event scheduler (zero real sleeps; simulate hours of retries, lease expiries, and clock skew in milliseconds).
 3. **Simulated transport seam:** Deliver messages through an in-memory discrete-event queue capable of deterministic delay, reordering, duplication, packet drop, asymmetric partition, and reconnect.
-4. **Simulated storage/fault seam:** Model crash-before-flush, partial writes, torn metadata, `ENOSPC`, and out-of-order durability across restarts.
+4. **Simulated storage/fault seam:** Model crash-before-flush, partial writes, torn metadata, `ENOSPC`, out-of-order durability across restarts, **single-bit corruption / bit flips** (verifying checksum/CRC detection rather than silent corruption), **parent-directory `fsync()` requirements** (un-fsynced creates/renames vanishing after crash), and **Linux `fsync()` `EIO` clean-page divergence** (on Linux, a failed `fsync()` marks dirty pages clean and clears the error on subsequent `fsync()` retries, so naive retry-`fsync()` loops appear green after losing data).
 
-## 4. Probabilistic Fault Envelopes (`BUGGIFY`) and Honest Boundaries
+## 4. Two-Stage `BUGGIFY`, Liveness Phases, Reachability, and Honest Boundaries
 
-- Place named fault-injection points at non-trivial state transitions (lock acquisition, retry boundary, partial batch flush, crash recovery) enabled only under simulation builds with bounded probability per seed.
-- **State the fault envelope explicitly:** Document which fault classes the simulator models (partitions, message duplication, clock skew, crash-recovery) AND which real-world classes remain **outside** simulation (`UNVERIFIED_RUNTIME` — kernel bugs, real hardware saturation, real third-party API drift, live failover hysteresis). Never claim simulation replaces real-environment verification for unmodeled classes.
-- **Pin discovered failing seeds permanently:** Whenever a randomized or simulation run finds a defect, commit the exact minimal seed as a permanent fast regression case (never leave a reproduced failure only in an unseeded fuzz loop).
+- **Two-stage `BUGGIFY` (`p_act * p_fire`, preserving swarm exclusion mass):** Place named fault-injection points at non-trivial state transitions (lock acquisition, retry boundary, partial batch flush, crash recovery) enabled only under simulation builds. Do not run every fault hook at a flat global probability on every seed: per simulation run, activate each named fault site independently with probability `p_act` (leaving a substantial subset of sites completely **excluded** in that run so unrelated faults do not mask subtle multi-step interactions — swarm testing), and when active, fire the fault at runtime with probability `p_fire` (effective per-hit probability `p_act * p_fire`).
+- **Separate chaotic-safety vs. frozen-outside-faults bounded-liveness phases:** Never validate liveness under uniform healing (which masks livelocks and stuck recovery loops) or continuous fault storms (where progress is impossible). Split each simulation into two explicit phases:
+  1. **Chaotic safety phase:** Inject faults continuously under two-stage `BUGGIFY` while asserting safety invariants (conservation, linearizability, no split-brain, durability) across every step.
+  2. **Frozen-outside-faults bounded-liveness phase:** Freeze external fault injection (stop new partitions, drops, and crashes while allowing in-flight timers and protocol retries to execute) and assert that the system converges to healthy progress within a bounded virtual-clock horizon (catching livelocks, lost wakeups, and permanently wedged state machines).
+- **Determinism trace-hash self-test and `sometimes` reachability probes:**
+  - Assert that running the same seed twice produces an **identical execution trace hash** (catching nondeterministic map iteration, real wall-clock reads, unseeded entropy, or thread scheduling leaks).
+  - Pair `always` safety assertions with **`sometimes` reachability probes** across the seed batch confirming that critical rare branches (crash mid-commit, partition heal, leader re-election, `EIO` recovery) actually executed at least once rather than passing vacuously.
+- **State the fault envelope explicitly:** Document which fault classes the simulator models (partitions, message duplication, clock skew, storage crash/corruption) AND which real-world classes remain **outside** simulation (`UNVERIFIED_RUNTIME` — kernel bugs, real hardware saturation, real third-party API drift, live failover hysteresis). Never claim simulation replaces real-environment verification for unmodeled classes.
+- **Permanent regressions require semantic history + build identity + invariant (never seed alone):** A bare `--seed <N>` breaks silently on any PRNG draw-order, scheduler, or refactor change. Whenever simulation uncovers a bug, commit a permanent fast regression preserving all three:
+  1. The **minimized semantic event/fault history** (operations, message deliveries/drops, crashes, clock ticks — independent of PRNG draw sequence),
+  2. The **build/generator identity** (commit/version and originating seed metadata for provenance), and
+  3. The **exact violated invariant** (explicit oracle assertion that fails red before the fix).
 - **Respect attention budgets (`Law T8`):** Keep default PR simulation budgets bounded (`< 30 s` / fixed seed count); run long multi-minute soak or exploration sweeps only when explicitly requested or on scheduled nightly pipelines.
 
 ## 5. Seeded Fault Probe (Verify Before Marking Done)
 
 1. For replay harnesses: perturb one request path or header and verify strict `response_not_recorded` failure (zero fallback to live network).
-2. For DST harnesses: inject one invariant bug (such as skipping an idempotency check or dropping a retry bound), run a bounded seed batch, confirm a failing seed reproduces deterministically twice in a row, and verify the fix turns that exact seed green.
+2. For DST harnesses: confirm the determinism trace-hash self-test passes and `sometimes` probes fire; then inject one invariant bug (such as skipping an idempotency check or dropping a retry bound), run a bounded seed batch, confirm a failing seed reproduces the exact same trace hash twice in a row, minimize its semantic event history, and verify the fix turns that regression green.

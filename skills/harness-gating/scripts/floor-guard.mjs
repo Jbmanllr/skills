@@ -39,6 +39,21 @@ const GIT_ENV_KEYS_TO_STRIP = [
   "GIT_COMMON_DIR",
   "GIT_OBJECT_DIRECTORY",
   "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_DIFF_OPTS",
+  "GIT_PAGER",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_ASKPASS",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
 ];
 
 const EXTENSION_LANGUAGE = new Map([
@@ -67,6 +82,11 @@ function sanitizedEnv() {
   const env = { ...process.env };
   for (const key of GIT_ENV_KEYS_TO_STRIP) {
     delete env[key];
+  }
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_")) {
+      delete env[key];
+    }
   }
   return env;
 }
@@ -108,7 +128,7 @@ function resolveMergeBaseCommit(repoDir, baseRef) {
 }
 
 function runGit(repoDir, args) {
-  return spawnSync("git", args, {
+  return spawnSync("git", ["-c", "core.fsmonitor=false", ...args], {
     cwd: repoDir,
     encoding: "utf8",
     env: sanitizedEnv(),
@@ -2852,6 +2872,8 @@ function runTier2GitDiff(repoDir, baseRef, { workingTree = false } = {}) {
     "-c",
     "diff.mnemonicPrefix=false",
     "diff",
+    "--no-ext-diff",
+    "--no-textconv",
     "-U0",
     "--no-color",
     "--src-prefix=a/",

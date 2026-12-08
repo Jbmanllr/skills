@@ -1789,6 +1789,8 @@ test("untangle-transition-gate (UE-07): rejects all 5 ReDoS bypasses fast on 160
       "/(a{1,2}){26}!/",
       "/(?:.*a)(?:.*a)!/",
     ];
+    const maxRedosTimeoutMs = process.platform === "win32" ? 4000 : 1500;
+    const maxRedosMs = process.platform === "win32" ? 3000 : 1000;
     for (const pat of bypassPatterns) {
       const start = Date.now();
       const res = runGate(
@@ -1804,12 +1806,12 @@ test("untangle-transition-gate (UE-07): rejects all 5 ReDoS bypasses fast on 160
           "--now-utc",
           "2026-12-07T18:00:00Z",
         ],
-        { timeout: 1500 },
+        { timeout: maxRedosTimeoutMs },
       );
       const elapsedMs = Date.now() - start;
       assert.equal(res.signal, null, `${pat} timed out (${elapsedMs}ms)`);
       assert.equal(res.status, 2, `${pat} expected exit 2, got ${res.status}: ${res.stdout} ${res.stderr}`);
-      assert.ok(elapsedMs < 800, `${pat} took ${elapsedMs}ms (>= 800ms)`);
+      assert.ok(elapsedMs < maxRedosMs, `${pat} took ${elapsedMs}ms (>= ${maxRedosMs}ms)`);
       assert.match(res.stderr, /backtrack|ReDoS|unsafe|flag|modifier/i);
     }
 

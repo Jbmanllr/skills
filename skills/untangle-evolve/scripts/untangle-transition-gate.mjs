@@ -61,6 +61,17 @@ const GIT_ENV_LEAKS = [
   "GIT_CONFIG",
   "GIT_CONFIG_PARAMETERS",
   "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_DIFF_OPTS",
+  "GIT_PAGER",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_ASKPASS",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
 ];
 const VALID_RELEASE_STATUSES = new Set(["pre-release", "released"]);
 const VALID_STAGES = new Set([
@@ -2721,7 +2732,7 @@ function cleanEnv() {
 }
 
 function runGit(repoDir, args, { allowFail = false } = {}) {
-  const fullArgs = ["-c", "core.quotepath=false", ...args];
+  const fullArgs = ["-c", "core.quotepath=false", "-c", "core.fsmonitor=false", ...args];
   try {
     return {
       ok: true,
@@ -2747,7 +2758,7 @@ function runGit(repoDir, args, { allowFail = false } = {}) {
 }
 
 function runGitBuffer(repoDir, args, { input } = {}) {
-  const fullArgs = ["-c", "core.quotepath=false", ...args];
+  const fullArgs = ["-c", "core.quotepath=false", "-c", "core.fsmonitor=false", ...args];
   try {
     return execFileSync("git", fullArgs, {
       cwd: repoDir,

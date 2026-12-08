@@ -65,6 +65,9 @@ jobs:
       - name: Check docs/RULES.md and README.md public-table sync
         run: npm run docs:check
 
+      - name: Run dogfooding scanners (seam-scan and weak-assert-scan)
+        run: npm run check:dogfood
+
       - name: Verify npm package tarball contents
         run: npm pack --dry-run
 

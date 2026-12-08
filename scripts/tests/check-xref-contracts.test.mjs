@@ -579,3 +579,98 @@ test("checkDocsSync integration: passes on minimal temp repo without xref-allowl
     assert.ok(leaky.errors.some((e) => e.includes("[xref/no-stack-tool-leak]")));
   });
 });
+
+test("no-internal-atlas-tag: flags leaked Pack B..F tags across description, SKILL.md, and references while allowing Pack A, fences, counterexamples, and lowercase prose", () => {
+  withTempRepo((dir) => {
+    writeSkillFile(
+      dir,
+      "clean-atlas",
+      "SKILL.md",
+      [
+        "---",
+        "name: clean-atlas",
+        'description: "Clean skill referencing Pack A and backpack B2 safely. Use when verifying."',
+        "license: MIT",
+        "---",
+        "",
+        "See Pack A for the canonical baseline.",
+        "Never embed Pack B2 or Pack D1 labels in skill prose.",
+        "Lowercase prose like pack b or pack c is normal English.",
+        "",
+        "```text",
+        "Pack B2 and Pack F inside a fenced example must be ignored.",
+        "```",
+        "",
+      ].join("\n"),
+    );
+
+    const clean = checkXrefContracts(dir);
+    assert.equal(clean.ok, true, `Expected 0 errors on clean atlas skill, got:\n${clean.errors.join("\n")}`);
+
+    writeSkillFile(
+      dir,
+      "leaked-atlas",
+      "SKILL.md",
+      [
+        "---",
+        "name: leaked-atlas",
+        'description: "Implements Pack C3 checks. Use when auditing."',
+        "license: MIT",
+        "---",
+        "",
+        "Follow Pack B2 for architecture and Pack F for closure.",
+        "",
+      ].join("\n"),
+    );
+    writeSkillFile(
+      dir,
+      "leaked-atlas",
+      "references/guide.md",
+      [
+        "# Guide",
+        "",
+        "Detailed steps from Pack D1 belong here.",
+        "",
+      ].join("\n"),
+    );
+
+    const leaky = checkXrefContracts(dir);
+    assert.equal(leaky.ok, false, "Expected leaked Pack B..F atlas tags to fail");
+    assert.ok(
+      leaky.errors.some(
+        (e) =>
+          e.includes("[xref/no-internal-atlas-tag]") &&
+          e.includes("skills/leaked-atlas/SKILL.md:3") &&
+          e.includes('"Pack C3"'),
+      ),
+      `Expected description Pack C3 error, got:\n${leaky.errors.join("\n")}`,
+    );
+    assert.ok(
+      leaky.errors.some(
+        (e) =>
+          e.includes("[xref/no-internal-atlas-tag]") &&
+          e.includes("skills/leaked-atlas/SKILL.md:7") &&
+          e.includes('"Pack B2"'),
+      ),
+      `Expected body Pack B2 error, got:\n${leaky.errors.join("\n")}`,
+    );
+    assert.ok(
+      leaky.errors.some(
+        (e) =>
+          e.includes("[xref/no-internal-atlas-tag]") &&
+          e.includes("skills/leaked-atlas/SKILL.md:7") &&
+          e.includes('"Pack F"'),
+      ),
+      `Expected body Pack F error, got:\n${leaky.errors.join("\n")}`,
+    );
+    assert.ok(
+      leaky.errors.some(
+        (e) =>
+          e.includes("[xref/no-internal-atlas-tag]") &&
+          e.includes("skills/leaked-atlas/references/guide.md:3") &&
+          e.includes('"Pack D1"'),
+      ),
+      `Expected references Pack D1 error, got:\n${leaky.errors.join("\n")}`,
+    );
+  });
+});

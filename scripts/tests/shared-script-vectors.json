@@ -1,0 +1,61 @@
+{
+  "schema_version": "1.0",
+  "description": "Shared adversarial parity vectors for bundled skill scripts: (1) AGENTS.md release_status parsing across 4 policy-aware scripts, and (2) poisoned GIT_* / GIT_CONFIG_* / GIT_EXTERNAL_DIFF environment scrubbing across all 7 git-calling scripts.",
+  "release_status_vectors": [
+    {
+      "id": "explicit_prerelease",
+      "agents_md": "# Fixture Repo\n\n## Release status\n\n`pre-release` — No external installed base.\n",
+      "expected_status": "pre-release",
+      "expected_contradictory": false,
+      "expected_defaulted": false
+    },
+    {
+      "id": "explicit_released",
+      "agents_md": "# Fixture Repo\n\n## Release status\n\n`released` — Preserve public contracts.\n",
+      "expected_status": "released",
+      "expected_contradictory": false,
+      "expected_defaulted": false
+    },
+    {
+      "id": "unstated_default_released",
+      "agents_md": "# Fixture Repo\n\nThis repository intentionally omits any release-status declaration.\n",
+      "expected_status": "released",
+      "expected_contradictory": false,
+      "expected_defaulted": true
+    },
+    {
+      "id": "fenced_code_ignored",
+      "agents_md": "# Fixture Repo\n\nExample snippet:\n\n```markdown\n## Release status\n\npre-release\n```\n",
+      "expected_status": "released",
+      "expected_contradictory": false,
+      "expected_defaulted": true
+    },
+    {
+      "id": "inline_backtick_under_heading_ignored",
+      "agents_md": "# Fixture Repo\n\n## Release status\n\nAlways document `Release status: pre-release` before general availability.\n",
+      "expected_status": "released",
+      "expected_contradictory": false,
+      "expected_defaulted": true
+    },
+    {
+      "id": "contradictory_declarations",
+      "agents_md": "# Fixture Repo\n\n## Release status\n\n`pre-release` — Internal draft.\n\nPolicy note: Release status: released\n",
+      "expected_status": null,
+      "expected_contradictory": true,
+      "expected_defaulted": false
+    }
+  ],
+  "poisoned_git_env_keys": [
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_CONFIG_COUNT",
+    "GIT_CONFIG_KEY_0",
+    "GIT_CONFIG_VALUE_0",
+    "GIT_CONFIG_KEY_1",
+    "GIT_CONFIG_VALUE_1",
+    "GIT_CONFIG_PARAMETERS",
+    "GIT_CONFIG_GLOBAL",
+    "GIT_EXTERNAL_DIFF"
+  ]
+}

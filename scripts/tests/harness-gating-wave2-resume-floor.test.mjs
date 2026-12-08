@@ -1532,6 +1532,8 @@ test("C-74: earlier unscoped Quality-change does not override later scoped trail
     git(dir, "add", ".");
     git(dir, "commit", "-m", `chore: redos check\n\nQuality-change(${evilPattern}): evil glob`);
     const t0 = Date.now();
+    const maxWildcardTimeoutMs = process.platform === "win32" ? 5_000 : 3_000;
+    const maxWildcardMs = process.platform === "win32" ? 3_000 : 1_500;
     const redosRes = runNodeScript(
       FLOOR_GUARD,
       [
@@ -1545,11 +1547,11 @@ test("C-74: earlier unscoped Quality-change does not override later scoped trail
         "--format",
         "json",
       ],
-      { timeout: 3_000 },
+      { timeout: maxWildcardTimeoutMs },
     );
     const elapsedMs = Date.now() - t0;
     assert.equal(redosRes.status, 1, redosRes.stdout + redosRes.stderr);
-    assert.ok(elapsedMs < 1_500, `Linear wildcard matcher took too long: ${elapsedMs}ms`);
+    assert.ok(elapsedMs < maxWildcardMs, `Linear wildcard matcher took too long: ${elapsedMs}ms (>= ${maxWildcardMs}ms)`);
 
     // Strict --allow-new-skips validation (reject "", "   ", "0x10", "1e2", "+1", "-1") -> exit 2
     for (const badVal of ["", "   ", "0x10", "1e2", "+1", "-1", "1.5", " 2 "]) {

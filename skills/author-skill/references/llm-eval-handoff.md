@@ -1,6 +1,6 @@
 # Behavioral Evaluation Handoff (`Jbmanllr/llm-eval`)
 
-Use this reference when a user requests formal behavioral evaluation, multi-arm *Skill Lift* measurement, or offline `--network=none` Docker Gate 1 security scanning (plus planned `v0.2` Gate 3 dynamic sandboxing) for a skill authored in a skills repository.
+Use this reference when a user requests formal behavioral evaluation, multi-arm *Skill Lift* measurement, offline `--network=none` Docker Gate 1 security scanning, or Gate 3 (`isolated_sink`) dynamic sandboxing for a skill authored in a skills repository.
 
 ## 0. Four-Rung Evaluation Escalation Ladder
 
@@ -9,12 +9,12 @@ Match evaluation weight to risk — small-`n` suites (`< 30` tasks) cannot stati
 - **Rung 0 — Static Gate 0 (`skill-doctor`, `< 1 s`, `0 USD`):** Deterministic spec, portability, structure, catalog, script, and Gate 0 security checks on every edit.
 - **Rung 1 — Daily Spot-Check & Forward-Test (4-gesture workflow):** 3–5 realistic prompts (including a near-miss negative prompt), transcript verification that `SKILL.md` actually loaded and the end-to-end outcome passed, plus clean-room fresh-context forward-testing (and `k >= 5` micro-tests for contested wording).
 - **Rung 2 — Interim Behavioral Runners (external, lightweight CI):** Fast cross-harness routing and regression checks via `promptfoo` (native `skill-used` / `not-skill-used`), `alibaba/skill-up` (Docker + multi-engine), or `microsoft/waza` (Copilot SDK / Harbor graders).
-- **Rung 3 — Confirmatory Evaluation (`Jbmanllr/llm-eval`, private `pre-release`):** Multi-arm `Absent` / `Available` / `Forced` (or `v1 vs v2`) campaigns, paired statistical inference, sealed holdouts, digest verification, and offline Docker Gate 1 security scanning.
+- **Rung 3 — Confirmatory Evaluation (`Jbmanllr/llm-eval`, private `pre-release`):** Multi-arm `Absent` / `Available` / `Forced` (or `v1 vs v2`) campaigns, paired statistical inference, sealed holdouts, digest verification, and offline Docker Gate 1 + Gate 3 (`isolated_sink`) security scanning.
 
 ## 1. Strict Repository Boundary
 
 - **Skills repository (authoring & Gate 0):** Owns `SKILL.md`, bundled `references/` / `scripts/` / `assets/`, and deterministic static linting (`skill-doctor`). Never add an LLM evaluation harness, provider SDK, or statistical runner to a skills repository.
-- **Evaluation repository (`Jbmanllr/llm-eval`):** Owns behavioral multi-arm experiments (`Absent` / `Available` / `Forced` and `v1 vs v2`), paired statistical inference, sealed holdouts, digest verification, offline `--network=none` Docker Gate 1 scanners, and the planned `v0.2` Gate 3 (`isolated_sink`) dynamic sandbox.
+- **Evaluation repository (`Jbmanllr/llm-eval`):** Owns behavioral multi-arm experiments (`Absent` / `Available` / `Forced` and `v1 vs v2`), paired statistical inference, sealed holdouts, digest verification, offline `--network=none` Docker Gate 1 scanners, and the Gate 3 (`isolated_sink`) dynamic sandbox.
 - **Bundle cleanliness rule:** Never place evaluation manifests, test suites, grading scripts, or sealed holdout data inside `skills/<skill-name>/`. Unlike `claude plugin eval` (`v2.1.269+`), which stores evaluation cases inside the plugin bundle, harness-agnostic skills keep evaluation suites strictly external and pass the skill directory path mapped to its canonical `skill_tree_sha256` content digest to `llm-eval` as a **read-only input** (recording `git rev-parse HEAD` separately for source provenance).
 
 ## 2. Pre-Flight Checklist (Before Leaving the Skills Repo)
@@ -28,7 +28,7 @@ Match evaluation weight to risk — small-`n` suites (`< 30` tasks) cannot stati
 
 ## 3. Verify `llm-eval` Availability
 
-The `v0.1` CLI is implemented in `Jbmanllr/llm-eval` (`main`, merged via PR `#44`). Check whether `llm-eval` is available on `PATH` or runnable from a sibling `llm-eval` checkout:
+The `llm-eval` CLI (including Gate 0, Gate 1, and Gate 3 `isolated_sink` scanning) is implemented on `Jbmanllr/llm-eval` `main`. Check whether `llm-eval` is available on `PATH` or runnable from a sibling `llm-eval` checkout:
 
 ```bash
 command -v llm-eval \
@@ -49,11 +49,11 @@ export LLM_EVAL_STORE=/tmp/skills-eval-store
 
 Run these commands in order from the external evaluation workspace against the read-only skill paths and an experiment manifest `<manifest.toml>`:
 
-1. **Offline Security Gate 0 + Docker Gate 1 (`--network=none`) with persisted attestation:**
+1. **Offline Security Gate 0 + Docker Gate 1 (`--network=none`, plus optional Gate 3 `isolated_sink`) with persisted attestation:**
    ```bash
    llm-eval security <target-and-distractor-dirs> --gate 0,1 --record-attestation --format json
    ```
-   *(Prints each bundle's full 64-hex `skill_tree_sha256` content digest without table truncation — use `--format markdown` for a readable full-digest summary — and persists raw, non-waived attestations into the shared store. In `v0.1`, `--gate` accepts `0`, `1`, or `0,1` only — Gate 3 `isolated_sink` is planned for `v0.2`. Gate 1 ships a bundled 4-record OSV seed unless the Gate 1 image is built with an external digest-pinned snapshot via `OSV_SNAPSHOT_URL` + `OSV_SNAPSHOT_SHA256`.)*
+   *(Prints each bundle's full 64-hex `skill_tree_sha256` content digest without table truncation — use `--format markdown` for a readable full-digest summary — and persists raw, non-waived attestations into the shared store. `--gate` accepts `0`, `1`, `3`, `0,1`, or `0,1,3` — pass `--gate 0,1,3` to include the Gate 3 `isolated_sink` dynamic sandbox. Gate 1 ships a bundled 4-record OSV seed unless the Gate 1 image is built with an external digest-pinned snapshot via `OSV_SNAPSHOT_URL` + `OSV_SNAPSHOT_SHA256`.)*
 2. **Compile & verify immutable lockfile (0 USD, zero network):**
    ```bash
    llm-eval lock <manifest.toml> -o manifest.lock.json

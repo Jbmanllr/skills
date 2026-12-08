@@ -13,7 +13,7 @@ Write all repository files (code, skills, ADRs, glossary, documentation, comment
 ## Hard boundaries
 
 - **Harness- and agent-agnostic by contract (enforced as blocking errors in `--mode repo`):** every skill under `skills/` must work on any `agentskills.io`-compatible agent without vendor lock-in (full contract in `CONTRIBUTING.md`):
-  - Keep `SKILL.md` frontmatter strictly to the **Open 5-Key Core** (`name`, `description`, `license`, `compatibility`, flat string `metadata` with quoted `metadata.internal: "true"` for WIP/internal skills) — no `allowed-tools` or vendor keys.
+  - Keep `SKILL.md` frontmatter strictly to the **Open 5-Key Core** (`name`, `description`, `license`, `compatibility`, flat string `metadata` with `metadata.suite` and quoted `metadata.internal: "true"` for WIP/internal skills) — no `allowed-tools` or vendor keys.
   - Write `SKILL.md` and `references/` in **capability-neutral verbs** (*read the file*, *ask the user in plain text*, *run the command*, *load the `<name>` skill if installed*) — no harness tool names, body DSL, vendor config paths, or model slugs.
   - When a skill uses subagents, require a **fresh context window** and define a **sequential single-agent fallback**.
   - Ship pure `agentskills.io` skills only: no plugin manifests (`plugin.json`, `.*-plugin/`, `gemini-extension.json`) or `agents/openai.yaml` sidecars.
@@ -27,7 +27,7 @@ Write all repository files (code, skills, ADRs, glossary, documentation, comment
 
 ## Verification commands
 
-In a fresh git worktree or clone without `node_modules/`, run `npm ci --prefer-offline --ignore-scripts --no-audit --no-fund` (~0.5 s from local cache) once before running `skill-doctor`, `docs:check`, `check:dogfood`, `typecheck`, `build`, or `npm test`.
+Target Node 22 (pinned in `.nvmrc`; `>= 22.20.0`). In a fresh git worktree or clone without `node_modules/`, run `npm ci --prefer-offline --ignore-scripts --no-audit --no-fund` (~0.5 s from local cache) once before running `skill-doctor`, `docs:check`, `check:dogfood`, `typecheck`, `build`, or `npm test`.
 
 - Fast inner-loop (~2 s): `npm run check:fast` (full `skill-doctor` lint, `docs/RULES.md` + `README.md` + cross-skill xref contracts, dogfood static scanners, and strict TS typecheck).
 - Pre-commit / pre-PR gate: `npm run doctor:changed && npm run typecheck && npm run build && npm test && npm run docs:check && npm run check:dogfood` (use `npm run validate` for full repo lint).

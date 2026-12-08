@@ -4,7 +4,7 @@
 
 Strictly harness- and agent-agnostic [Agent Skills](https://agentskills.io) compatible with [skills.sh](https://skills.sh), Antigravity, Claude Code, Codex, Cursor/Grok Build, GitHub Copilot, Gemini CLI, OpenCode, Zed, and other Agent Skills-compatible tools — paired with **`@jbmanllr/skill-doctor`**, a standalone deterministic zero-LLM linter, scaffolder, and catalog health auditor.
 
-> **Status:** `pre-release` — Behavioral multi-arm evaluation (`Absent` / `Available` / `Forced`), statistical inference, sealed holdouts, and offline Docker Gate 1 (`--network=none`) and planned v0.2 Gate 3 scanning live exclusively in sibling repository `Jbmanllr/llm-eval` *(private, `pre-release`)*.
+> **Status:** `pre-release` — Behavioral multi-arm evaluation (`Absent` / `Available` / `Forced`), statistical inference, sealed holdouts, and offline Docker Gate 1 (`--network=none`) and Gate 3 (`isolated_sink`) dynamic scanning live exclusively in sibling repository `Jbmanllr/llm-eval` *(private, `pre-release`)*.
 
 ## Install Skills
 
@@ -67,14 +67,19 @@ npm run doctor:catalog
 # Scaffold a new flat depth-1 Open 5-Key skill
 npm run new-skill -- <skill-name> --internal --references
 
-# Typecheck, build, cross-platform tests, and docs/README sync check
-npm run typecheck && npm run build && npm test && npm run docs:check
+# Fast inner-loop (~2 s): full skill-doctor lint, rules/README/xref contract checks, dogfood static scanners, and strict typecheck
+npm run check:fast
+
+# Full validation: typecheck, build, cross-platform tests, rules/README/xref contract checks, and dogfood static scanners
+npm run typecheck && npm run build && npm test && npm run docs:check && npm run check:dogfood
 ```
 
 ## Repository Layout
 
 ```text
+├── .nvmrc                      # Pinned Node.js major version (22)
 ├── AGENTS.md                   # Canonical agent contract (CLAUDE.md includes @AGENTS.md)
+├── CODING_STANDARDS.md         # Non-mechanical code, script & test review standards
 ├── CONTRIBUTING.md             # 4-gesture authoring workflow, cross-harness limits & skills.sh indexing
 ├── GLOSSARY.md                 # Shared domain vocabulary aligned with ../llm-eval
 ├── SECURITY.md                 # Gate 0 security scope & vulnerability reporting
@@ -86,9 +91,12 @@ npm run typecheck && npm run build && npm test && npm run docs:check
 │   ├── research/               # Primary-source research archive (entry point: docs/research/README.md)
 │   ├── HOW-TO-WRITE-A-RULE.md  # Rule contract & false-positive discipline
 │   └── RULES.md                # Auto-generated 30-rule catalog (verified in CI)
-├── scripts/                    # build.mjs, run-tests.mjs, validate-skills.mjs, new-skill.ts, sync-rules-doc.ts
+├── scripts/                    # build.mjs, run-tests.mjs, validate-skills.mjs, new-skill.ts, sync-rules-doc.ts,
+│   │                           # check-dogfood.mjs, check-xref-contracts.ts, xref-allowlist.json
+│   └── tests/                  # Cross-OS public-seam tests for bundled skill scripts and repo tooling
 ├── tools/skill-doctor/         # Deterministic Node 22 TypeScript linter, in-memory monotonic fixer, reporters & tests
-└── skills/
+└── skills/                     # 2 public skills below + 16 internal (metadata.internal: "true") WIP skills across
+    │                           # software-engineering, software-testing, and stack-packs
     ├── author-skill/           # Public skill: harness-agnostic authoring workflow + llm-eval handoff guide
     └── skill-audit/            # Public skill: skill-doctor audit & local triage playbook
 ```

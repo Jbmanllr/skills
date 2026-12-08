@@ -223,6 +223,22 @@ function isStrictlyInside(parentPath, childPath) {
   return rel !== "" && !rel.startsWith("..") && !isAbsolute(rel);
 }
 
+function canonicalRealpath(targetPath) {
+  let resolved =
+    typeof realpathSync.native === "function" ? realpathSync.native(targetPath) : realpathSync(targetPath);
+  if (process.platform === "win32") {
+    resolved = resolved.replace(/^\\\\\?\\/, "");
+    if (/^[A-Z]:/.test(resolved)) {
+      resolved = resolved[0].toLowerCase() + resolved.slice(1);
+    }
+  }
+  return resolved;
+}
+
+function sameCanonicalPath(a, b) {
+  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+}
+
 function canonicalizeMaybeMissing(targetPath) {
   const abs = resolve(targetPath);
   const tail = [];
@@ -233,7 +249,7 @@ function canonicalizeMaybeMissing(targetPath) {
     tail.unshift(basename(cur));
     cur = parent;
   }
-  return join(realpathSync(cur), ...tail);
+  return join(canonicalRealpath(cur), ...tail);
 }
 
 function matchRgiFlagAt(text, idx) {
@@ -777,12 +793,12 @@ function validateDisposableCloneTarget(purgeTarget, repoReal, headSha) {
     return `ERROR: --purge-clone-hooks target must be a real non-symlink directory: ${purgeTarget}`;
   }
 
-  const purgeReal = realpathSync(purgeTarget);
+  const purgeReal = canonicalRealpath(purgeTarget);
   if (isSameOrContains(purgeReal, repoReal) || isSameOrContains(repoReal, purgeReal)) {
     return `ERROR: Refusing to purge hooks inside or containing primary repository (${purgeReal} vs ${repoReal}).`;
   }
 
-  const tmpReal = realpathSync(tmpdir());
+  const tmpReal = canonicalRealpath(tmpdir());
   if (!isStrictlyInside(tmpReal, purgeReal)) {
     return `ERROR: Refusing to purge hooks outside OS temp root (${purgeReal} not strictly inside ${tmpReal}).`;
   }
@@ -814,8 +830,8 @@ function validateDisposableCloneTarget(purgeTarget, repoReal, headSha) {
   if (!topRes.ok || !topRes.stdout.trim()) {
     return `ERROR: Refusing to purge non-git directory (${purgeReal}); target must be a disposable git clone.`;
   }
-  const cloneTopReal = realpathSync(topRes.stdout.trim());
-  if (cloneTopReal !== purgeReal) {
+  const cloneTopReal = canonicalRealpath(topRes.stdout.trim());
+  if (!sameCanonicalPath(cloneTopReal, purgeReal)) {
     return `ERROR: Refusing to purge subdirectory of a git repo (${purgeReal} !== ${cloneTopReal}).`;
   }
 
@@ -828,7 +844,7 @@ function validateDisposableCloneTarget(purgeTarget, repoReal, headSha) {
 }
 
 function purgeDisposableClone(cloneDir) {
-  const cloneReal = realpathSync(cloneDir);
+  const cloneReal = canonicalRealpath(cloneDir);
   const removed = [];
   for (const dirName of HARNESS_CONFIG_DIRS) {
     const target = join(cloneReal, dirName);
@@ -841,7 +857,7 @@ function purgeDisposableClone(cloneDir) {
     if (st.isSymbolicLink()) {
       rmSync(target, { force: true });
       removed.push(dirName);
-    } else if (realpathSync(dirname(target)) === cloneReal) {
+    } else if (sameCanonicalPath(canonicalRealpath(dirname(target)), cloneReal)) {
       rmSync(target, { recursive: true, force: true });
       removed.push(dirName);
     }
@@ -853,7 +869,7 @@ function purgeDisposableClone(cloneDir) {
     } catch {
       continue;
     }
-    if (realpathSync(dirname(target)) === cloneReal) {
+    if (sameCanonicalPath(canonicalRealpath(dirname(target)), cloneReal)) {
       rmSync(target, { force: true });
       removed.push(fileName);
     }
@@ -909,7 +925,7 @@ function main() {
     process.exit(2);
   }
 
-  const repoReal = realpathSync(repoDir);
+  const repoReal = canonicalRealpath(repoDir);
   const purgeTarget = opts["purge-clone-hooks"] ? resolve(opts["purge-clone-hooks"]) : null;
   if (purgeTarget !== null && !opts["confirm-disposable-clone"]) {
     process.stderr.write(

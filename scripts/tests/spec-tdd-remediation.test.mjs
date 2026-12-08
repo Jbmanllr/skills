@@ -105,14 +105,14 @@ test("Python multiline def signatures extract body after header and report accur
   });
 });
 
-test("Python contiguous leading decorators exempt @pytest.mark.skip and inspect @settings for Hypothesis PBT", () => {
+test("Python contiguous leading decorators exempt @pytest.mark.skip and require Hypothesis event()/target() rather than max_examples alone", () => {
   withTempDir("weak-assert-py-decorators-", (dir) => {
     const pyFile = writeFixture(
       dir,
       "tests/test_decorators.py",
       [
         "import pytest",
-        "from hypothesis import HealthCheck, assume, given, settings, strategies as st",
+        "from hypothesis import HealthCheck, assume, event, given, settings, strategies as st",
         "",
         "@pytest.mark.skip(reason='pending contract')",
         "def test_skipped_no_assert():",
@@ -128,7 +128,7 @@ test("Python contiguous leading decorators exempt @pytest.mark.skip and inspect 
         "@settings(",
         "    max_examples=200,",
         ")",
-        "def test_hypothesis_with_settings_cap(n):",
+        "def test_hypothesis_with_max_examples_only_still_advisory(n):",
         "    assume(n > 0)",
         "    assert n >= 1",
         "",
@@ -136,7 +136,15 @@ test("Python contiguous leading decorators exempt @pytest.mark.skip and inspect 
         "@settings(suppress_health_check=[HealthCheck.filter_too_much])",
         "def test_hypothesis_suppressed_healthcheck_still_advisory(n):",
         "    assume(n > 100)",
+        '    event("gt100")',
         "    assert n > 0",
+        "",
+        "@given(st.integers())",
+        "@settings(max_examples=200)",
+        "def test_hypothesis_measured_with_event_clean(n):",
+        "    assume(n > 0)",
+        '    event("positive")',
+        "    assert n >= 1",
         "",
       ].join("\n"),
     );
@@ -144,9 +152,13 @@ test("Python contiguous leading decorators exempt @pytest.mark.skip and inspect 
     const res = runWeakAssert(["--files", pyFile, "--format", "json"]);
     assert.equal(res.status, 0, `expected exit 0 (advisory only), got: ${res.stdout}`);
     assert.equal(res.payload.summary.blockingCount, 0);
-    assert.equal(res.payload.findings.length, 1, `expected 1 advisory finding, got: ${res.stdout}`);
-    assert.equal(res.payload.findings[0].rule, "unmeasured-pbt-precondition");
-    assert.equal(res.payload.findings[0].line, 25);
+    assert.deepEqual(
+      res.payload.findings.map((f) => ({ rule: f.rule, line: f.line })),
+      [
+        { rule: "unmeasured-pbt-precondition", line: 19 },
+        { rule: "unmeasured-pbt-precondition", line: 25 },
+      ],
+    );
   });
 });
 

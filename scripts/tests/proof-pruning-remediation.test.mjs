@@ -800,7 +800,7 @@ test("seam-scan: --src-dirs skips nested test dirs, deduplicates overlapping dir
       "--src-dirs",
       "src,src/api",
       "--test-globs",
-      "src/**/*.test.ts",
+      "src/**/*.test.ts,src/__tests__/*.ts",
       "--format",
       "json",
     ]);

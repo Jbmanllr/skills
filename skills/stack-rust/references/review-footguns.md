@@ -19,10 +19,10 @@ Use this reference during code review (`evidence-review`) after applicable `V0` 
 ### 1.4 Non-Cancel-Safe Futures Dropped in `tokio::select!`
 - **Defect:** Polling non-cancel-safe operations created *inside* a `loop { tokio::select! { ... } }` branch: e.g., `AsyncReadExt::read_exact` / `AsyncWriteExt::write_all` corrupting framed streams, `futures_util::sink::SinkExt::send` on `Framed` (cancellation during `poll_ready` drops the owned unsent item, while cancellation during `poll_flush` leaves an already-encoded item in `Framed`'s buffer and potentially half-flushed!), or losing FIFO fairness when cancelling `tokio::sync::Mutex::lock`, `Semaphore::acquire`, or `Notify::notified`.
 - **Proof check:** Name the exact cancelled future, concrete lost/corrupted state or fairness hazard, and competing branch.
-- **Fix:** Use cancel-safe primitives (`recv`, `mpsc::Sender::reserve().await`, `readable`, `read_buf`) or pin stateful futures outside the loop via `tokio::pin!`.
+- **Fix:** Use cancel-safe primitives (`recv`, `readable`, `read_buf`; note `mpsc::Sender::reserve().await` preserves the unsent value but drops FIFO queue position on cancellation) or pin stateful futures outside the loop via `std::pin::pin!` / `tokio::pin!`.
 
 ### 1.5 Unbounded Channels, Detached `JoinHandle`s, Missing Deadlines & DB Client Misconfig
-- **Defect:** `mpsc::unbounded_channel()` on untrusted ingress; detached `tokio::spawn` or dropped `JoinHandle` (dropping *any* Tokio `JoinHandle` — including via `tokio::time::timeout(d, handle)` — detaches the task!) without `.abort()`, `AbortOnDropHandle`, `JoinSet` drain-to-`None`, or `TaskTracker::close()` before `wait()`; outbound calls with no applicable deadline (neither local nor inherited client/pool deadline); or `sqlx`/`diesel` clients omitting `PgSslMode::VerifyFull`, `max_connections` caps, `acquire_timeout`/`statement_timeout`, or PgBouncer `statement_cache_capacity(0)`.
+- **Defect:** `mpsc::unbounded_channel()` on untrusted ingress; detached `tokio::spawn` or dropped `JoinHandle` (dropping *any* Tokio `JoinHandle` — including via `tokio::time::timeout(d, handle)` — detaches the task!) without `.abort()`, `AbortOnDropHandle`, `JoinSet` drain-to-`None`, or `TaskTracker::close()` before `wait()`; outbound calls with no applicable deadline (neither local nor inherited client/pool deadline); or `sqlx`/`diesel` clients omitting verified TLS (`sqlx` `PgSslMode::VerifyFull` / `diesel` `libpq` `sslmode=verify-full`), pool caps, acquire/`statement_timeout` (`SET LOCAL`/`ALTER ROLE` behind PgBouncer), or PgBouncer prepared-statement compatibility (`statement_cache_capacity(0)` + `.persistent(false)` on `sqlx 0.8.x`, unless PgBouncer `>= 1.21` `max_prepared_statements > 0` is verified).
 - **Proof check:** Trace actual ingress bounds, configured client/pool deadlines, and shutdown completion before filing.
 
 ### 1.6 Silent Integer Truncation & Overflow Policy Violations
@@ -37,7 +37,7 @@ Use this reference during code review (`evidence-review`) after applicable `V0` 
 - **Fix:** Document drop-order fields, keep `Drop` panic-free, audit invariants before poison recovery, expose fallible `close()`/`flush()`, and require `sync_all()` (+ parent dir sync on atomic rename) when crash durability is promised.
 
 ### 1.9 Lock-Order Inversion & Non-Reentrant `RwLock` Deadlocks
-- **Defect:** Acquiring locks `(A, B)` vs `(B, A)` across paths; (a) acquiring a write lock while holding a read guard on **any** non-reentrant `RwLock` (always deadlocks); OR (b) recursive **read→(concurrent queued writer)→read** on the same thread/task on a write-preferring `RwLock` (`parking_lot::RwLock`, `tokio::sync::RwLock`).
+- **Defect:** Acquiring locks `(A, B)` vs `(B, A)` across paths; (a) calling blocking `write()` while holding a read guard on **any** non-reentrant `RwLock` on the same thread (self-deadlocks or panics per `std::sync::RwLock::write`; distinguish fallible `try_write`); OR (b) recursive **read→(concurrent queued writer)→read** on the same thread/task on a write-preferring `RwLock` (**`std::sync::RwLock`** on Linux/Windows/macOS futexes, `parking_lot::RwLock`, `tokio::sync::RwLock`).
 
 ### 1.10 Unsound `unsafe`, Deserializer Bypass, Wire Allocation DoS & Manual `Send`/`Sync`
 - **Defect:** `unsafe` blocks violating preconditions, missing leak-safety (`mem::forget`/`Pin`), trusting safe trait impls in `unsafe` code, manual `unsafe impl Send`/`Sync` without bounds/proof, Rust panics/allocators/unvalidated enum tags crossing `extern "C"`, missing callback unregistration/quiescence before drop, validated newtypes bypassed by `#[derive(Deserialize)]`, or unbounded wire deserialization (`bincode` without size cap, `rkyv` without `bytecheck`, `flatbuffers` depth/table caps).
@@ -46,8 +46,8 @@ Use this reference during code review (`evidence-review`) after applicable `V0` 
 ### 1.11 Unspecified `HashMap` Order Where Determinism Is Promised
 - **Defect:** Iterating `HashMap`/`HashSet` into outputs where byte order is contractual (hashes, signatures, golden snapshots, deterministic simulation). Flag only when order matters; fix with `BTreeMap`/`BTreeSet` or explicit sorting.
 
-### 1.12 `tokio::time::pause()` & `std::time::Instant` Mismatch
-- **Defect:** Calling `tokio::time::pause()` on `#[tokio::test(flavor = "multi_thread")]` (panics) or reading `std::time::Instant::now()` instead of `tokio::time::Instant::now()` / injected clock, bypassing virtualized time.
+### 1.12 `tokio::time::pause()`, `block_in_place` & `std::time::Instant` Mismatch
+- **Defect:** Calling `tokio::time::pause()` on `#[tokio::test(flavor = "multi_thread")]` (panics), calling `tokio::task::block_in_place` on `current_thread` runtimes (panics), or reading `std::time::Instant::now()` instead of `tokio::time::Instant::now()` / injected clock, bypassing virtualized time.
 
 ### 1.13 Feature-Gate, `#[cfg]` & Untrusted-PR Policy Bypass
 - **Defect:** Code failing `--no-default-features` or shipped feature tuples, OR candidate PRs editing `Cargo.toml`/`clippy.toml`/`.cargo/config.toml` to weaken base lints or hijack Cargo execution.
@@ -62,7 +62,7 @@ Do **not** file defects against these idiomatic, safe Rust patterns:
 1. **Intentional `.unwrap()` / `.expect()` in tests and benchmarks:** Explained assertion or setup panics inside `#[cfg(test)]`, `tests/`, or `benches/` (do NOT waive accidental panics while processing test input before the intended oracle executes).
 2. **Low-contention, short-scoped `std::sync::Mutex` inside `async fn`:** Locking `std::sync::Mutex` / `parking_lot::Mutex` strictly before `.await` when **both** hold duration and acquisition contention have a credible bounded low-contention path.
 3. **Proven single-threaded `unsafe { std::env::set_var(...) }` initialization:** Exempt only with concrete evidence for the platform's safety precondition (single-threaded Unix startup before any thread spawns; Windows has a distinct contract). Process-per-test `cargo-nextest` alone does NOT prove single-threaded execution inside a test.
-4. **`#[non_exhaustive]` on NEW or already-`#[non_exhaustive]` public types:** Valid SemVer evolution on new types or approved major releases (do NOT waive adding `#[non_exhaustive]` to an already-released exhaustive public `enum` or public-field `struct`, and still verify auto-traits).
+4. **`#[non_exhaustive]` on NEW or already-`#[non_exhaustive]` public types:** Valid SemVer evolution on new types or approved major releases (do NOT waive adding `#[non_exhaustive]` to an already-released exhaustive public `enum` or struct with no private fields, and still verify auto-traits).
 5. **Cheap `.clone()` on handles or cold paths:** Cloning `Arc`, `Bytes`, channel senders, or cold error strings outside a measured hotspot.
 6. **`#[expect(clippy::..., reason = "...")]` with a real justification:** Preferred over `#[allow]` (promote `unfulfilled_lint_expectations` to `"deny"` in CI).
 
@@ -70,4 +70,4 @@ Do **not** file defects against these idiomatic, safe Rust patterns:
 
 Open a separate fresh slice and return a concise receipt to the coordinator (never bounce between sibling packs in one worker):
 
-- **PostgreSQL / SQL / RLS:** Route SQL/DDL/RLS changes to `stack-postgres-data`'s `references/migrations-rls.md` (DDL/RLS) or its `references/review-footguns.md` (queries/transactions) in a separate slice; otherwise inspect emitted SQL, query plans, effective DB roles, and `AGENTS.md` release status directly. When honoring a `stack-postgres-data` delegated client receipt in this slice, verify `sqlx`/`diesel` TLS (`PgSslMode::VerifyFull`), pool limits, acquire/statement timeouts, PgBouncer `statement_cache_capacity(0)`, and teardown safety, returning a receipt bound to the same deployment without bouncing back.
+- **PostgreSQL / SQL / RLS:** Route SQL/DDL/RLS changes to `stack-postgres-data`'s `references/migrations-rls.md` (DDL/RLS) or its `references/review-footguns.md` (queries/transactions) in a separate slice; otherwise inspect emitted SQL, query plans, effective DB roles, and `AGENTS.md` release status directly. When honoring a `stack-postgres-data` delegated client receipt in this slice, verify driver-specific TLS (`sqlx` `PgSslMode::VerifyFull` / `diesel` `libpq` `sslmode=verify-full`), pool limits, acquire/`statement_timeout` (`SET LOCAL`/`ALTER ROLE` behind PgBouncer), PgBouncer prepared-statement compatibility, and teardown safety, returning a receipt bound to the same deployment without bouncing back.

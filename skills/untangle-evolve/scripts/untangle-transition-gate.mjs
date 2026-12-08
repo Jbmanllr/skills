@@ -1069,8 +1069,8 @@ function findUnsafeRegexReason(body, flags) {
             const close = body.indexOf(">", pos);
             if (close !== -1) pos = close + 1;
           }
-        } else {
-          // Inline modifier groups (?ims-ims:...) are rejected fail-closed
+        } else if (/^(?:[ims]+(?:-[ims]+)?|-[ims]+):/.test(body.slice(pos))) {
+          // Inline modifier groups (?ims-ims:...) are rejected fail-closed before RegExp compilation (Node 22/24+ parity)
           fail("unsafe inline regex modifier group (?i:...) is not allowed; use top-level /pattern/i flags");
           const colon = body.indexOf(":", pos);
           if (colon !== -1) pos = colon + 1;
@@ -1562,18 +1562,18 @@ function compilePattern(raw) {
         );
       }
       const safeFlags = flags.replace(/[gy]/g, "");
-      let regex;
-      try {
-        regex = new RegExp(body, safeFlags);
-      } catch (err) {
-        throw new GateError(2, `Invalid regex in --check-legacy-pattern "${raw}": ${err.message}`);
-      }
       const unsafeReason = findUnsafeRegexReason(body, safeFlags);
       if (unsafeReason) {
         throw new GateError(
           2,
           `Rejected --check-legacy-pattern "${raw}": ${unsafeReason}`,
         );
+      }
+      let regex;
+      try {
+        regex = new RegExp(body, safeFlags);
+      } catch (err) {
+        throw new GateError(2, `Invalid regex in --check-legacy-pattern "${raw}": ${err.message}`);
       }
       return { raw, kind: "regex", regex };
     }

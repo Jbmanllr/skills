@@ -19,11 +19,15 @@ Options:
   --candidate-sha <sha>            Expected candidate commit SHA to merge (default: live HEAD)
   --allow-historical-sha           Explicitly permit auditing a historical commit != live HEAD
   --pass3-receipt <path>           Optional pass3-verify-gate.mjs JSON output to verify & import
-  --check-legacy-pattern <pat>     Retired symbol substring or /regex/flags (repeatable)
+  --check-legacy-pattern <pat>     Retired symbol substring or /regex/flags (repeatable;
+                                   allowed flags: d, g, i, m, s, u, y; v flag, inline
+                                   modifiers (?i:...), and ReDoS patterns are rejected)
   --include-docs                   Include historical changelogs/release-notes/ADRs in legacy scan
+  --fail-on-truncated              Fail (exit 14) if regex scanning truncates lines > 16,384 chars
   --quarantine-allowlist <json>    JSON array of quarantined repo-relative paths
                                    (or { "paths": [...] }) excluded from legacy scan
-  --now-utc <iso>                  Override current UTC ISO-8601 clock for age check
+  --now-utc <iso>                  Override current UTC/offset ISO-8601 clock for age check
+                                   (YYYY-MM-DDTHH:MM:SS[.fffffffff](Z|±HH:MM), seconds 00..59)
   --format <json|text>             Output format on stdout for gate reports (default: json);
                                    CLI/schema/runtime errors (exits 1 and 2) write to stderr
   -h, --help                       Show this help message and exit 0
@@ -32,13 +36,31 @@ Exit codes:
   0   PASS
   1   Unexpected runtime or git error
   2   Invalid CLI arguments, regex, allowlist, or ledger schema / missing batch
-  3   Git SHA, tree, or ancestry mismatch (e.g. inverted Migrate/Delete order)
-  13  Loop order, verification floor, Expand-Contract, or Chesterton Fence violation
-  14  Stage-1 Migration Completeness failure (residual legacy symbol/pattern found)
-  15  PR batch anti-rot cap exceeded (diff LOC, branch age, or open PRs)
+  3   Git SHA, tree, base, or ancestry mismatch (e.g. inverted Migrate/Delete order)
+  13  Loop order, diagnostic_noop edits, baseline smuggling/tampering, verification floor,
+      Pass 3 receipt/probes, Expand-Contract/destructive DDL/contract_proof, or Chesterton violation
+  14  Stage-1 Migration Completeness failure (residual legacy symbol/pattern or truncated scan)
+  15  PR batch anti-rot cap exceeded (diff LOC, files changed, branch age, open PRs, or max batches)
 `;
 
-const GIT_ENV_LEAKS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"];
+const GIT_ENV_LEAKS = [
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_GRAFT_FILE",
+  "GIT_SHALLOW_FILE",
+  "GIT_PREFIX",
+  "GIT_SUPER_PREFIX",
+  "GIT_IMPLICIT_WORK_TREE",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_REPLACE_REF_BASE",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+];
 const VALID_RELEASE_STATUSES = new Set(["pre-release", "released"]);
 const VALID_STAGES = new Set([
   "in_place_prerelease",
@@ -54,14 +76,19 @@ const HEX_SHA_RE = /^[0-9a-f]{7,64}$/i;
 const MAX_COVERAGE_DROP_CEILING_PP = 5.0;
 const DEFAULT_STOP_BUDGET = Object.freeze({
   max_diff_loc_per_pr: 400,
+  max_files_changed: 25,
   max_branch_age_hours: 24,
   max_open_prs: 3,
 });
 
 const RELEASED_CONTRACT_MATCHERS = [
-  { kind: "ddl", re: /(?:^|\/)(?:migrations|drizzle|prisma\/migrations|db\/schema|schema\/migrations)\//i },
+  {
+    kind: "ddl",
+    re: /(?:^|\/)(?:migrations|drizzle|prisma\/migrations|alembic\/versions|db\/migrate|db\/schema|schema\/migrations|sql\/migrations|flyway|liquibase)\//i,
+  },
   { kind: "ddl", re: /(?:^|\/)schema\.sql$/i },
-  { kind: "public_api_contract", re: /(?:^|\/)openapi[^/]*\.(?:ya?ml|json)$/i },
+  { kind: "ddl", re: /(?:^|\/)prisma\/(?:schema\.prisma|schema\/.*\.prisma)$/i },
+  { kind: "public_api_contract", re: /(?:^|\/)(?:openapi|asyncapi)[^/]*\.(?:ya?ml|json)$/i },
   { kind: "public_api_contract", re: /\.(?:proto|graphql|gql)$/i },
   { kind: "public_api_contract", re: /(?:^|\/)contracts\//i },
   { kind: "public_api_contract", re: /(?:^|\/)schemas?\/public\//i },
@@ -71,9 +98,26 @@ const RELEASED_CONTRACT_MATCHERS = [
   { kind: "exported_sdk_entrypoint", re: /(?:^|\/)index\.d\.ts$/i },
 ];
 
+const PACKAGE_JSON_CONTRACT_KEYS = [
+  "exports",
+  "main",
+  "module",
+  "types",
+  "typings",
+  "bin",
+  "sideEffects",
+];
+
 const SQL_DDL_STATEMENT_RE =
-  /\b(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+|MATERIALIZED\s+|UNIQUE\s+)?(?:TABLE|VIEW|INDEX|SCHEMA|TYPE|ENUM|DOMAIN|COLUMN|CONSTRAINT|SEQUENCE|TRIGGER|FUNCTION|PROCEDURE|POLICY|EXTENSION|DATABASE|ROLE|RULE)\b/i;
-const SQL_DDL_LEADING_RE = /^\s*(?:CREATE|ALTER|DROP|RENAME|TRUNCATE)\b/im;
+  /^(?:CREATE|ALTER|DROP|RENAME)\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+|MATERIALIZED\s+|UNIQUE\s+)?(?:TABLE|VIEW|INDEX|SCHEMA|TYPE|ENUM|DOMAIN|COLUMN|CONSTRAINT|SEQUENCE|TRIGGER|FUNCTION|PROCEDURE|POLICY|EXTENSION|DATABASE|ROLE|RULE)\b|^TRUNCATE\s+(?:TABLE\s+)?[A-Za-z_"`[]/i;
+const SQL_DYNAMIC_OR_PROCEDURAL_RE = /^(?:DO|EXECUTE)\b/i;
+
+const TEST_OR_FIXTURE_PATH_RE =
+  /(?:^|\/)(?:tests?|__tests__|specs?|__specs__|fixtures?|__fixtures__|__snapshots__|testdata|test_data|goldens?|characterization|e2e|integration|unit)\/|(?:^|\/)test_[^/]+$|(?:[._-](?:test|spec|fixture|fixtures|snap|snapshot|golden|mock|stub)\.[^/]+)$|_test\.[a-z0-9]+$|Test\.(?:java|kt|cs|scala|swift)$|(?:^|\/)conftest\.py$/i;
+
+function isAllowedBaselineTestPath(relPath) {
+  return TEST_OR_FIXTURE_PATH_RE.test(normalizePosixPath(relPath));
+}
 
 const HISTORICAL_DOC_PATH_RE =
   /(?:^|\/)(?:changelog[^/]*|release[-_]?notes[^/]*|history[^/]*|historical[^/]*|migration[-_]?notes[^/]*|news)\.(?:md|markdown|rst|txt)$|(?:^|\/)docs\/(?:adrs?|changelogs?|release[-_]?notes|history|postmortems)\/.*\.(?:md|markdown|rst)$/i;
@@ -178,10 +222,40 @@ function stripSqlCommentsAndLiterals(sql) {
       continue;
     }
     if (ch === "/" && next === "*") {
+      let depth = 1;
       i += 2;
-      while (i < sql.length && !(sql[i] === "*" && sql[i + 1] === "/")) i += 1;
-      if (i < sql.length) i += 2;
+      while (i < sql.length && depth > 0) {
+        if (sql[i] === "/" && sql[i + 1] === "*") {
+          depth += 1;
+          i += 2;
+        } else if (sql[i] === "*" && sql[i + 1] === "/") {
+          depth -= 1;
+          i += 2;
+        } else {
+          i += 1;
+        }
+      }
       out += " ";
+      continue;
+    }
+    if ((ch === "E" || ch === "e") && next === "'") {
+      i += 2;
+      while (i < sql.length) {
+        if (sql[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'" && sql[i + 1] === "'") {
+          i += 2;
+          continue;
+        }
+        if (sql[i] === "'") {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      out += " '' ";
       continue;
     }
     if (ch === "'") {
@@ -200,28 +274,351 @@ function stripSqlCommentsAndLiterals(sql) {
       out += " '' ";
       continue;
     }
+    if (ch === "$") {
+      const tagMatch = /^\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$/.exec(sql.slice(i));
+      if (tagMatch) {
+        const tag = tagMatch[0];
+        const closeIdx = sql.indexOf(tag, i + tag.length);
+        if (closeIdx !== -1) {
+          i = closeIdx + tag.length;
+        } else {
+          i = sql.length;
+        }
+        out += " '' ";
+        continue;
+      }
+    }
     out += ch;
     i += 1;
   }
   return out;
 }
 
+function readCommittedText(repoDir, sha, relPath) {
+  if (!sha) return null;
+  const res = runGit(repoDir, ["show", `${sha}:${relPath}`], { allowFail: true });
+  return res.ok ? res.stdout : null;
+}
+
+function splitSqlStatements(cleanedSql) {
+  return cleanedSql
+    .split(";")
+    .map((s) => s.replace(/\s+/g, " ").trim())
+    .filter((s) => s.length > 0);
+}
+
+function diffStatementMultisets(beforeStmts, afterStmts) {
+  const beforeCounts = new Map();
+  for (const s of beforeStmts) beforeCounts.set(s, (beforeCounts.get(s) ?? 0) + 1);
+  const afterCounts = new Map();
+  for (const s of afterStmts) afterCounts.set(s, (afterCounts.get(s) ?? 0) + 1);
+
+  const added = [];
+  for (const [stmt, count] of afterCounts.entries()) {
+    const delta = count - (beforeCounts.get(stmt) ?? 0);
+    for (let i = 0; i < delta; i += 1) added.push(stmt);
+  }
+  const removed = [];
+  for (const [stmt, count] of beforeCounts.entries()) {
+    const delta = count - (afterCounts.get(stmt) ?? 0);
+    for (let i = 0; i < delta; i += 1) removed.push(stmt);
+  }
+  return { added, removed };
+}
+
+function getChangedSqlStatements(repoDir, baseSha, headSha, relPath) {
+  const beforeRaw = readCommittedText(repoDir, baseSha, relPath) ?? "";
+  const afterRaw = readCommittedText(repoDir, headSha, relPath) ?? "";
+  const beforeStmts = splitSqlStatements(stripSqlCommentsAndLiterals(beforeRaw));
+  const afterStmts = splitSqlStatements(stripSqlCommentsAndLiterals(afterRaw));
+  const { added, removed } = diffStatementMultisets(beforeStmts, afterStmts);
+  return { beforeStmts, afterStmts, added, removed };
+}
+
 function sqlDiffContainsDdl(repoDir, baseSha, headSha, relPath) {
-  const diffRes = runGit(
-    repoDir,
-    ["diff", "-U0", `${baseSha}..${headSha}`, "--", relPath],
-    { allowFail: true },
-  );
-  if (!diffRes.ok) return false;
-  const changedLines = [];
-  for (const line of diffRes.stdout.split(/\r?\n/)) {
-    if (line.startsWith("+++") || line.startsWith("---") || line.startsWith("@@")) continue;
-    if (line.startsWith("+") || line.startsWith("-")) {
-      changedLines.push(line.slice(1));
+  const { added, removed } = getChangedSqlStatements(repoDir, baseSha, headSha, relPath);
+  for (const stmt of [...added, ...removed]) {
+    if (SQL_DDL_STATEMENT_RE.test(stmt) || SQL_DYNAMIC_OR_PROCEDURAL_RE.test(stmt)) {
+      return true;
     }
   }
-  const stripped = stripSqlCommentsAndLiterals(changedLines.join("\n"));
-  return SQL_DDL_STATEMENT_RE.test(stripped) || SQL_DDL_LEADING_RE.test(stripped);
+  return false;
+}
+
+function extractCreateTableColumns(stmt) {
+  const m =
+    /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)\s*\((.*)\)$/i.exec(
+      stmt,
+    );
+  if (!m) return null;
+  const tableName = m[1].toLowerCase().replaceAll('"', "").replaceAll("`", "");
+  const body = m[2];
+  const cols = new Set();
+  let depth = 0;
+  let start = 0;
+  const parts = [];
+  for (let i = 0; i < body.length; i += 1) {
+    if (body[i] === "(") depth += 1;
+    else if (body[i] === ")") depth = Math.max(0, depth - 1);
+    else if (body[i] === "," && depth === 0) {
+      parts.push(body.slice(start, i).trim());
+      start = i + 1;
+    }
+  }
+  parts.push(body.slice(start).trim());
+  for (const part of parts) {
+    if (!part) continue;
+    if (/^(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|EXCLUDE|LIKE)\b/i.test(part)) {
+      continue;
+    }
+    const colMatch = /^"?([A-Za-z_][A-Za-z0-9_$]*)"?\s+/.exec(part);
+    if (colMatch) cols.add(colMatch[1].toLowerCase());
+  }
+  return { tableName, cols };
+}
+
+function splitTopLevelCommas(str) {
+  const parts = [];
+  let depth = 0;
+  let start = 0;
+  for (let i = 0; i < str.length; i += 1) {
+    if (str[i] === "(") depth += 1;
+    else if (str[i] === ")") depth = Math.max(0, depth - 1);
+    else if (str[i] === "," && depth === 0) {
+      const piece = str.slice(start, i).trim();
+      if (piece) parts.push(piece);
+      start = i + 1;
+    }
+  }
+  const tail = str.slice(start).trim();
+  if (tail) parts.push(tail);
+  return parts;
+}
+
+function classifyAlterTableAction(action) {
+  // Destructive or narrowing actions (evaluated strictly per action clause)
+  if (/^DROP\b/i.test(action)) return "destructive";
+  if (/^RENAME\b/i.test(action)) return "destructive";
+  if (/^(?:MODIFY|CHANGE)\b/i.test(action)) return "destructive";
+  if (
+    /^ALTER\s+(?:COLUMN\s+)?\S+\s+(?:(?:SET\s+DATA\s+)?TYPE\b|SET\s+NOT\s+NULL\b|DROP\s+IDENTITY\b|DROP\s+EXPRESSION\b)/i.test(
+      action,
+    )
+  ) {
+    return "destructive";
+  }
+  if (/^ADD\s+(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|FOREIGN\s+KEY|UNIQUE|PRIMARY\s+KEY|EXCLUDE)\b/i.test(action)) {
+    if (
+      /^ADD\s+(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|FOREIGN\s+KEY)\b/i.test(action) &&
+      /\bNOT\s+VALID\b/i.test(action)
+    ) {
+      return "safe_additive";
+    }
+    return "destructive";
+  }
+  if (/^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!CONSTRAINT\b)/i.test(action)) {
+    const colRest = action.replace(
+      /^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"[^"]*"|`[^`]*`|\[[^\]]*\]|\S+)\s*/i,
+      "",
+    );
+    if (/\bNOT\s+NULL\b/i.test(colRest) && !/\bDEFAULT\b/i.test(colRest)) {
+      return "destructive";
+    }
+    if (/\b(?:UNIQUE|PRIMARY\s+KEY|EXCLUDE)\b/i.test(colRest)) {
+      return "destructive";
+    }
+    if (/\b(?:CHECK|REFERENCES)\b/i.test(colRest) && !/\bNOT\s+VALID\b/i.test(colRest)) {
+      return "destructive";
+    }
+    return "safe_additive";
+  }
+
+  // Safe additive or constraint-relaxing actions
+  if (/^VALIDATE\s+CONSTRAINT\b/i.test(action)) return "safe_additive";
+  if (
+    /^ALTER\s+(?:COLUMN\s+)?\S+\s+(?:DROP\s+NOT\s+NULL|SET\s+DEFAULT|DROP\s+DEFAULT)\b/i.test(action)
+  ) {
+    return "safe_additive";
+  }
+  if (/^ENABLE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(action)) return "safe_additive";
+
+  return "unclassifiable";
+}
+
+function classifySqlStatementForExpand(stmt) {
+  if (/^DROP\b/i.test(stmt)) return "destructive";
+  if (/^TRUNCATE\s+(?:TABLE\s+)?[A-Za-z_"`[]/i.test(stmt)) return "destructive";
+  if (/^RENAME\b/i.test(stmt)) return "destructive";
+
+  const alterTableMatch =
+    /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:[A-Za-z0-9_."`[\]]+(?:\s*\*)?)\s+(.+)$/i.exec(
+      stmt,
+    );
+  if (alterTableMatch) {
+    const actions = splitTopLevelCommas(alterTableMatch[1]);
+    if (actions.length === 0) return "unclassifiable";
+    let sawUnclassifiable = false;
+    for (const action of actions) {
+      const cls = classifyAlterTableAction(action);
+      if (cls === "destructive") return "destructive";
+      if (cls === "unclassifiable") sawUnclassifiable = true;
+    }
+    return sawUnclassifiable ? "unclassifiable" : "safe_additive";
+  }
+
+  if (/^ALTER\b.*\bDROP\s+(?:COLUMN|CONSTRAINT|TYPE|ATTRIBUTE|VALUE)\b/i.test(stmt)) {
+    return "destructive";
+  }
+  if (/^ALTER\b.*\bRENAME\b/i.test(stmt)) return "destructive";
+
+  if (SQL_DYNAMIC_OR_PROCEDURAL_RE.test(stmt)) {
+    return "unclassifiable";
+  }
+  if (
+    /^(?:SELECT|INSERT|UPDATE|DELETE|WITH|BEGIN|COMMIT|START\s+TRANSACTION|SET\s+(?:LOCAL\s+)?(?:lock_timeout|statement_timeout|search_path|idle_in_transaction_session_timeout)|ANALYZE|VACUUM|COMMENT\s+ON|GRANT)\b/i.test(
+      stmt,
+    )
+  ) {
+    return "safe_additive";
+  }
+  if (
+    /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+|MATERIALIZED\s+|UNIQUE\s+)?(?:TABLE|VIEW|INDEX|SCHEMA|TYPE|ENUM|DOMAIN|SEQUENCE|FUNCTION|PROCEDURE|TRIGGER|POLICY|EXTENSION)\b/i.test(
+      stmt,
+    )
+  ) {
+    return "safe_additive";
+  }
+  if (/^ALTER\s+TYPE\b.*\bADD\s+VALUE\b/i.test(stmt)) {
+    return "safe_additive";
+  }
+  return "unclassifiable";
+}
+
+function inspectPackageJsonContractDiff(repoDir, baseSha, headSha, relPath) {
+  const beforeRaw = readCommittedText(repoDir, baseSha, relPath);
+  const afterRaw = readCommittedText(repoDir, headSha, relPath);
+  let beforePkg = null;
+  let afterPkg = null;
+  try {
+    if (beforeRaw !== null) beforePkg = JSON.parse(beforeRaw);
+  } catch {
+    beforePkg = null;
+  }
+  try {
+    if (afterRaw !== null) afterPkg = JSON.parse(afterRaw);
+  } catch {
+    afterPkg = null;
+  }
+  if (!isPlainObject(beforePkg) && !isPlainObject(afterPkg)) {
+    return { touchedContract: false, removals: [] };
+  }
+  const b = isPlainObject(beforePkg) ? beforePkg : {};
+  const a = isPlainObject(afterPkg) ? afterPkg : {};
+  let touchedContract = false;
+  const removals = [];
+  for (const key of PACKAGE_JSON_CONTRACT_KEYS) {
+    if (JSON.stringify(b[key]) !== JSON.stringify(a[key])) {
+      touchedContract = true;
+    }
+  }
+  for (const key of ["main", "module", "types", "typings"]) {
+    if (b[key] !== undefined && a[key] === undefined) {
+      removals.push(`${key} removed`);
+    }
+  }
+  if (b.exports !== undefined && a.exports === undefined) {
+    removals.push("exports removed");
+  } else if (isPlainObject(b.exports) && isPlainObject(a.exports)) {
+    for (const subpath of Object.keys(b.exports)) {
+      if (!(subpath in a.exports)) {
+        removals.push(`exports[${JSON.stringify(subpath)}] removed`);
+      }
+    }
+  } else if (isPlainObject(b.exports) && typeof a.exports === "string") {
+    for (const subpath of Object.keys(b.exports)) {
+      if (subpath !== ".") {
+        removals.push(`exports[${JSON.stringify(subpath)}] removed`);
+      }
+    }
+  }
+  if (isPlainObject(b.bin)) {
+    const afterBin = isPlainObject(a.bin) ? a.bin : {};
+    for (const binName of Object.keys(b.bin)) {
+      if (!(binName in afterBin)) {
+        removals.push(`bin[${JSON.stringify(binName)}] removed`);
+      }
+    }
+  } else if (typeof b.bin === "string" && a.bin === undefined) {
+    removals.push("bin removed");
+  }
+  return { touchedContract, removals };
+}
+
+function parsePrismaSchemaEntities(text) {
+  const entities = new Map();
+  if (!text) return entities;
+  const lines = text.split(/\r?\n/);
+  let current = null;
+  for (const rawLine of lines) {
+    const line = rawLine.replace(/\/\/.*$/, "").trim();
+    if (!line) continue;
+    if (!current) {
+      const m = /^(?:model|enum)\s+([A-Za-z_][A-Za-z0-9_]*)\s*\{/.exec(line);
+      if (m) {
+        current = m[1];
+        if (!entities.has(current)) entities.set(current, new Set());
+      }
+      continue;
+    }
+    if (line.startsWith("}")) {
+      current = null;
+      continue;
+    }
+    if (line.startsWith("@@")) continue;
+    const f = /^([A-Za-z_][A-Za-z0-9_]*)\b/.exec(line);
+    if (f) entities.get(current).add(f[1]);
+  }
+  return entities;
+}
+
+function inspectPrismaRemovals(beforeText, afterText) {
+  const before = parsePrismaSchemaEntities(beforeText);
+  const after = parsePrismaSchemaEntities(afterText);
+  const removals = [];
+  for (const [name, fields] of before.entries()) {
+    const afterFields = after.get(name);
+    if (!afterFields) {
+      removals.push(`model/enum ${name} removed`);
+      continue;
+    }
+    for (const field of fields) {
+      if (!afterFields.has(field)) {
+        removals.push(`${name}.${field} removed`);
+      }
+    }
+  }
+  return removals;
+}
+
+const DESTRUCTIVE_CODE_MIGRATION_RE =
+  /\b(?:op\.drop_table|op\.drop_column|op\.drop_constraint|op\.drop_index|drop_table|remove_column|rename_column|rename_table|dropTable|dropColumn|renameColumn|renameTable)\b/;
+
+function inspectCodeMigrationDestructiveOps(repoDir, baseSha, headSha, relPath) {
+  const diffRes = runGit(
+    repoDir,
+    ["-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "-U0", `${baseSha}..${headSha}`, "--", relPath],
+    { allowFail: true },
+  );
+  if (!diffRes.ok) return [];
+  const hits = [];
+  for (const line of diffRes.stdout.split(/\r?\n/)) {
+    if (!line.startsWith("+") || line.startsWith("+++")) continue;
+    const code = line.slice(1).trim();
+    if (!code || code.startsWith("#") || code.startsWith("//") || code.startsWith("*")) continue;
+    const m = DESTRUCTIVE_CODE_MIGRATION_RE.exec(code);
+    if (m) hits.push(m[0]);
+  }
+  return hits;
 }
 
 function classifyReleasedContractPath(repoDir, baseSha, headSha, relPath) {
@@ -230,6 +627,10 @@ function classifyReleasedContractPath(repoDir, baseSha, headSha, relPath) {
     if (matcher.re.test(norm)) {
       return matcher.kind;
     }
+  }
+  if (/(?:^|\/)package\.json$/i.test(norm)) {
+    const pkg = inspectPackageJsonContractDiff(repoDir, baseSha, headSha, norm);
+    if (pkg.touchedContract) return "exported_sdk_entrypoint";
   }
   if (/\.sql$/i.test(norm) && sqlDiffContainsDdl(repoDir, baseSha, headSha, norm)) {
     return "ddl";
@@ -282,6 +683,11 @@ function cleanEnv() {
   const env = { ...process.env };
   for (const key of GIT_ENV_LEAKS) {
     delete env[key];
+  }
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("GIT_CONFIG_KEY_") || key.startsWith("GIT_CONFIG_VALUE_")) {
+      delete env[key];
+    }
   }
   return env;
 }
@@ -343,6 +749,7 @@ function parseCli(argv) {
         "pass3-receipt": { type: "string" },
         "check-legacy-pattern": { type: "string", multiple: true },
         "include-docs": { type: "boolean", default: false },
+        "fail-on-truncated": { type: "boolean", default: false },
         "quarantine-allowlist": { type: "string" },
         "now-utc": { type: "string" },
         format: { type: "string", default: "json" },
@@ -407,6 +814,7 @@ function parseCli(argv) {
     pass3ReceiptPath: values["pass3-receipt"] ? resolve(values["pass3-receipt"]) : null,
     patterns,
     includeDocs: Boolean(values["include-docs"]),
+    failOnTruncated: Boolean(values["fail-on-truncated"]),
     quarantineAllowlistPath: values["quarantine-allowlist"]
       ? resolve(values["quarantine-allowlist"])
       : null,
@@ -416,7 +824,7 @@ function parseCli(argv) {
   };
 }
 
-const VALID_REGEX_FLAGS_RE = /^[dgimsuvy]*$/;
+const VALID_REGEX_FLAGS_RE = /^[dgimsuy]*$/;
 const MAX_REGEX_PATTERN_LENGTH = 2048;
 const MAX_REGEX_LINE_LENGTH = 16_384;
 
@@ -484,6 +892,9 @@ function addSpaceClass(set) {
 }
 
 function findUnsafeRegexReason(body, flags) {
+  if (flags.includes("v")) {
+    return "regex v-flag (unicodeSets) is not allowed in --check-legacy-pattern";
+  }
   if (body.length > MAX_REGEX_PATTERN_LENGTH) {
     return `regex pattern exceeds ${MAX_REGEX_PATTERN_LENGTH}-character safety cap`;
   }
@@ -571,13 +982,11 @@ function findUnsafeRegexReason(body, flags) {
       pos += 1;
     }
     const set = makeCharSet();
-    let first = true;
     while (pos < body.length) {
-      if (body[pos] === "]" && !first) {
+      if (body[pos] === "]") {
         pos += 1;
         break;
       }
-      first = false;
       let startToken;
       if (body[pos] === "\\") {
         startToken = readEscapeInClass();
@@ -660,8 +1069,9 @@ function findUnsafeRegexReason(body, flags) {
             const close = body.indexOf(">", pos);
             if (close !== -1) pos = close + 1;
           }
-        } else {
-          // Modifiers group (?ims-ims:...)
+        } else if (/^(?:[ims]+(?:-[ims]+)?|-[ims]+):/.test(body.slice(pos))) {
+          // Inline modifier groups (?ims-ims:...) are rejected fail-closed before RegExp compilation (Node 22/24+ parity)
+          fail("unsafe inline regex modifier group (?i:...) is not allowed; use top-level /pattern/i flags");
           const colon = body.indexOf(":", pos);
           if (colon !== -1) pos = colon + 1;
         }
@@ -671,6 +1081,7 @@ function findUnsafeRegexReason(body, flags) {
       if (isLookaround) {
         return {
           isAnchor: true,
+          isSimpleCharSet: false,
           isBackref: false,
           nullable: true,
           firstSet: makeCharSet(),
@@ -679,24 +1090,46 @@ function findUnsafeRegexReason(body, flags) {
           hasBackref: inner.hasBackref,
           isAlternation: false,
           branches: [],
+          leadingUnboundedSets: [],
+          trailingUnboundedSets: [],
         };
+      }
+      const altInfo = inspectAlternationAmbiguity(inner.branches);
+      if (altInfo.multiNullable) {
+        fail("unsafe redundant nullable alternation may cause catastrophic backtracking (ReDoS)");
+      }
+      const groupLeading = [...inner.leadingUnboundedSets];
+      const groupTrailing = [...inner.trailingUnboundedSets];
+      if (altInfo.ambiguous) {
+        const choiceEntry = {
+          set: inner.firstSet,
+          weight: inner.branches.length,
+          isHigh: false,
+        };
+        addChainEntry(groupLeading, choiceEntry);
+        addChainEntry(groupTrailing, choiceEntry);
       }
       return {
         isAnchor: false,
+        isSimpleCharSet: false,
         isBackref: false,
         nullable: inner.nullable,
         firstSet: inner.firstSet,
-        hasVariableQuantifier: inner.hasVariableQuantifier,
+        hasVariableQuantifier: inner.hasVariableQuantifier || altInfo.ambiguous,
         hasUnboundedQuantifier: inner.hasUnboundedQuantifier,
         hasBackref: inner.hasBackref,
         isAlternation: inner.branches.length > 1,
         branches: inner.branches,
+        leadingUnboundedSets: groupLeading,
+        trailingUnboundedSets: groupTrailing,
+        ambiguousAltProduct: inner.ambiguousAltProduct * (altInfo.ambiguous ? inner.branches.length : 1),
       };
     }
 
     if (ch === "[") {
       return {
         isAnchor: false,
+        isSimpleCharSet: true,
         isBackref: false,
         nullable: false,
         firstSet: parseCharClass(),
@@ -705,6 +1138,8 @@ function findUnsafeRegexReason(body, flags) {
         hasBackref: false,
         isAlternation: false,
         branches: [],
+        leadingUnboundedSets: [],
+        trailingUnboundedSets: [],
       };
     }
 
@@ -712,6 +1147,7 @@ function findUnsafeRegexReason(body, flags) {
       pos += 1;
       return {
         isAnchor: true,
+        isSimpleCharSet: false,
         isBackref: false,
         nullable: true,
         firstSet: makeCharSet(),
@@ -720,6 +1156,8 @@ function findUnsafeRegexReason(body, flags) {
         hasBackref: false,
         isAlternation: false,
         branches: [],
+        leadingUnboundedSets: [],
+        trailingUnboundedSets: [],
       };
     }
 
@@ -732,6 +1170,7 @@ function findUnsafeRegexReason(body, flags) {
       }
       return {
         isAnchor: false,
+        isSimpleCharSet: true,
         isBackref: false,
         nullable: false,
         firstSet: dot,
@@ -740,6 +1179,8 @@ function findUnsafeRegexReason(body, flags) {
         hasBackref: false,
         isAlternation: false,
         branches: [],
+        leadingUnboundedSets: [],
+        trailingUnboundedSets: [],
       };
     }
 
@@ -749,6 +1190,7 @@ function findUnsafeRegexReason(body, flags) {
         pos += 2;
         return {
           isAnchor: true,
+          isSimpleCharSet: false,
           isBackref: false,
           nullable: true,
           firstSet: makeCharSet(),
@@ -757,6 +1199,8 @@ function findUnsafeRegexReason(body, flags) {
           hasBackref: false,
           isAlternation: false,
           branches: [],
+          leadingUnboundedSets: [],
+          trailingUnboundedSets: [],
         };
       }
       if ((next >= "1" && next <= "9") || next === "k") {
@@ -767,6 +1211,7 @@ function findUnsafeRegexReason(body, flags) {
         }
         return {
           isAnchor: false,
+          isSimpleCharSet: false,
           isBackref: true,
           nullable: false,
           firstSet: makeCharSet(1),
@@ -775,6 +1220,8 @@ function findUnsafeRegexReason(body, flags) {
           hasBackref: true,
           isAlternation: false,
           branches: [],
+          leadingUnboundedSets: [],
+          trailingUnboundedSets: [],
         };
       }
       const esc = readEscapeInClass();
@@ -784,6 +1231,7 @@ function findUnsafeRegexReason(body, flags) {
       else set.fill(1);
       return {
         isAnchor: false,
+        isSimpleCharSet: true,
         isBackref: false,
         nullable: false,
         firstSet: set,
@@ -792,6 +1240,8 @@ function findUnsafeRegexReason(body, flags) {
         hasBackref: false,
         isAlternation: false,
         branches: [],
+        leadingUnboundedSets: [],
+        trailingUnboundedSets: [],
       };
     }
 
@@ -800,6 +1250,7 @@ function findUnsafeRegexReason(body, flags) {
     addCodeToSet(set, ch.charCodeAt(0), ignoreCase);
     return {
       isAnchor: false,
+      isSimpleCharSet: true,
       isBackref: false,
       nullable: false,
       firstSet: set,
@@ -808,16 +1259,110 @@ function findUnsafeRegexReason(body, flags) {
       hasBackref: false,
       isAlternation: false,
       branches: [],
+      leadingUnboundedSets: [],
+      trailingUnboundedSets: [],
     };
   }
 
-  function parseBranch(stopAtCloseParen) {
+const MAX_VARIABLE_CHAIN_PRODUCT = 64;
+const MAX_AMBIGUOUS_ALT_PRODUCT = 1024;
+const MAX_CARRIED_CHAIN_BUCKETS = 32;
+
+function inspectAlternationAmbiguity(branches) {
+  if (branches.length <= 1) return { ambiguous: false, multiNullable: false };
+  let nullableCount = 0;
+  let ambiguous = false;
+  for (let i = 0; i < branches.length; i += 1) {
+    if (branches[i].nullable) nullableCount += 1;
+    for (let j = i + 1; j < branches.length; j += 1) {
+      const a = branches[i];
+      const b = branches[j];
+      if (a.nullable || b.nullable || charSetsOverlap(a.firstSet, b.firstSet)) {
+        ambiguous = true;
+      }
+    }
+  }
+  return { ambiguous, multiNullable: nullableCount >= 2 };
+}
+
+function charSetsEqual(a, b) {
+  for (let i = 0; i < 129; i += 1) {
+    if (a[i] !== b[i]) return false;
+  }
+  return true;
+}
+
+function addChainEntry(list, entry) {
+  for (let i = 0; i < list.length; i += 1) {
+    if (charSetsEqual(list[i].set, entry.set)) {
+      list[i] = {
+        set: list[i].set,
+        weight: Math.max(list[i].weight, entry.weight),
+        isHigh: list[i].isHigh || entry.isHigh,
+      };
+      return;
+    }
+  }
+  if (list.length >= MAX_CARRIED_CHAIN_BUCKETS) {
+    const mergedSet = makeCharSet();
+    let maxWeight = entry.weight;
+    let anyHigh = entry.isHigh;
+    unionCharSets(mergedSet, entry.set);
+    for (const item of list) {
+      unionCharSets(mergedSet, item.set);
+      if (item.weight > maxWeight) maxWeight = item.weight;
+      if (item.isHigh) anyHigh = true;
+    }
+    list.length = 0;
+    list.push({ set: mergedSet, weight: maxWeight, isHigh: anyHigh });
+    return;
+  }
+  list.push(entry);
+}
+
+function parseBranch(stopAtCloseParen) {
     let nullable = true;
     const firstSet = makeCharSet();
     let hasVariableQuantifier = false;
     let hasUnboundedQuantifier = false;
     let hasBackref = false;
-    let prevUnboundedSet = null;
+    let carriedVarChains = [];
+    const leadingVarChains = [];
+    let ambiguousAltProduct = 1;
+
+    function propagateNonVariableChains(atom, itemNullable, incomingOverlapBoost, incomingOverlapHigh) {
+      if (nullable && atom.leadingUnboundedSets.length > 0) {
+        for (const lead of atom.leadingUnboundedSets) {
+          addChainEntry(leadingVarChains, lead);
+        }
+      }
+      const prevChainsBeforeAtom = carriedVarChains;
+      if (!itemNullable && atom.isSimpleCharSet) {
+        carriedVarChains = carriedVarChains.filter((prev) =>
+          charSetsOverlap(prev.set, atom.firstSet),
+        );
+      }
+      for (const trail of atom.trailingUnboundedSets) {
+        let boostedWeight = trail.weight;
+        let boostedHigh = trail.isHigh;
+        for (const prev of prevChainsBeforeAtom) {
+          if (charSetsOverlap(prev.set, trail.set)) {
+            const prod = prev.weight * trail.weight;
+            if (prod > boostedWeight) boostedWeight = prod;
+            if (prev.isHigh) boostedHigh = true;
+          }
+        }
+        if (incomingOverlapBoost > 1 && trail.weight * incomingOverlapBoost > boostedWeight) {
+          boostedWeight = trail.weight * incomingOverlapBoost;
+          if (incomingOverlapHigh) boostedHigh = true;
+        }
+        addChainEntry(carriedVarChains, {
+          set: trail.set,
+          weight: boostedWeight,
+          isHigh: boostedHigh,
+        });
+      }
+    }
 
     while (pos < body.length) {
       const ch = body[pos];
@@ -830,10 +1375,45 @@ function findUnsafeRegexReason(body, flags) {
       let itemVariable = atom.hasVariableQuantifier;
       let itemUnbounded = atom.hasUnboundedQuantifier;
 
+      if (!atom.isAnchor && (!q || q.max > 0)) {
+        let atomAltProduct = atom.ambiguousAltProduct ?? 1;
+        if (
+          atomAltProduct === 1 &&
+          atom.isAlternation &&
+          carriedVarChains.some((prev) => charSetsOverlap(prev.set, atom.firstSet))
+        ) {
+          atomAltProduct = 2;
+        }
+        if (atomAltProduct > 1) {
+          ambiguousAltProduct *= atomAltProduct;
+          if (ambiguousAltProduct > MAX_AMBIGUOUS_ALT_PRODUCT) {
+            fail("unsafe chained ambiguous alternation exceeds backtracking safety budget (ReDoS)");
+          }
+        }
+      }
+
+      // Check incoming group's leading variable chains against carried chains from earlier in this branch
+      let incomingOverlapBoost = 1;
+      let incomingOverlapHigh = false;
+      for (const lead of atom.leadingUnboundedSets) {
+        for (const prev of carriedVarChains) {
+          if (charSetsOverlap(prev.set, lead.set)) {
+            if (prev.isHigh && lead.isHigh) {
+              fail("unsafe overlapping polynomial quantifier chain may cause backtracking (ReDoS)");
+            } else if (prev.weight * lead.weight > MAX_VARIABLE_CHAIN_PRODUCT) {
+              fail("unsafe overlapping variable quantifier chain exceeds backtracking safety budget (ReDoS)");
+            }
+            if (prev.weight > incomingOverlapBoost) incomingOverlapBoost = prev.weight;
+            if (prev.isHigh) incomingOverlapHigh = true;
+          }
+        }
+      }
+
       if (q) {
         const qVariable = q.max > q.min;
         const qUnbounded = q.max === Infinity;
-        const qRepeating = qUnbounded || (q.max > 1 && qVariable);
+        const qRepeating = q.max > 1;
+        const qHighRepeat = qUnbounded || (qVariable && q.max >= 8);
 
         if (q.min === 0) itemNullable = true;
         if (qVariable) itemVariable = true;
@@ -859,16 +1439,39 @@ function findUnsafeRegexReason(body, flags) {
             }
           }
         }
-        if (qUnbounded) {
-          if (prevUnboundedSet && charSetsOverlap(prevUnboundedSet, atom.firstSet)) {
-            fail("unsafe adjacent overlapping unbounded quantifiers may cause backtracking (ReDoS)");
+        if (qVariable) {
+          const weight = qUnbounded ? Infinity : q.max - q.min + 1;
+          let maxCombinedWeight = weight;
+          let combinedHigh = qHighRepeat;
+          for (const prev of carriedVarChains) {
+            if (charSetsOverlap(prev.set, atom.firstSet)) {
+              if (prev.isHigh && qHighRepeat) {
+                fail("unsafe overlapping polynomial quantifier chain may cause backtracking (ReDoS)");
+              }
+              const prod = prev.weight * weight;
+              if (prod > MAX_VARIABLE_CHAIN_PRODUCT) {
+                fail("unsafe overlapping variable quantifier chain exceeds backtracking safety budget (ReDoS)");
+              }
+              if (prod > maxCombinedWeight) maxCombinedWeight = prod;
+              if (prev.isHigh) combinedHigh = true;
+            }
           }
-          prevUnboundedSet = atom.firstSet;
-        } else if (!itemNullable) {
-          prevUnboundedSet = null;
+          if (nullable) {
+            addChainEntry(leadingVarChains, { set: atom.firstSet, weight, isHigh: qHighRepeat });
+          }
+          carriedVarChains = carriedVarChains.filter(
+            (prev) => itemNullable || !atom.isSimpleCharSet || charSetsOverlap(prev.set, atom.firstSet),
+          );
+          addChainEntry(carriedVarChains, {
+            set: atom.firstSet,
+            weight: maxCombinedWeight,
+            isHigh: combinedHigh,
+          });
+        } else {
+          propagateNonVariableChains(atom, itemNullable, incomingOverlapBoost, incomingOverlapHigh);
         }
-      } else if (!atom.isAnchor && !itemNullable) {
-        prevUnboundedSet = null;
+      } else if (!atom.isAnchor) {
+        propagateNonVariableChains(atom, itemNullable, incomingOverlapBoost, incomingOverlapHigh);
       }
 
       if (nullable && !atom.isAnchor) {
@@ -888,6 +1491,9 @@ function findUnsafeRegexReason(body, flags) {
       hasVariableQuantifier,
       hasUnboundedQuantifier,
       hasBackref,
+      leadingUnboundedSets: leadingVarChains,
+      trailingUnboundedSets: carriedVarChains,
+      ambiguousAltProduct,
     };
   }
 
@@ -902,12 +1508,20 @@ function findUnsafeRegexReason(body, flags) {
     let hasVariableQuantifier = false;
     let hasUnboundedQuantifier = false;
     let hasBackref = false;
+    let ambiguousAltProduct = 1;
+    const leadingUnboundedSets = [];
+    const trailingUnboundedSets = [];
     for (const br of branches) {
       unionCharSets(firstSet, br.firstSet);
       if (br.nullable) nullable = true;
       if (br.hasVariableQuantifier) hasVariableQuantifier = true;
       if (br.hasUnboundedQuantifier) hasUnboundedQuantifier = true;
       if (br.hasBackref) hasBackref = true;
+      if (br.ambiguousAltProduct > ambiguousAltProduct) {
+        ambiguousAltProduct = br.ambiguousAltProduct;
+      }
+      leadingUnboundedSets.push(...br.leadingUnboundedSets);
+      trailingUnboundedSets.push(...br.trailingUnboundedSets);
     }
     return {
       branches,
@@ -916,6 +1530,9 @@ function findUnsafeRegexReason(body, flags) {
       hasVariableQuantifier,
       hasUnboundedQuantifier,
       hasBackref,
+      leadingUnboundedSets,
+      trailingUnboundedSets,
+      ambiguousAltProduct,
     };
   }
 
@@ -937,27 +1554,26 @@ function compilePattern(raw) {
       }
       if (
         !VALID_REGEX_FLAGS_RE.test(flags) ||
-        new Set(flags).size !== flags.length ||
-        (flags.includes("u") && flags.includes("v"))
+        new Set(flags).size !== flags.length
       ) {
         throw new GateError(
           2,
-          `Invalid regex flags "${flags}" in --check-legacy-pattern "${raw}" (allowed flags: d, g, i, m, s, u, v, y)`,
+          `Invalid regex flags "${flags}" in --check-legacy-pattern "${raw}" (allowed flags: d, g, i, m, s, u, y)`,
         );
       }
       const safeFlags = flags.replace(/[gy]/g, "");
-      let regex;
-      try {
-        regex = new RegExp(body, safeFlags);
-      } catch (err) {
-        throw new GateError(2, `Invalid regex in --check-legacy-pattern "${raw}": ${err.message}`);
-      }
       const unsafeReason = findUnsafeRegexReason(body, safeFlags);
       if (unsafeReason) {
         throw new GateError(
           2,
           `Rejected --check-legacy-pattern "${raw}": ${unsafeReason}`,
         );
+      }
+      let regex;
+      try {
+        regex = new RegExp(body, safeFlags);
+      } catch (err) {
+        throw new GateError(2, `Invalid regex in --check-legacy-pattern "${raw}": ${err.message}`);
       }
       return { raw, kind: "regex", regex };
     }
@@ -990,8 +1606,17 @@ function validatePass3ReceiptSchema(raw, label, maxHexLen) {
     );
   }
   assertHexSha(raw.head_sha, `${label}.head_sha`, maxHexLen);
+  if (raw.reviewed_sha !== undefined && raw.reviewed_sha !== null) {
+    assertHexSha(raw.reviewed_sha, `${label}.reviewed_sha`, maxHexLen);
+  }
   if (raw.head_tree_oid !== undefined && raw.head_tree_oid !== null) {
     assertHexSha(raw.head_tree_oid, `${label}.head_tree_oid`, maxHexLen);
+  }
+  if (raw.base_sha !== undefined && raw.base_sha !== null) {
+    assertHexSha(raw.base_sha, `${label}.base_sha`, maxHexLen);
+  }
+  if (raw.merge_base_sha !== undefined && raw.merge_base_sha !== null) {
+    assertHexSha(raw.merge_base_sha, `${label}.merge_base_sha`, maxHexLen);
   }
   if (!isNonEmptyString(raw.status)) {
     throw new GateError(2, `${label}.status must be a non-empty string`);
@@ -1040,8 +1665,32 @@ function evaluatePass3Receipts(pass3Receipts, violations, batch) {
   if (pass3Receipts.length === 0) {
     return null;
   }
+  const step5Review = isPlainObject(batch?.loop_receipts?.step5_sha_locked_review)
+    ? batch.loop_receipts.step5_sha_locked_review
+    : null;
   let summary = null;
   for (const { label, receipt } of pass3Receipts) {
+    if (receipt.artifact_type !== "pass3-gate-receipt") {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_artifact_type",
+        message: `${label}.artifact_type must be "pass3-gate-receipt" (got ${JSON.stringify(receipt.artifact_type ?? null)})`,
+      });
+    }
+    if (receipt.mode !== "untangle") {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_mode",
+        message: `${label}.mode must be "untangle" (got ${JSON.stringify(receipt.mode ?? null)})`,
+      });
+    }
+    if (receipt.refuter_context_isolated === false) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_independent_review",
+        message: `${label}.refuter_context_isolated is false; Phase 4 review requires fresh independent context`,
+      });
+    }
     if (receipt.status !== "PASS" || (receipt.exit_code !== undefined && receipt.exit_code !== 0)) {
       violations.push({
         code: 13,
@@ -1077,24 +1726,68 @@ function evaluatePass3Receipts(pass3Receipts, violations, batch) {
       : null;
     const recSummary = isPlainObject(receipt.summary) ? receipt.summary : null;
     const sev = isPlainObject(counters?.confirmed_by_severity) ? counters.confirmed_by_severity : null;
-    let blockingFindings = 0;
-    if (typeof receipt.blocking_findings === "number") {
-      blockingFindings = receipt.blocking_findings;
-    } else if (typeof receipt.blocking_findings_count === "number") {
-      blockingFindings = receipt.blocking_findings_count;
-    } else if (typeof recSummary?.blocking_findings === "number") {
-      blockingFindings = recSummary.blocking_findings;
-    } else if (typeof recSummary?.blocking_findings_count === "number") {
-      blockingFindings = recSummary.blocking_findings_count;
-    } else if (sev) {
-      blockingFindings = (Number(sev.P0) || 0) + (Number(sev.P1) || 0);
+    const blockingSources = [];
+    if (typeof receipt.blocking_findings === "number" && Number.isFinite(receipt.blocking_findings)) {
+      blockingSources.push(receipt.blocking_findings);
     }
-    if (!Number.isFinite(blockingFindings) || blockingFindings > 0) {
+    if (
+      typeof receipt.blocking_findings_count === "number" &&
+      Number.isFinite(receipt.blocking_findings_count)
+    ) {
+      blockingSources.push(receipt.blocking_findings_count);
+    }
+    if (
+      typeof recSummary?.blocking_findings === "number" &&
+      Number.isFinite(recSummary.blocking_findings)
+    ) {
+      blockingSources.push(recSummary.blocking_findings);
+    }
+    if (
+      typeof recSummary?.blocking_findings_count === "number" &&
+      Number.isFinite(recSummary.blocking_findings_count)
+    ) {
+      blockingSources.push(recSummary.blocking_findings_count);
+    }
+    if (sev && typeof sev.P0 === "number" && typeof sev.P1 === "number") {
+      blockingSources.push(sev.P0 + sev.P1);
+    }
+    if (Array.isArray(receipt.findings)) {
+      const confirmedBlocking = receipt.findings.filter((f) => {
+        if (!isPlainObject(f)) return false;
+        if (f.verdict !== undefined && f.verdict !== "CONFIRMED_EVIDENCE") return false;
+        const sevVal = f.final_severity ?? f.severity;
+        return sevVal === "P0" || sevVal === "P1";
+      }).length;
+      blockingSources.push(confirmedBlocking);
+      if (
+        typeof receipt.blocking_findings_count === "number" &&
+        Number.isFinite(receipt.blocking_findings_count) &&
+        receipt.blocking_findings_count < confirmedBlocking
+      ) {
+        violations.push({
+          code: 13,
+          check: "pass3_receipt_blocking_findings_consistency",
+          message: `${label}.blocking_findings_count (${receipt.blocking_findings_count}) is lower than confirmed P0/P1 findings in findings[] (${confirmedBlocking})`,
+        });
+      }
+    }
+
+    let blockingFindings = null;
+    if (blockingSources.length === 0) {
       violations.push({
         code: 13,
         check: "pass3_receipt_blocking_findings",
-        message: `${label} has ${blockingFindings} blocking finding(s); merge requires 0 blocking findings`,
+        message: `${label} is missing explicit numeric blocking_findings_count`,
       });
+    } else {
+      blockingFindings = Math.max(...blockingSources);
+      if (!Number.isFinite(blockingFindings) || blockingFindings > 0) {
+        violations.push({
+          code: 13,
+          check: "pass3_receipt_blocking_findings",
+          message: `${label} has ${blockingFindings} blocking finding(s); merge requires 0 blocking findings`,
+        });
+      }
     }
 
     const deletionsRescued =
@@ -1103,18 +1796,35 @@ function evaluatePass3Receipts(pass3Receipts, violations, batch) {
         : typeof counters?.deletions_rescued === "number"
           ? counters.deletions_rescued
           : 0;
+    const undeclaredDeletionsCount = Array.isArray(receipt.undeclared_deletions)
+      ? receipt.undeclared_deletions.length
+      : typeof recSummary?.undeclared_deletions === "number"
+        ? recSummary.undeclared_deletions
+        : 0;
+    const presStatus = isNonEmptyString(receipt.preservation_status)
+      ? receipt.preservation_status.trim().toUpperCase()
+      : null;
     const preservationPassed =
-      receipt.preservation_passed !== false && deletionsRescued === 0;
+      receipt.preservation_passed === true &&
+      deletionsRescued === 0 &&
+      undeclaredDeletionsCount === 0 &&
+      (presStatus === null || presStatus === "PASS" || presStatus === "PASSED");
     if (!preservationPassed) {
       violations.push({
         code: 13,
         check: "pass3_receipt_preservation",
-        message: `${label} failed deletion preservation (preservation_passed=${JSON.stringify(receipt.preservation_passed ?? null)}, deletions_rescued=${deletionsRescued})`,
+        message: `${label} failed deletion preservation (preservation_passed=${JSON.stringify(receipt.preservation_passed ?? null)}, deletions_rescued=${deletionsRescued}, undeclared_deletions=${undeclaredDeletionsCount})`,
       });
     }
 
     let unresolvedBlockingProbes = 0;
-    if (Array.isArray(receipt.unverified_runtime_probes)) {
+    if (!Array.isArray(receipt.unverified_runtime_probes)) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_unverified_runtime_probes",
+        message: `${label}.unverified_runtime_probes must be an array`,
+      });
+    } else {
       for (const probe of receipt.unverified_runtime_probes) {
         if (
           isPlainObject(probe) &&
@@ -1124,26 +1834,22 @@ function evaluatePass3Receipts(pass3Receipts, violations, batch) {
         ) {
           continue;
         }
+        // Fail closed: blocking === true OR missing/non-boolean blocking field blocks merge
         unresolvedBlockingProbes += 1;
       }
-    } else if (typeof receipt.unverified_runtime_probes === "number") {
-      unresolvedBlockingProbes = Math.max(0, receipt.unverified_runtime_probes);
-    } else if (typeof recSummary?.unverified_runtime === "number") {
-      unresolvedBlockingProbes = Math.max(0, recSummary.unverified_runtime);
-    } else if (typeof counters?.unverified_runtime === "number") {
-      unresolvedBlockingProbes = Math.max(0, counters.unverified_runtime);
-    }
-    if (unresolvedBlockingProbes > 0) {
-      violations.push({
-        code: 13,
-        check: "pass3_receipt_unverified_runtime_probes",
-        message: `${label} has ${unresolvedBlockingProbes} unresolved blocking unverified_runtime_probes entry/entries`,
-      });
+      if (unresolvedBlockingProbes > 0) {
+        violations.push({
+          code: 13,
+          check: "pass3_receipt_unverified_runtime_probes",
+          message: `${label} has ${unresolvedBlockingProbes} unresolved blocking unverified_runtime_probes entry/entries`,
+        });
+      }
     }
 
     const nfStatus = isNonEmptyString(receipt.non_functional_gates_status)
       ? receipt.non_functional_gates_status.trim().toUpperCase()
       : null;
+    let nonFunctionalGatesPassed = false;
     if (
       receipt.non_functional_gates_passed === false ||
       nfStatus === "FAILED" ||
@@ -1154,30 +1860,61 @@ function evaluatePass3Receipts(pass3Receipts, violations, batch) {
         check: "pass3_receipt_non_functional_gates",
         message: `${label} reported failed non-functional gates`,
       });
+    } else if (receipt.non_functional_gates_passed === true) {
+      nonFunctionalGatesPassed = true;
     } else if (
-      nfStatus === "NOT_RECORDED" ||
-      (nfStatus === null && receipt.non_functional_gates_passed === null)
+      nfStatus === "NOT_RECORDED" &&
+      (receipt.non_functional_gates_passed === null || receipt.non_functional_gates_passed === undefined)
     ) {
-      const step5NonFuncPassed =
-        isPlainObject(batch?.loop_receipts?.step5_sha_locked_review) &&
-        batch.loop_receipts.step5_sha_locked_review.non_functional_gates_passed === true;
+      const step5NonFuncPassed = step5Review?.non_functional_gates_passed === true;
       if (!step5NonFuncPassed) {
         violations.push({
           code: 13,
           check: "pass3_receipt_non_functional_gates",
           message: `${label} reported non_functional_gates_status=NOT_RECORDED and step5_sha_locked_review.non_functional_gates_passed is not true`,
         });
+      } else {
+        nonFunctionalGatesPassed = true;
       }
+    } else {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_non_functional_gates",
+        message: `${label} is missing required non_functional_gates_passed === true`,
+      });
+    }
+
+    let migrationCompletenessPassed = false;
+    if (receipt.migration_completeness_passed === false) {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_migration_completeness",
+        message: `${label} reported migration_completeness_passed === false`,
+      });
+    } else if (receipt.migration_completeness_passed === true) {
+      migrationCompletenessPassed = true;
+    } else if (step5Review?.migration_completeness_passed === true) {
+      migrationCompletenessPassed = true;
+    } else {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_migration_completeness",
+        message: `${label} omitted migration_completeness_passed and step5_sha_locked_review.migration_completeness_passed is not true`,
+      });
     }
 
     summary = {
       imported: true,
+      artifact_type: receipt.artifact_type ?? null,
+      mode: receipt.mode ?? null,
       status: receipt.status,
       head_sha: receipt.head_sha,
       head_tree_oid: receipt.head_tree_oid ?? null,
       blocking_findings: blockingFindings,
       unresolved_blocking_probes: unresolvedBlockingProbes,
       preservation_passed: preservationPassed,
+      non_functional_gates_passed: nonFunctionalGatesPassed,
+      migration_completeness_passed: migrationCompletenessPassed,
     };
   }
   return summary;
@@ -1245,7 +1982,13 @@ function validateLedgerHeader(ledger, maxHexLen) {
     throw new GateError(2, "stop_budget must be a JSON object");
   }
   const budget = ledger.stop_budget;
-  for (const field of ["max_diff_loc_per_pr", "max_open_prs", "current_open_prs"]) {
+  for (const field of [
+    "max_diff_loc_per_pr",
+    "max_deleted_loc_per_pr",
+    "max_files_changed",
+    "max_open_prs",
+    "current_open_prs",
+  ]) {
     if (budget[field] !== undefined && !isNonNegativeInteger(budget[field])) {
       throw new GateError(2, `stop_budget.${field} must be a non-negative integer`);
     }
@@ -1259,6 +2002,9 @@ function validateLedgerHeader(ledger, maxHexLen) {
 
   if (ledger.characterization_baseline_sha !== undefined && ledger.characterization_baseline_sha !== null) {
     assertHexSha(ledger.characterization_baseline_sha, "characterization_baseline_sha", maxHexLen);
+  }
+  if (ledger.diagnostic_start_sha !== undefined && ledger.diagnostic_start_sha !== null) {
+    assertHexSha(ledger.diagnostic_start_sha, "diagnostic_start_sha", maxHexLen);
   }
   if (ledger.characterization_baseline_tree !== undefined && ledger.characterization_baseline_tree !== null) {
     assertHexSha(ledger.characterization_baseline_tree, "characterization_baseline_tree", maxHexLen);
@@ -1334,6 +2080,7 @@ function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso, maxHexLen = 
     if (!isNonEmptyString(entry.symbol) || !isNonEmptyString(entry.path)) {
       throw new GateError(2, `chesterton_deletions[${i}] requires non-empty symbol and path`);
     }
+    entry.path = canonicalizeUserRepoRelPath(entry.path, `chesterton_deletions[${i}].path`);
     if (typeof entry.tier !== "string" || !VALID_TIER_RE.test(entry.tier)) {
       throw new GateError(
         2,
@@ -1412,6 +2159,14 @@ function resolveCommitOid(repoDir, ref, { requireCommitObject = false } = {}) {
 function resolveTreeOid(repoDir, commitOid) {
   if (!isNonEmptyString(commitOid)) return null;
   const res = runGit(repoDir, ["rev-parse", "--verify", `${commitOid}^{tree}`], { allowFail: true });
+  return res.ok ? res.stdout.trim() : null;
+}
+
+function resolveTreeObjectOid(repoDir, treeRef) {
+  if (!isNonEmptyString(treeRef)) return null;
+  const typeRes = runGit(repoDir, ["cat-file", "-t", "--", treeRef], { allowFail: true });
+  if (!typeRes.ok || typeRes.stdout.trim() !== "tree") return null;
+  const res = runGit(repoDir, ["rev-parse", "--verify", `${treeRef}^{tree}`], { allowFail: true });
   return res.ok ? res.stdout.trim() : null;
 }
 
@@ -1527,7 +2282,7 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
     }
   }
 
-  // Bind imported pass3-verify-gate.mjs receipts to exact candidate SHA & tree OID
+  // Bind imported pass3-verify-gate.mjs receipts to exact candidate SHA, tree OID, and base SHA
   const candidateTreeOid = candidateOid ? resolveTreeOid(repoDir, candidateOid) : null;
   for (const { label, receipt } of pass3Receipts) {
     const p3HeadOid = resolveCommitOid(repoDir, receipt.head_sha, { requireCommitObject: true });
@@ -1538,8 +2293,25 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
         message: `${label}.head_sha (${JSON.stringify(receipt.head_sha)}) does not match candidate commit (${candidateOid ? candidateOid.slice(0, 12) : "unresolved"})`,
       });
     }
-    if (isNonEmptyString(receipt.head_tree_oid) && candidateTreeOid) {
-      if (receipt.head_tree_oid.toLowerCase() !== candidateTreeOid) {
+    if (isNonEmptyString(receipt.reviewed_sha)) {
+      const p3RevOid = resolveCommitOid(repoDir, receipt.reviewed_sha, { requireCommitObject: true });
+      if (!p3RevOid || (candidateOid && p3RevOid !== candidateOid)) {
+        violations.push({
+          code: 3,
+          check: "pass3_receipt_sha_parity",
+          message: `${label}.reviewed_sha (${JSON.stringify(receipt.reviewed_sha)}) does not match candidate commit (${candidateOid ? candidateOid.slice(0, 12) : "unresolved"})`,
+        });
+      }
+    }
+    if (!isNonEmptyString(receipt.head_tree_oid)) {
+      violations.push({
+        code: 3,
+        check: "pass3_receipt_tree_parity",
+        message: `${label}.head_tree_oid is required to bind imported Pass 3 receipt to candidate commit tree`,
+      });
+    } else if (candidateTreeOid) {
+      const resolvedP3Tree = resolveTreeObjectOid(repoDir, receipt.head_tree_oid);
+      if (!resolvedP3Tree || resolvedP3Tree !== candidateTreeOid) {
         violations.push({
           code: 3,
           check: "pass3_receipt_tree_parity",
@@ -1549,10 +2321,24 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
     }
   }
 
-  let baseOid = null;
-  let baseTreeOid = null;
-  if (ledger.characterization_baseline_sha !== undefined && ledger.characterization_baseline_sha !== null) {
-    const baselineOid = resolveCommitOid(repoDir, ledger.characterization_baseline_sha, {
+  let baselineOid = null;
+  let baselineTreeOid = null;
+  let branchOid = null;
+  let prMergeBaseOid = null;
+  let baselineMergeBaseOid = null;
+  const hasBaselineSha =
+    ledger.characterization_baseline_sha !== undefined && ledger.characterization_baseline_sha !== null;
+  const hasBaseBranch = isNonEmptyString(ledger.base_branch);
+
+  if (!hasBaselineSha && !hasBaseBranch) {
+    throw new GateError(
+      2,
+      "Ledger must specify either characterization_baseline_sha or base_branch",
+    );
+  }
+
+  if (hasBaselineSha) {
+    baselineOid = resolveCommitOid(repoDir, ledger.characterization_baseline_sha, {
       requireCommitObject: true,
     });
     if (!baselineOid) {
@@ -1562,8 +2348,7 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
         message: `characterization_baseline_sha (${JSON.stringify(ledger.characterization_baseline_sha)}) is not a valid git commit`,
       });
     } else {
-      baseOid = baselineOid;
-      baseTreeOid = resolveTreeOid(repoDir, baselineOid);
+      baselineTreeOid = resolveTreeOid(repoDir, baselineOid);
       if (migrateOid && !isAncestor(repoDir, baselineOid, migrateOid)) {
         violations.push({
           code: 3,
@@ -1575,48 +2360,104 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
         ledger.characterization_baseline_tree !== undefined &&
         ledger.characterization_baseline_tree !== null
       ) {
-        if (baseTreeOid !== ledger.characterization_baseline_tree.toLowerCase()) {
+        const resolvedLedgerBaselineTree = resolveTreeObjectOid(
+          repoDir,
+          ledger.characterization_baseline_tree,
+        );
+        if (!resolvedLedgerBaselineTree || baselineTreeOid !== resolvedLedgerBaselineTree) {
           violations.push({
             code: 3,
             check: "baseline_tree_parity",
-            message: `characterization_baseline_tree (${JSON.stringify(ledger.characterization_baseline_tree)}) does not match baseline commit tree (${JSON.stringify(baseTreeOid)})`,
+            message: `characterization_baseline_tree (${JSON.stringify(ledger.characterization_baseline_tree)}) does not match baseline commit tree (${JSON.stringify(baselineTreeOid)})`,
           });
         }
       }
     }
-  } else if (isNonEmptyString(ledger.base_branch)) {
-    const branchOid = resolveCommitOid(repoDir, ledger.base_branch);
+  }
+
+  if (hasBaseBranch) {
+    branchOid = resolveCommitOid(repoDir, ledger.base_branch);
     if (!branchOid) {
       violations.push({
         code: 3,
         check: "git_base_branch",
         message: `base_branch (${JSON.stringify(ledger.base_branch)}) could not be resolved to a commit`,
       });
-    } else if (candidateOid) {
-      const mb = runGit(repoDir, ["merge-base", branchOid, candidateOid], { allowFail: true });
-      if (!mb.ok || !mb.stdout.trim()) {
-        violations.push({
-          code: 3,
-          check: "git_base_branch",
-          message: `Could not compute merge-base between base_branch "${ledger.base_branch}" and candidate commit`,
-        });
-      } else {
-        baseOid = mb.stdout.trim();
-        baseTreeOid = resolveTreeOid(repoDir, baseOid);
-        if (migrateOid && !isAncestor(repoDir, baseOid, migrateOid)) {
+    } else {
+      if (candidateOid) {
+        const mb = runGit(repoDir, ["merge-base", branchOid, candidateOid], { allowFail: true });
+        if (!mb.ok || !mb.stdout.trim()) {
           violations.push({
             code: 3,
-            check: "git_ancestry_baseline_to_migrate",
-            message: `base_branch merge-base (${baseOid.slice(0, 12)}) is not an ancestor of step1_migrate_sha (${migrateOid.slice(0, 12)})`,
+            check: "git_base_branch",
+            message: `Could not compute merge-base between base_branch "${ledger.base_branch}" and candidate commit`,
           });
+        } else {
+          prMergeBaseOid = mb.stdout.trim();
+          if (!hasBaselineSha && migrateOid && !isAncestor(repoDir, prMergeBaseOid, migrateOid)) {
+            violations.push({
+              code: 3,
+              check: "git_ancestry_baseline_to_migrate",
+              message: `base_branch merge-base (${prMergeBaseOid.slice(0, 12)}) is not an ancestor of step1_migrate_sha (${migrateOid.slice(0, 12)})`,
+            });
+          }
+        }
+      }
+      if (baselineOid) {
+        const bmb = runGit(repoDir, ["merge-base", branchOid, baselineOid], { allowFail: true });
+        if (!bmb.ok || !bmb.stdout.trim()) {
+          violations.push({
+            code: 3,
+            check: "git_base_branch",
+            message: `Could not compute merge-base between base_branch "${ledger.base_branch}" and characterization_baseline_sha`,
+          });
+        } else {
+          baselineMergeBaseOid = bmb.stdout.trim();
         }
       }
     }
-  } else {
-    throw new GateError(
-      2,
-      "Ledger must specify either characterization_baseline_sha or base_branch",
-    );
+  }
+
+  const baseOid = prMergeBaseOid ?? baselineOid;
+  const baseTreeOid = baselineTreeOid ?? (baseOid ? resolveTreeOid(repoDir, baseOid) : null);
+
+  // Verify base_sha / merge_base_sha on imported Pass 3 receipts when present
+  for (const { label, receipt } of pass3Receipts) {
+    if (isNonEmptyString(receipt.merge_base_sha)) {
+      const recMbOid = resolveCommitOid(repoDir, receipt.merge_base_sha, {
+        requireCommitObject: true,
+      });
+      if (!recMbOid || (baseOid && recMbOid !== baseOid)) {
+        violations.push({
+          code: 3,
+          check: "pass3_receipt_base_parity",
+          message: `${label}.merge_base_sha (${JSON.stringify(receipt.merge_base_sha)}) does not match PR merge-base (${baseOid ? baseOid.slice(0, 12) : "unresolved"})`,
+        });
+      }
+    }
+    if (isNonEmptyString(receipt.base_sha)) {
+      const recBaseOid = resolveCommitOid(repoDir, receipt.base_sha, {
+        requireCommitObject: true,
+      });
+      let baseMatches = false;
+      if (recBaseOid && baseOid) {
+        if (recBaseOid === baseOid || (branchOid && recBaseOid === branchOid)) {
+          baseMatches = true;
+        } else if (candidateOid) {
+          const mbCheck = runGit(repoDir, ["merge-base", recBaseOid, candidateOid], { allowFail: true });
+          if (mbCheck.ok && mbCheck.stdout.trim() === baseOid) {
+            baseMatches = true;
+          }
+        }
+      }
+      if (!recBaseOid || (baseOid && !baseMatches)) {
+        violations.push({
+          code: 3,
+          check: "pass3_receipt_base_parity",
+          message: `${label}.base_sha (${JSON.stringify(receipt.base_sha)}) does not reconcile with PR base (${baseOid ? baseOid.slice(0, 12) : "unresolved"})`,
+        });
+      }
+    }
   }
 
   // Bind step2 / step4 verification receipts to exact tested commit SHA and tree OIDs
@@ -1638,7 +2479,8 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
     }
     if (isNonEmptyString(rec.tested_tree_oid) && expectedOid) {
       const expectedTree = resolveTreeOid(repoDir, expectedOid);
-      if (rec.tested_tree_oid.toLowerCase() !== expectedTree) {
+      const resolvedTestedTree = resolveTreeObjectOid(repoDir, rec.tested_tree_oid);
+      if (!resolvedTestedTree || resolvedTestedTree !== expectedTree) {
         violations.push({
           code: 3,
           check: "verify_receipt_tree_parity",
@@ -1647,7 +2489,8 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
       }
     }
     if (isNonEmptyString(rec.baseline_tree_oid) && baseTreeOid) {
-      if (rec.baseline_tree_oid.toLowerCase() !== baseTreeOid) {
+      const resolvedRecBaseTree = resolveTreeObjectOid(repoDir, rec.baseline_tree_oid);
+      if (!resolvedRecBaseTree || resolvedRecBaseTree !== baseTreeOid) {
         violations.push({
           code: 3,
           check: "baseline_tree_parity",
@@ -1661,6 +2504,10 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
     violations,
     shas: {
       base_sha: baseOid,
+      pr_merge_base_sha: prMergeBaseOid,
+      base_branch_tip_sha: branchOid,
+      characterization_baseline_sha: baselineOid,
+      baseline_merge_base_sha: baselineMergeBaseOid,
       step1_migrate_sha: migrateOid,
       step3_delete_sha: deleteOid,
       candidate_sha: candidateOid,
@@ -1669,8 +2516,41 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
   };
 }
 
+function getWorkingTreeDirtyPaths(repoDir) {
+  const res = runGit(repoDir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
+  const tokens = res.stdout.split("\0");
+  const dirty = [];
+  for (let i = 0; i < tokens.length; i += 1) {
+    const entry = tokens[i];
+    if (!entry || entry.length < 4) continue;
+    const x = entry[0];
+    const y = entry[1];
+    const relPath = normalizePosixPath(entry.slice(3));
+    if (x === "R" || x === "C" || y === "R" || y === "C") {
+      i += 1;
+    }
+    if (!relPath || relPath === ".scratch" || relPath.startsWith(".scratch/")) {
+      continue;
+    }
+    dirty.push(relPath);
+  }
+  return dirty;
+}
+
 function getChangedFiles(repoDir, baseSha, headSha) {
-  const res = runGit(repoDir, ["diff", "--name-only", "--no-renames", "-z", `${baseSha}..${headSha}`]);
+  const res = runGit(repoDir, [
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.fsmonitor=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--name-only",
+    "--no-renames",
+    "-z",
+    `${baseSha}..${headSha}`,
+  ]);
   return res.stdout
     .split("\0")
     .filter((p) => p.length > 0)
@@ -1678,11 +2558,56 @@ function getChangedFiles(repoDir, baseSha, headSha) {
 }
 
 function getDeletedFiles(repoDir, baseSha, headSha) {
-  const res = runGit(repoDir, ["diff", "--diff-filter=D", "--name-only", "-z", `${baseSha}..${headSha}`]);
+  const res = runGit(repoDir, [
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.fsmonitor=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-renames",
+    "--diff-filter=D",
+    "--name-only",
+    "-z",
+    `${baseSha}..${headSha}`,
+  ]);
   return res.stdout
     .split("\0")
     .filter((p) => p.length > 0)
     .map((p) => normalizePosixPath(p));
+}
+
+function getIntermediateDeletedBaselineFiles(repoDir, baseSha, headSha) {
+  if (baseSha === headSha) return [];
+  const logRes = runGit(
+    repoDir,
+    [
+      "-c",
+      "diff.external=",
+      "-c",
+      "core.fsmonitor=false",
+      "log",
+      "--no-renames",
+      "--diff-filter=D",
+      "--name-only",
+      "-z",
+      "--format=",
+      `${baseSha}..${headSha}`,
+    ],
+    { allowFail: true },
+  );
+  if (!logRes.ok || !logRes.stdout) return [];
+  const rawDeleted = new Set(
+    logRes.stdout
+      .split("\0")
+      .map((p) => p.replace(/^\n+|\n+$/g, ""))
+      .filter((p) => p.length > 0)
+      .map((p) => normalizePosixPath(p)),
+  );
+  if (rawDeleted.size === 0) return [];
+  const basePaths = getCommittedTreePaths(repoDir, baseSha);
+  return [...rawDeleted].filter((p) => basePaths.has(p));
 }
 
 function validateVerifyReceipt(receipt, stepName, maxAllowedCoverageDropPp, violations) {
@@ -1755,27 +2680,34 @@ function checkLoopExpandContractAndChesterton(
   effectiveMode,
   pass3Receipts,
   allowlist,
+  allowHistoricalSha = false,
+  nowMs = Date.now(),
+  ledgerPath = null,
 ) {
   const violations = [];
   const receipts = batch.loop_receipts;
   const targetSha = shas.candidate_sha ?? shas.step3_delete_sha;
-  const changedFiles = getChangedFiles(repoDir, shas.base_sha, targetSha);
+  const prDiffBaseSha = shas.pr_merge_base_sha ?? shas.base_sha;
+  const baselineLockSha = shas.characterization_baseline_sha ?? shas.base_sha;
+  const changedFiles = getChangedFiles(repoDir, prDiffBaseSha, targetSha);
   const changedFileSet = new Set(changedFiles);
 
   const pass3Summary = evaluatePass3Receipts(pass3Receipts, violations, batch);
 
   if (effectiveMode === "diagnostic_noop") {
+    const dirtyPaths = allowHistoricalSha ? [] : getWorkingTreeDirtyPaths(repoDir);
     const hasEdits =
-      shas.step1_migrate_sha !== shas.base_sha ||
-      shas.step3_delete_sha !== shas.base_sha ||
-      targetSha !== shas.base_sha ||
+      shas.step1_migrate_sha !== prDiffBaseSha ||
+      shas.step3_delete_sha !== prDiffBaseSha ||
+      targetSha !== prDiffBaseSha ||
       changedFiles.length > 0 ||
-      batch.chesterton_deletions.length > 0;
+      batch.chesterton_deletions.length > 0 ||
+      dirtyPaths.length > 0;
     if (hasEdits) {
       violations.push({
         code: 13,
         check: "diagnostic_noop_has_edits",
-        message: `Batch "${batch.batch_id}" declares mode "diagnostic_noop" but contains committed edits or deletions (${changedFiles.length} changed file(s), ${batch.chesterton_deletions.length} deletion(s))`,
+        message: `Batch "${batch.batch_id}" declares mode "diagnostic_noop" but contains committed or working-tree edits (${changedFiles.length} changed file(s), ${batch.chesterton_deletions.length} deletion(s), ${dirtyPaths.length} dirty path(s))`,
       });
     }
     if (!hasDiagnosticEvidence(ledger, batch)) {
@@ -1789,8 +2721,8 @@ function checkLoopExpandContractAndChesterton(
   }
 
   const hasEdits =
-    shas.step1_migrate_sha !== shas.base_sha ||
-    targetSha !== shas.base_sha ||
+    shas.step1_migrate_sha !== prDiffBaseSha ||
+    targetSha !== prDiffBaseSha ||
     changedFiles.length > 0 ||
     batch.chesterton_deletions.length > 0;
 
@@ -1816,6 +2748,57 @@ function checkLoopExpandContractAndChesterton(
     }
   }
 
+  // Reject non-test, contract/DDL, or deletion edits smuggled inside mergeBase..characterization_baseline_sha
+  if (
+    shas.characterization_baseline_sha &&
+    shas.baseline_merge_base_sha &&
+    shas.baseline_merge_base_sha !== shas.characterization_baseline_sha
+  ) {
+    const baselineDeleted = getDeletedFiles(
+      repoDir,
+      shas.baseline_merge_base_sha,
+      shas.characterization_baseline_sha,
+    );
+    if (baselineDeleted.length > 0) {
+      violations.push({
+        code: 13,
+        check: "baseline_commit_contains_deletions",
+        message: `characterization_baseline_sha (${shas.characterization_baseline_sha.slice(0, 12)}) deleted ${baselineDeleted.length} file(s) relative to base_branch: ${baselineDeleted.slice(0, 5).join(", ")}`,
+      });
+    }
+    const baselineChanged = getChangedFiles(
+      repoDir,
+      shas.baseline_merge_base_sha,
+      shas.characterization_baseline_sha,
+    );
+    const nonTestBaselineEdits = [];
+    for (const relPath of baselineChanged) {
+      const kind = classifyReleasedContractPath(
+        repoDir,
+        shas.baseline_merge_base_sha,
+        shas.characterization_baseline_sha,
+        relPath,
+      );
+      if (kind !== null) {
+        violations.push({
+          code: 13,
+          check: "baseline_commit_contains_contract_or_ddl",
+          message: `characterization_baseline_sha (${shas.characterization_baseline_sha.slice(0, 12)}) modifies ${kind} "${relPath}" relative to base_branch; baseline commits may add characterization tests/fixtures only`,
+        });
+      }
+      if (!isAllowedBaselineTestPath(relPath)) {
+        nonTestBaselineEdits.push(relPath);
+      }
+    }
+    if (nonTestBaselineEdits.length > 0) {
+      violations.push({
+        code: 13,
+        check: "baseline_commit_non_test_edits",
+        message: `characterization_baseline_sha (${shas.characterization_baseline_sha.slice(0, 12)}) modifies ${nonTestBaselineEdits.length} non-test file(s) relative to base_branch: ${nonTestBaselineEdits.slice(0, 5).join(", ")}`,
+      });
+    }
+  }
+
   validateVerifyReceipt(
     receipts.step2_verify_after_migrate,
     "step2_verify_after_migrate",
@@ -1829,21 +2812,26 @@ function checkLoopExpandContractAndChesterton(
     violations,
   );
 
-  if (batch.chesterton_deletions.length > 0 && shas.step1_migrate_sha === shas.step3_delete_sha) {
+  // Reconcile actual git-deleted files across ALL commits (not only same-commit batches)
+  const deletedFiles = getDeletedFiles(repoDir, prDiffBaseSha, targetSha);
+  const nonQuarantinedDeletions = batch.chesterton_deletions.filter(
+    (d) => d.tier !== "tier2_quarantined",
+  );
+
+  if (
+    (nonQuarantinedDeletions.length > 0 || deletedFiles.length > 0) &&
+    shas.step1_migrate_sha === shas.step3_delete_sha
+  ) {
     violations.push({
       code: 13,
       check: "separate_migrate_and_delete_commits",
       message:
-        "Batch contains chesterton_deletions[] but step1_migrate_sha equals step3_delete_sha; delete must occur in a separate commit after Verify #1",
+        "Batch contains non-quarantined deletions (or git-deleted files) but step1_migrate_sha equals step3_delete_sha; delete must occur in a separate commit after Verify #1",
     });
   }
 
-  // Reconcile actual git-deleted files across ALL commits (not only same-commit batches)
-  const deletedFiles = getDeletedFiles(repoDir, shas.base_sha, targetSha);
   const declaredDeletedPaths = new Set(
-    batch.chesterton_deletions
-      .filter((d) => d.tier !== "tier2_quarantined")
-      .map((d) => normalizePosixPath(d.path)),
+    nonQuarantinedDeletions.map((d) => normalizePosixPath(d.path)),
   );
   const undeclaredDeletedFiles = deletedFiles.filter((p) => !declaredDeletedPaths.has(p));
   if (undeclaredDeletedFiles.length > 0) {
@@ -1855,7 +2843,13 @@ function checkLoopExpandContractAndChesterton(
   }
 
   if (shas.step1_migrate_sha !== shas.step3_delete_sha) {
-    const earlyDeletedFiles = getDeletedFiles(repoDir, shas.base_sha, shas.step1_migrate_sha);
+    const earlyDeletedEndpoint = getDeletedFiles(repoDir, prDiffBaseSha, shas.step1_migrate_sha);
+    const earlyDeletedIntermediate = getIntermediateDeletedBaselineFiles(
+      repoDir,
+      prDiffBaseSha,
+      shas.step1_migrate_sha,
+    );
+    const earlyDeletedFiles = [...new Set([...earlyDeletedEndpoint, ...earlyDeletedIntermediate])];
     if (earlyDeletedFiles.length > 0) {
       violations.push({
         code: 13,
@@ -1875,17 +2869,30 @@ function checkLoopExpandContractAndChesterton(
       });
     }
   } else {
+    if (
+      review.review_status === "PENDING_INDEPENDENT_REVIEW" ||
+      review.independent_review_pending === true
+    ) {
+      violations.push({
+        code: 13,
+        check: "pending_independent_review",
+        message: "step5_sha_locked_review is marked PENDING_INDEPENDENT_REVIEW; independent review must complete before merge",
+      });
+    }
     for (const flag of [
       "migration_completeness_passed",
       "deletion_preservation_passed",
       "non_functional_gates_passed",
     ]) {
-      const effectiveVal =
-        review[flag] !== undefined
-          ? review[flag]
-          : flag === "deletion_preservation_passed" && pass3Summary
-            ? pass3Summary.preservation_passed
-            : review[flag];
+      const fallbackFromPass3 =
+        pass3Summary && flag === "deletion_preservation_passed"
+          ? pass3Summary.preservation_passed
+          : pass3Summary && flag === "migration_completeness_passed"
+            ? pass3Summary.migration_completeness_passed
+            : pass3Summary && flag === "non_functional_gates_passed"
+              ? pass3Summary.non_functional_gates_passed
+              : undefined;
+      const effectiveVal = review[flag] !== undefined ? review[flag] : fallbackFromPass3;
       if (effectiveVal !== true) {
         violations.push({
           code: 13,
@@ -1897,27 +2904,45 @@ function checkLoopExpandContractAndChesterton(
   }
 
   // Independently verify locked_baseline_test_paths exist at baseline and were not modified in ANY commit
+  const postBaselineChangedSet =
+    baselineLockSha === prDiffBaseSha
+      ? changedFileSet
+      : new Set(getChangedFiles(repoDir, baselineLockSha, targetSha));
   for (const locked of lockedBaselineTestPaths) {
-    const existsAtBase = runGit(repoDir, ["ls-tree", "-z", shas.base_sha, "--", locked], {
+    const existsAtBase = runGit(repoDir, ["ls-tree", "-z", baselineLockSha, "--", locked], {
       allowFail: true,
     });
-    if (!existsAtBase.ok || existsAtBase.stdout.trim().length === 0) {
+    const lsEntry = existsAtBase.ok
+      ? existsAtBase.stdout.split("\0").find((e) => e.length > 0) ?? ""
+      : "";
+    if (!lsEntry) {
       violations.push({
         code: 13,
         check: "locked_baseline_tests_missing",
-        message: `Locked characterization baseline test "${locked}" does not exist at baseline commit ${shas.base_sha.slice(0, 12)}`,
+        message: `Locked characterization baseline test "${locked}" does not exist at baseline commit ${baselineLockSha.slice(0, 12)}`,
+      });
+      continue;
+    }
+    const tabIdx = lsEntry.indexOf("\t");
+    const lsMeta = tabIdx !== -1 ? lsEntry.slice(0, tabIdx).trim().split(/\s+/) : [];
+    const [lsMode, lsType] = lsMeta;
+    if (lsType !== "blob" || (lsMode !== "100644" && lsMode !== "100755")) {
+      violations.push({
+        code: 13,
+        check: "locked_baseline_tests_non_regular",
+        message: `Locked characterization baseline test "${locked}" at ${baselineLockSha.slice(0, 12)} must be a regular file (100644/100755), got mode=${JSON.stringify(lsMode ?? null)} type=${JSON.stringify(lsType ?? null)}`,
       });
       continue;
     }
     const touchingLog = runGit(
       repoDir,
-      ["log", "--full-history", "--format=%H", `${shas.base_sha}..${targetSha}`, "--", locked],
+      ["log", "--full-history", "--format=%H", `${baselineLockSha}..${targetSha}`, "--", locked],
       { allowFail: true },
     );
     const touchingCommits = touchingLog.ok
       ? touchingLog.stdout.split(/\r?\n/).filter((line) => line.trim().length > 0)
       : [];
-    if (changedFileSet.has(locked) || touchingCommits.length > 0) {
+    if (postBaselineChangedSet.has(locked) || touchingCommits.length > 0) {
       const commitHint =
         touchingCommits.length > 0
           ? ` (touched by commit ${touchingCommits[0].slice(0, 12)})`
@@ -1925,7 +2950,7 @@ function checkLoopExpandContractAndChesterton(
       violations.push({
         code: 13,
         check: "locked_baseline_tests_immutable",
-        message: `Locked characterization baseline test "${locked}" was modified in ${shas.base_sha.slice(0, 12)}..${targetSha.slice(0, 12)}${commitHint}`,
+        message: `Locked characterization baseline test "${locked}" was modified in ${baselineLockSha.slice(0, 12)}..${targetSha.slice(0, 12)}${commitHint}`,
       });
     }
   }
@@ -1947,9 +2972,14 @@ function checkLoopExpandContractAndChesterton(
     }
   }
 
+  const isContractGoverned =
+    ledger.release_status === "released" ||
+    batch.explicit_contract_promise === true ||
+    isNonEmptyString(batch.explicit_contract_promise_ref);
+
   if (ledger.release_status === "released" && batch.expand_contract_stage === "in_place_prerelease") {
     for (const relPath of changedFiles) {
-      const kind = classifyReleasedContractPath(repoDir, shas.base_sha, targetSha, relPath);
+      const kind = classifyReleasedContractPath(repoDir, prDiffBaseSha, targetSha, relPath);
       if (kind !== null) {
         violations.push({
           code: 13,
@@ -1960,13 +2990,117 @@ function checkLoopExpandContractAndChesterton(
     }
   }
 
-  // Released (or explicitly promised) contract batches MUST carry prior switch & drain proof
+  // Under released (or explicit contract promise), reject destructive DDL & public contract/SDK removals during expand/backfill/switch
   if (
-    batch.expand_contract_stage === "contract" &&
-    (ledger.release_status === "released" ||
-      batch.explicit_contract_promise === true ||
-      isNonEmptyString(batch.explicit_contract_promise_ref))
+    isContractGoverned &&
+    (batch.expand_contract_stage === "expand" ||
+      batch.expand_contract_stage === "backfill" ||
+      batch.expand_contract_stage === "switch")
   ) {
+    const deletedSet = new Set(deletedFiles);
+    const hasHumanMigrationJudgment =
+      isNonEmptyString(batch.migration_judgment_ref) ||
+      isNonEmptyString(batch.human_migration_review_ref);
+
+    for (const relPath of changedFiles) {
+      const kind = classifyReleasedContractPath(repoDir, prDiffBaseSha, targetSha, relPath);
+      if (kind === null) continue;
+
+      if (deletedSet.has(relPath)) {
+        violations.push({
+          code: 13,
+          check: "released_contract_removal_in_expand",
+          message: `Cannot delete ${kind} "${relPath}" during stage "${batch.expand_contract_stage}" under release_status "${ledger.release_status}"; retire in stage "contract" with resolved contract_proof`,
+        });
+        continue;
+      }
+
+      if (/(?:^|\/)package\.json$/i.test(relPath)) {
+        const pkg = inspectPackageJsonContractDiff(repoDir, prDiffBaseSha, targetSha, relPath);
+        if (pkg.removals.length > 0) {
+          violations.push({
+            code: 13,
+            check: "released_contract_removal_in_expand",
+            message: `Breaking package.json contract removal in "${relPath}" during stage "${batch.expand_contract_stage}": ${pkg.removals.join(", ")}`,
+          });
+        }
+        continue;
+      }
+
+      if (/\.prisma$/i.test(relPath)) {
+        const beforePrisma = readCommittedText(repoDir, prDiffBaseSha, relPath) ?? "";
+        const afterPrisma = readCommittedText(repoDir, targetSha, relPath) ?? "";
+        const prismaRemovals = inspectPrismaRemovals(beforePrisma, afterPrisma);
+        if (prismaRemovals.length > 0) {
+          violations.push({
+            code: 13,
+            check: "released_destructive_ddl_in_expand",
+            message: `Destructive Prisma schema removal in "${relPath}" during stage "${batch.expand_contract_stage}": ${prismaRemovals.join(", ")}`,
+          });
+        }
+        continue;
+      }
+
+      if (/\.sql$/i.test(relPath)) {
+        const { beforeStmts, afterStmts, added } = getChangedSqlStatements(
+          repoDir,
+          prDiffBaseSha,
+          targetSha,
+          relPath,
+        );
+        const beforeTables = new Map();
+        for (const s of beforeStmts) {
+          const parsed = extractCreateTableColumns(s);
+          if (parsed) beforeTables.set(parsed.tableName, parsed.cols);
+        }
+        for (const s of afterStmts) {
+          const parsed = extractCreateTableColumns(s);
+          if (parsed && beforeTables.has(parsed.tableName)) {
+            const oldCols = beforeTables.get(parsed.tableName);
+            const droppedCols = [...oldCols].filter((c) => !parsed.cols.has(c));
+            if (droppedCols.length > 0) {
+              violations.push({
+                code: 13,
+                check: "released_destructive_ddl_in_expand",
+                message: `Declarative DDL "${relPath}" drops column(s) (${droppedCols.join(", ")}) from table "${parsed.tableName}" during stage "${batch.expand_contract_stage}"`,
+              });
+            }
+          }
+        }
+        for (const stmt of added) {
+          const cls = classifySqlStatementForExpand(stmt);
+          if (cls === "destructive") {
+            violations.push({
+              code: 13,
+              check: "released_destructive_ddl_in_expand",
+              message: `Destructive or narrowing SQL in "${relPath}" during stage "${batch.expand_contract_stage}": ${stmt.slice(0, 120)}`,
+            });
+          } else if (cls === "unclassifiable" && !hasHumanMigrationJudgment) {
+            violations.push({
+              code: 13,
+              check: "released_unclassifiable_sql_requires_human_judgment",
+              message: `Unclassifiable SQL in "${relPath}" during stage "${batch.expand_contract_stage}" requires explicit human migration judgment (migration_judgment_ref or route_queue[]): ${stmt.slice(0, 120)}`,
+            });
+          }
+        }
+        continue;
+      }
+
+      if (kind === "ddl" && /\.(?:py|rb|[mc]?[jt]s)$/i.test(relPath)) {
+        const hits = inspectCodeMigrationDestructiveOps(repoDir, prDiffBaseSha, targetSha, relPath);
+        if (hits.length > 0) {
+          violations.push({
+            code: 13,
+            check: "released_destructive_ddl_in_expand",
+            message: `Destructive migration operation(s) (${hits.join(", ")}) in "${relPath}" during stage "${batch.expand_contract_stage}"`,
+          });
+        }
+      }
+    }
+  }
+
+  // Released (or explicitly promised) contract batches MUST carry resolved prior expand deployment & grounded switch/drain proof
+  if (batch.expand_contract_stage === "contract" && isContractGoverned) {
     const proof = isPlainObject(batch.contract_proof) ? batch.contract_proof : batch;
     const missing = [];
     const expandBatchId = isNonEmptyString(proof.expand_batch_id)
@@ -1974,39 +3108,175 @@ function checkLoopExpandContractAndChesterton(
       : null;
     const transitionId = isNonEmptyString(proof.transition_id)
       ? proof.transition_id.trim()
-      : null;
-    if (!expandBatchId && !transitionId) {
-      missing.push("expand_batch_id or transition_id");
-    } else if (expandBatchId) {
+      : isNonEmptyString(batch.transition_id)
+        ? batch.transition_id.trim()
+        : null;
+
+    if (!transitionId) {
+      missing.push("non-empty transition_id tying contract to its logical transition");
+    }
+
+    let resolvedPriorExpandOid = null;
+    if (expandBatchId) {
       if (expandBatchId === batch.batch_id) {
         missing.push("expand_batch_id must reference a prior batch (cannot reference self)");
       } else {
         const priorBatch = ledger.pr_batches.find(
           (item) => isPlainObject(item) && item.batch_id === expandBatchId,
         );
-        if (priorBatch && priorBatch.expand_contract_stage === "contract") {
-          missing.push(`expand_batch_id "${expandBatchId}" cannot reference another contract batch`);
+        if (!priorBatch) {
+          missing.push(`expand_batch_id "${expandBatchId}" not found in pr_batches[]`);
+        } else {
+          if (
+            priorBatch.expand_contract_stage !== "expand" &&
+            priorBatch.expand_contract_stage !== "backfill" &&
+            priorBatch.expand_contract_stage !== "switch"
+          ) {
+            missing.push(
+              `expand_batch_id "${expandBatchId}" must be a prior expand/backfill/switch batch (got stage "${priorBatch.expand_contract_stage}")`,
+            );
+          }
+          if (priorBatch.pr_status !== "MERGED") {
+            missing.push(
+              `prior batch "${expandBatchId}" must be MERGED before contract (got pr_status=${JSON.stringify(priorBatch.pr_status ?? null)})`,
+            );
+          }
+          const priorTransitionId = isNonEmptyString(priorBatch.transition_id)
+            ? priorBatch.transition_id.trim()
+            : isPlainObject(priorBatch.contract_proof) &&
+                isNonEmptyString(priorBatch.contract_proof.transition_id)
+              ? priorBatch.contract_proof.transition_id.trim()
+              : null;
+          if (transitionId && priorTransitionId !== transitionId) {
+            missing.push(
+              `prior batch "${expandBatchId}" transition_id (${JSON.stringify(priorTransitionId)}) does not match contract transition_id (${JSON.stringify(transitionId)})`,
+            );
+          }
+          const priorRawSha = isPlainObject(priorBatch.loop_receipts)
+            ? (priorBatch.loop_receipts.candidate_sha ??
+              priorBatch.loop_receipts.step3_delete_sha ??
+              priorBatch.loop_receipts.step1_migrate_sha)
+            : null;
+          const priorOid = resolveCommitOid(repoDir, priorRawSha, { requireCommitObject: true });
+          if (!priorOid || !isAncestor(repoDir, priorOid, shas.step1_migrate_sha) || priorOid === targetSha) {
+            missing.push(
+              `prior batch "${expandBatchId}" commit (${JSON.stringify(priorRawSha)}) must resolve to a git commit strictly preceding contract`,
+            );
+          } else {
+            resolvedPriorExpandOid = priorOid;
+          }
         }
       }
     }
+
     if (proof.switch_verified !== true) {
       missing.push("switch_verified === true");
     }
     if (proof.drain_completed !== true) {
       missing.push("drain_completed === true");
     }
-    const hasDeploymentRef =
-      isNonEmptyString(proof.deployment_proof_ref) ||
-      isNonEmptyString(proof.drain_proof_ref) ||
-      isNonEmptyString(proof.rollout_proof_ref);
-    if (!hasDeploymentRef) {
-      missing.push("non-empty deployment_proof_ref");
+
+    const deployRef = isNonEmptyString(proof.deployment_proof_ref)
+      ? proof.deployment_proof_ref.trim()
+      : isNonEmptyString(proof.drain_proof_ref)
+        ? proof.drain_proof_ref.trim()
+        : isNonEmptyString(proof.rollout_proof_ref)
+          ? proof.rollout_proof_ref.trim()
+          : null;
+
+    if (!deployRef) {
+      missing.push("resolvable deployment_proof_ref JSON receipt");
+    } else {
+      const candidatePaths = isAbsolute(deployRef)
+        ? [deployRef]
+        : [
+            resolve(repoDir, deployRef),
+            ...(ledgerPath ? [resolve(dirname(ledgerPath), deployRef)] : []),
+          ];
+      const existingPath = candidatePaths.find((p) => existsSync(p) && statSync(p).isFile());
+      if (!existingPath) {
+        missing.push(`deployment_proof_ref "${deployRef}" could not be resolved to an existing receipt file`);
+      } else {
+        let deployReceipt = null;
+        try {
+          deployReceipt = JSON.parse(readFileSync(existingPath, "utf8"));
+        } catch {
+          deployReceipt = null;
+        }
+        if (!isPlainObject(deployReceipt)) {
+          missing.push(`deployment_proof_ref "${deployRef}" must contain a valid JSON object`);
+        } else {
+          if (transitionId && deployReceipt.transition_id !== transitionId) {
+            missing.push(
+              `deployment receipt transition_id (${JSON.stringify(deployReceipt.transition_id ?? null)}) must match "${transitionId}"`,
+            );
+          }
+          const rawExpandSha =
+            deployReceipt.expand_sha ??
+            deployReceipt.deployed_sha ??
+            deployReceipt.deployed_revision ??
+            null;
+          const receiptExpandOid = resolveCommitOid(repoDir, rawExpandSha, {
+            requireCommitObject: true,
+          });
+          if (
+            !receiptExpandOid ||
+            !isAncestor(repoDir, receiptExpandOid, shas.step1_migrate_sha) ||
+            receiptExpandOid === targetSha
+          ) {
+            missing.push(
+              `deployment receipt expand_sha (${JSON.stringify(rawExpandSha)}) must resolve to an ancestral deployed commit strictly preceding contract`,
+            );
+          } else if (resolvedPriorExpandOid && receiptExpandOid !== resolvedPriorExpandOid) {
+            missing.push(
+              `deployment receipt expand_sha (${receiptExpandOid.slice(0, 12)}) does not match prior expand batch commit (${resolvedPriorExpandOid.slice(0, 12)})`,
+            );
+          }
+          if (!isNonEmptyString(deployReceipt.target_environment)) {
+            missing.push("deployment receipt target_environment");
+          }
+          if (deployReceipt.switch_verified !== true || !isNonEmptyString(deployReceipt.switch_observation)) {
+            missing.push("deployment receipt switch_verified === true and non-empty switch_observation");
+          }
+          if (deployReceipt.drain_completed !== true || !isNonEmptyString(deployReceipt.drain_observation)) {
+            missing.push("deployment receipt drain_completed === true and non-empty drain_observation");
+          }
+          let switchMs = null;
+          let drainMs = null;
+          try {
+            switchMs = parseStrictRfc3339Ms(
+              deployReceipt.switch_verified_at_utc,
+              "deployment receipt switch_verified_at_utc",
+            );
+            if (switchMs > nowMs + MAX_CLOCK_SKEW_MS) {
+              missing.push("deployment receipt switch_verified_at_utc cannot be in the future");
+            }
+          } catch {
+            missing.push("deployment receipt valid switch_verified_at_utc timestamp");
+          }
+          try {
+            drainMs = parseStrictRfc3339Ms(
+              deployReceipt.drain_completed_at_utc,
+              "deployment receipt drain_completed_at_utc",
+            );
+            if (drainMs > nowMs + MAX_CLOCK_SKEW_MS) {
+              missing.push("deployment receipt drain_completed_at_utc cannot be in the future");
+            }
+          } catch {
+            missing.push("deployment receipt valid drain_completed_at_utc timestamp");
+          }
+          if (switchMs !== null && drainMs !== null && drainMs < switchMs) {
+            missing.push("deployment receipt drain_completed_at_utc cannot precede switch_verified_at_utc");
+          }
+        }
+      }
     }
+
     if (missing.length > 0) {
       violations.push({
         code: 13,
         check: "released_contract_prerequisites_required",
-        message: `contract batch "${batch.batch_id}" under release_status "${ledger.release_status}" lacks required rollout/switch/drain proof: ${missing.join(", ")}`,
+        message: `contract batch "${batch.batch_id}" under release_status "${ledger.release_status}" lacks grounded rollout/switch/drain proof: ${missing.join("; ")}`,
       });
     }
   }
@@ -2222,7 +3492,39 @@ function isQuarantinedPath(relPath, allowlist) {
   return false;
 }
 
-function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths, includeDocs = false) {
+function decodeSourceBlobText(blobBuf) {
+  if (blobBuf.length >= 2 && blobBuf[0] === 0xff && blobBuf[1] === 0xfe) {
+    return blobBuf.subarray(2).toString("utf16le");
+  }
+  if (blobBuf.length >= 2 && blobBuf[0] === 0xfe && blobBuf[1] === 0xff) {
+    const body = Buffer.from(blobBuf.subarray(2));
+    if (body.length % 2 === 0) {
+      body.swap16();
+      return body.toString("utf16le");
+    }
+  }
+  const probeLen = Math.min(blobBuf.length, 8192);
+  if (blobBuf.subarray(0, probeLen).includes(0x00)) {
+    return null;
+  }
+  return blobBuf.toString("utf8");
+}
+
+function scanLegacyPatterns(
+  repoDir,
+  treeSha,
+  patterns,
+  allowlist,
+  skipRelPaths,
+  includeDocs = false,
+  failOnTruncated = false,
+  batch = null,
+) {
+  const retiredSymbols = Array.isArray(batch?.chesterton_deletions)
+    ? batch.chesterton_deletions
+        .filter((d) => d.tier !== "tier2_quarantined")
+        .map((d) => d.symbol)
+    : [];
   if (patterns.length === 0) {
     return {
       violations: [],
@@ -2230,6 +3532,7 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths,
         executed: false,
         include_docs: includeDocs,
         patterns: [],
+        unverified_retired_symbols: retiredSymbols,
         files_scanned: 0,
         files_skipped_quarantine: 0,
         files_skipped_docs: 0,
@@ -2291,16 +3594,15 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths,
   }
 
   readGitBlobsInBatches(repoDir, candidates, (item, blobBuf) => {
-    const probeLen = Math.min(blobBuf.length, 8192);
-    if (blobBuf.subarray(0, probeLen).includes(0x00)) {
+    const text = decodeSourceBlobText(blobBuf);
+    if (text === null) {
       filesSkippedBinaryOrOversized += 1;
       if (skippedBinaryPaths.length < 50) skippedBinaryPaths.push(item.relPath);
       return;
     }
 
     filesScanned += 1;
-    const text = blobBuf.toString("utf8");
-    const lines = text.replace(/\r\n/g, "\n").split("\n");
+    const lines = text.replace(/\r\n?/g, "\n").split("\n");
 
     for (let i = 0; i < lines.length; i += 1) {
       const lineText = lines[i];
@@ -2338,6 +3640,13 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths,
       message: `Found ${totalMatches} residual legacy pattern match(es) across committed non-quarantined files at ${treeSha.slice(0, 12)}`,
     });
   }
+  if (failOnTruncated && truncatedRegexLinesCount > 0) {
+    violations.push({
+      code: 14,
+      check: "stage1_legacy_scan_truncated_lines",
+      message: `Regex legacy scan truncated ${truncatedRegexLinesCount} line(s) exceeding ${MAX_REGEX_LINE_LENGTH} chars (--fail-on-truncated enabled)`,
+    });
+  }
 
   return {
     violations,
@@ -2345,6 +3654,7 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths,
       executed: true,
       include_docs: includeDocs,
       patterns: patterns.map((p) => p.raw),
+      unverified_retired_symbols: [],
       files_scanned: filesScanned,
       files_skipped_quarantine: filesSkippedQuarantine,
       files_skipped_docs: filesSkippedDocs,
@@ -2359,10 +3669,23 @@ function scanLegacyPatterns(repoDir, treeSha, patterns, allowlist, skipRelPaths,
 }
 
 function computeDiffLoc(repoDir, baseSha, headSha) {
-  const res = runGit(repoDir, ["diff", "--numstat", "-z", `${baseSha}..${headSha}`]);
+  const deletedSet = new Set(getDeletedFiles(repoDir, baseSha, headSha));
+  const res = runGit(repoDir, [
+    "-c",
+    "diff.external=",
+    "-c",
+    "core.fsmonitor=false",
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--numstat",
+    "-z",
+    `${baseSha}..${headSha}`,
+  ]);
   const tokens = res.stdout.split("\0");
   let addedTotal = 0;
   let deletedTotal = 0;
+  let pureDeletedFileLoc = 0;
   let filesChanged = 0;
 
   for (let i = 0; i < tokens.length; i += 1) {
@@ -2373,17 +3696,30 @@ function computeDiffLoc(repoDir, baseSha, headSha) {
     const added = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
     const deleted = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
     const pathPart = parts.slice(2).join("\t");
+    let normPath = null;
     if (pathPart === "") {
       // Rename/copy entry under -z: "<added>\t<deleted>\t\0<old>\0<new>\0"
       i += 2;
+    } else {
+      normPath = normalizePosixPath(pathPart);
     }
     addedTotal += added;
     deletedTotal += deleted;
+    if (normPath && added === 0 && deletedSet.has(normPath)) {
+      pureDeletedFileLoc += deleted;
+    }
     filesChanged += 1;
   }
 
+  const diffLoc = addedTotal + deletedTotal;
+  const pureDeletionExempt = addedTotal === 0 && deletedTotal > 0;
+  const effectiveDiffLoc = pureDeletionExempt ? 0 : Math.max(0, diffLoc - pureDeletedFileLoc);
+
   return {
-    diff_loc: addedTotal + deletedTotal,
+    diff_loc: diffLoc,
+    effective_diff_loc: effectiveDiffLoc,
+    pure_deleted_file_loc: pureDeletedFileLoc,
+    pure_deletion_exempt: pureDeletionExempt,
     added_loc: addedTotal,
     deleted_loc: deletedTotal,
     files_changed: filesChanged,
@@ -2394,26 +3730,48 @@ function checkPrBatchCaps(repoDir, ledger, batch, shas, nowMs, createdMs) {
   const violations = [];
   const budget = ledger.stop_budget;
   const maxDiffLoc = budget.max_diff_loc_per_pr ?? DEFAULT_STOP_BUDGET.max_diff_loc_per_pr;
+  const maxDeletedLoc = budget.max_deleted_loc_per_pr ?? null;
+  const maxFilesChanged = budget.max_files_changed ?? DEFAULT_STOP_BUDGET.max_files_changed;
   const maxBranchAgeHours =
     budget.max_branch_age_hours ?? DEFAULT_STOP_BUDGET.max_branch_age_hours;
   const maxOpenPrs = budget.max_open_prs ?? DEFAULT_STOP_BUDGET.max_open_prs;
   const defaultOpenPrs = ledger.pr_batches.filter(
     (b) => isPlainObject(b) && b.pr_status !== "MERGED" && b.pr_status !== "CLOSED",
   ).length;
-  const currentOpenPrs = budget.current_open_prs ?? defaultOpenPrs;
+  const currentOpenPrs = Math.max(budget.current_open_prs ?? 0, defaultOpenPrs);
   const batchCount = ledger.pr_batches.length;
   const maxBatches = budget.max_batches ?? null;
 
-  const diffStats = computeDiffLoc(repoDir, shas.base_sha, shas.candidate_sha ?? shas.step3_delete_sha);
+  const diffStats = computeDiffLoc(
+    repoDir,
+    shas.pr_merge_base_sha ?? shas.base_sha,
+    shas.candidate_sha ?? shas.step3_delete_sha,
+  );
 
   const rawAgeHours = (nowMs - createdMs) / 3_600_000;
   const branchAgeHours = Number(Math.max(0, rawAgeHours).toFixed(4));
 
-  if (diffStats.diff_loc > maxDiffLoc) {
+  if (!diffStats.pure_deletion_exempt && diffStats.effective_diff_loc > maxDiffLoc) {
     violations.push({
       code: 15,
       check: "pr_batch_diff_loc_cap",
-      message: `Batch diff LOC (${diffStats.diff_loc}) exceeds stop_budget.max_diff_loc_per_pr (${maxDiffLoc})`,
+      message: `Batch effective diff LOC (${diffStats.effective_diff_loc}; raw=${diffStats.diff_loc}, pure_deleted_file_loc=${diffStats.pure_deleted_file_loc}) exceeds stop_budget.max_diff_loc_per_pr (${maxDiffLoc})`,
+    });
+  }
+
+  if (maxDeletedLoc !== null && diffStats.deleted_loc > maxDeletedLoc) {
+    violations.push({
+      code: 15,
+      check: "pr_batch_deleted_loc_cap",
+      message: `Batch deleted LOC (${diffStats.deleted_loc}) exceeds stop_budget.max_deleted_loc_per_pr (${maxDeletedLoc})`,
+    });
+  }
+
+  if (diffStats.files_changed > maxFilesChanged) {
+    violations.push({
+      code: 15,
+      check: "pr_batch_files_changed_cap",
+      message: `Batch changed files (${diffStats.files_changed}) exceeds stop_budget.max_files_changed (${maxFilesChanged})`,
     });
   }
 
@@ -2445,10 +3803,15 @@ function checkPrBatchCaps(repoDir, ledger, batch, shas, nowMs, createdMs) {
     violations,
     summary: {
       diff_loc: diffStats.diff_loc,
+      effective_diff_loc: diffStats.effective_diff_loc,
+      pure_deleted_file_loc: diffStats.pure_deleted_file_loc,
+      pure_deletion_exempt: diffStats.pure_deletion_exempt,
       added_loc: diffStats.added_loc,
       deleted_loc: diffStats.deleted_loc,
       files_changed: diffStats.files_changed,
+      max_files_changed: maxFilesChanged,
       max_diff_loc_per_pr: maxDiffLoc,
+      max_deleted_loc_per_pr: maxDeletedLoc,
       branch_age_hours: branchAgeHours,
       max_branch_age_hours: maxBranchAgeHours,
       current_open_prs: currentOpenPrs,
@@ -2460,14 +3823,18 @@ function checkPrBatchCaps(repoDir, ledger, batch, shas, nowMs, createdMs) {
 }
 
 function formatTextReport(report) {
+  const headerDetail =
+    report.mode === "diagnostic_noop" && report.batch_id === null
+      ? `mode: diagnostic_noop | release_status: ${report.release_status}`
+      : `batch: ${report.batch_id} | release_status: ${report.release_status} | stage: ${report.expand_contract_stage}`;
   const lines = [
     `untangle-transition-gate: ${report.ok ? "PASS" : "FAIL"} (exit ${report.exit_code})`,
-    `batch: ${report.batch_id} | release_status: ${report.release_status} | stage: ${report.expand_contract_stage}`,
+    headerDetail,
   ];
   if (report.pr_batch_caps) {
     const c = report.pr_batch_caps;
     lines.push(
-      `caps: diff_loc=${c.diff_loc}/${c.max_diff_loc_per_pr} | age=${c.branch_age_hours}h/${c.max_branch_age_hours}h | open_prs=${c.current_open_prs}/${c.max_open_prs}`,
+      `caps: diff_loc=${c.effective_diff_loc}/${c.max_diff_loc_per_pr} (raw=${c.diff_loc}) | files=${c.files_changed}/${c.max_files_changed} | age=${c.branch_age_hours}h/${c.max_branch_age_hours}h | open_prs=${c.current_open_prs}/${c.max_open_prs}`,
     );
   }
   if (report.legacy_scan && report.legacy_scan.executed) {
@@ -2502,7 +3869,12 @@ function runLedgerDiagnosticNoop(opts, ledger) {
   }
   const violations = [];
   let baseOid = null;
-  if (isNonEmptyString(ledger.base_branch)) {
+  let diagStartOid = null;
+  const hasBaseBranch = isNonEmptyString(ledger.base_branch);
+  const hasDiagStart =
+    ledger.diagnostic_start_sha !== undefined && ledger.diagnostic_start_sha !== null;
+
+  if (hasBaseBranch) {
     baseOid = resolveCommitOid(opts.repoDir, ledger.base_branch);
     if (!baseOid) {
       violations.push({
@@ -2512,6 +3884,74 @@ function runLedgerDiagnosticNoop(opts, ledger) {
       });
     }
   }
+  if (hasDiagStart) {
+    diagStartOid = resolveCommitOid(opts.repoDir, ledger.diagnostic_start_sha, {
+      requireCommitObject: true,
+    });
+    if (!diagStartOid) {
+      violations.push({
+        code: 3,
+        check: "git_commit_diagnostic_start",
+        message: `diagnostic_start_sha (${JSON.stringify(ledger.diagnostic_start_sha)}) is not a valid git commit`,
+      });
+    }
+  }
+
+  let candidateOid = null;
+  if (opts.candidateSha) {
+    candidateOid = resolveCommitOid(opts.repoDir, opts.candidateSha, {
+      requireCommitObject: true,
+    });
+    if (!candidateOid) {
+      violations.push({
+        code: 3,
+        check: "git_commit_candidate",
+        message: `--candidate-sha (${JSON.stringify(opts.candidateSha)}) is not a valid git commit`,
+      });
+    }
+  } else {
+    candidateOid = resolveCommitOid(opts.repoDir, "HEAD");
+    if (!candidateOid) {
+      violations.push({
+        code: 3,
+        check: "git_commit_candidate",
+        message: "Unable to resolve live repository HEAD commit",
+      });
+    }
+  }
+
+  if (!hasBaseBranch && !hasDiagStart) {
+    violations.push({
+      code: 13,
+      check: "diagnostic_noop_missing_base",
+      message:
+        'Ledger in mode "diagnostic_noop" requires base_branch or diagnostic_start_sha to verify zero edits',
+    });
+  } else {
+    const expectedStartOid = diagStartOid ?? baseOid;
+    if (expectedStartOid && candidateOid) {
+      const diffFiles = getChangedFiles(opts.repoDir, expectedStartOid, candidateOid);
+      if (candidateOid !== expectedStartOid || diffFiles.length > 0) {
+        violations.push({
+          code: 13,
+          check: "diagnostic_noop_has_edits",
+          message: `Ledger declares mode "diagnostic_noop" but HEAD/candidate (${candidateOid.slice(0, 12)}) differs from start/base commit (${expectedStartOid.slice(0, 12)}) (${diffFiles.length} changed file(s))`,
+        });
+      }
+    }
+  }
+
+  if (!opts.allowHistoricalSha) {
+    const dirtyPaths = getWorkingTreeDirtyPaths(opts.repoDir);
+    if (dirtyPaths.length > 0) {
+      violations.push({
+        code: 13,
+        check: "diagnostic_noop_has_edits",
+        message: `Ledger declares mode "diagnostic_noop" but working tree has ${dirtyPaths.length} dirty path(s) outside .scratch/: ${dirtyPaths.slice(0, 5).join(", ")}`,
+      });
+    }
+  }
+
   if (!hasDiagnosticEvidence(ledger, null)) {
     violations.push({
       code: 13,
@@ -2529,21 +3969,27 @@ function runLedgerDiagnosticNoop(opts, ledger) {
     batch_id: null,
     release_status: ledger.release_status,
     expand_contract_stage: null,
-    shas: { base_sha: baseOid },
+    shas: {
+      base_sha: baseOid,
+      diagnostic_start_sha: diagStartOid ?? baseOid,
+      candidate_sha: candidateOid,
+    },
     pass3_receipt: null,
     legacy_scan: null,
     pr_batch_caps: null,
     violations,
   };
   emitReport(report, opts.format);
-  process.exit(exitCode);
+  process.exitCode = exitCode;
+  return;
 }
 
 function main() {
   const opts = parseCli(process.argv.slice(2));
   if (opts.help) {
     process.stdout.write(HELP_TEXT);
-    process.exit(0);
+    process.exitCode = 0;
+    return;
   }
 
   const ledger = readJsonFile(opts.ledgerPath, "untangle-ledger");
@@ -2594,7 +4040,8 @@ function main() {
       violations: ancestry.violations,
     };
     emitReport(report, opts.format);
-    process.exit(3);
+    process.exitCode = 3;
+    return;
   }
 
   const loopCheck = checkLoopExpandContractAndChesterton(
@@ -2607,6 +4054,9 @@ function main() {
     effectiveMode,
     pass3Receipts,
     allowlist,
+    opts.allowHistoricalSha,
+    opts.nowMs,
+    opts.ledgerPath,
   );
   const skipRelPaths = computeSkipRelPaths(opts.repoDir, [
     opts.ledgerPath,
@@ -2620,6 +4070,8 @@ function main() {
     allowlist,
     skipRelPaths,
     opts.includeDocs,
+    opts.failOnTruncated,
+    batch,
   );
   const prCaps = checkPrBatchCaps(opts.repoDir, ledger, batch, ancestry.shas, opts.nowMs, createdMs);
 
@@ -2645,7 +4097,7 @@ function main() {
     violations,
   };
   emitReport(report, opts.format);
-  process.exit(exitCode);
+  process.exitCode = exitCode;
 }
 
 try {
@@ -2653,9 +4105,10 @@ try {
 } catch (err) {
   if (err instanceof GateError) {
     process.stderr.write(`ERROR: ${err.message}\n`);
-    process.exit(err.exitCode);
+    process.exitCode = err.exitCode;
+  } else {
+    const msg = err instanceof Error ? err.message : String(err);
+    process.stderr.write(`ERROR: Unexpected runtime failure: ${msg}\n`);
+    process.exitCode = 1;
   }
-  const msg = err instanceof Error ? err.message : String(err);
-  process.stderr.write(`ERROR: Unexpected runtime failure: ${msg}\n`);
-  process.exit(1);
 }

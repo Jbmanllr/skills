@@ -11,44 +11,45 @@ metadata:
 
 # `L4` Software Design and Disciplined Implementation
 
-Shape deep `L4` (module/code-level) modules with runtime-enforced boundary invariants, pair pure domain logic with write-time commit invariants, ground edits in live code, and close with stage-by-stage native `V0` (deterministic static/test) checks.
+Shape deep `L4` modules with runtime-enforced boundary invariants, pure domain logic + write-time commit invariants, grounded minimal diffs, and stage-by-stage `V0` checks. (`V0` = repo static/test gates; `H1` = human owners.)
 
 ## Top-Third Invariants
 
-- **Deep modules & information hiding:** Maximize capability behind narrow interfaces (Ousterhout/Parnas); run the Deletion Test before adding layers (checking public compatibility before removing already-public forwarders).
-- **Parse at every boundary:** Branded types, newtypes, and annotations provide zero runtime validation across wire/deserialization boundaries. Validate untrusted inputs at every public constructor, decoder, and ingress into immutable/checked domain types.
-- **Functional core + write-time commit invariants:** Keep domain rules pure and I/O-free, and enforce mutable-state invariants at persistence time in the shell (a pure core does not prevent TOCTOU races). Preserve the repo's documented expected-failure channel (result unions or typed domain exceptions), fail fast on faults, and never swallow errors.
-- **Calibrated premise check:** Checking premises catches false claims but carries an over-refusal risk on true claims. Verify against the minimal sufficient evidence set (file span, command output, or scoped absence), distinguishing current code facts from intended target requirements. Proceed when confirmed; stop with concrete evidence on factual contradictions or conflicting controlling contracts.
-- **Minimal-diff & stop-on-conflict:** Edit only what the contract requires; stop and report blocking conflicts rather than inventing silent workarounds.
-- **Release-status switch (`pre-release` vs `released`):** Read owner-set `release_status` from `AGENTS.md` (default `released`). Replace unpromised shapes in place with zero shims in `pre-release` (preserving explicit promises and non-disposable data); qualify `released` compatibility per consumer/encoding and escalate multi-deploy transitions.
-- **Stage-by-stage native `V0` gate:** Run each required native check separately capturing its own exit status, verify exact executed test ID(s) covering the change (zero silent skips; never accept an unrelated green test), or run the repo's approved static gate for type-only edits.
-- **Anti-self-review & standalone handoff:** Never self-certify your diff or write post-hoc implementation-anchored tests. Emit a compact Handoff Packet (`base`/`candidate` SHA, ADR/spec revision & acceptance criteria, changed risks, commands/statuses/test IDs, pending role) to a fresh context or clean session reset; if isolation is unavailable, deliver verified work marked `PENDING_INDEPENDENT_REVIEW`. (`H1` denotes named human decision owners.)
+- **Fail-closed ADR & `policy_source` gate:** Pin **`policy_source` to `origin/<base>` tip** on PRs (explicit local base ref if no remote — NEVER `merge-base` for policy). When an ADR/RFC governs work, **ONLY `APPROVED` or `APPROVED_LOCAL_TWO_WAY`** (bound to current `artifact_revision`, fresh `evaluated_repo_sha`, empty `open_h1_owners`) permits L4 edits; **fail closed** on `DRAFT`, `PENDING_INDEPENDENT_EVALUATION`, `PENDING_H1_APPROVAL`, `REVISIONS_REQUIRED`, `BLOCKED_UNGROUNDED`, or revision bump (invalidating prior `APPROVED`). Without an ADR, record `ADR: N/A (<issue/criteria ref>)`.
+- **Deep modules & parsing:** Hide complexity behind narrow interfaces; validate untrusted input at raw ingress, constructors, and decoders (types alone give zero wire validation).
+- **Core, commit invariants & hot-reload LKG:** Keep rules pure; enforce mutable-state invariants at write time in the shell. Preserve public error contracts, redact secrets across nested causes at every sink, fail closed on bad **startup** config, and reject bad **hot-reloaded** config keeping LKG (`CWE-617`).
+- **Premise check & minimal diff:** Verify code claims with minimal evidence; report secondary factual corrections and continue when intent/authority hold, stop on outcome/contract/auth conflicts — **never mutate code to fit a disproved premise**. Fix invariants at their owning boundary without churn.
+- **`release_status` switch (default `released`):** In `pre-release`, replace unpromised shapes in place with zero shims (preserving explicit promises and non-disposable data); in `released`, qualify compatibility per consumer/encoding and escalate multi-deploy transitions.
+- **Pack A isolation & anti-self-review:** Lock Pack A oracles in a **fresh spec-only context** (or clean reset before reading/writing code). Never self-certify: emit the canonical Handoff Packet to fresh `evidence-review` (or `PENDING_INDEPENDENT_REVIEW` when isolation is unavailable).
 
-## Implementation Workflow
+## Implementation Workflow (Load Only Needed References)
 
-1. **Ground, ADR status & premise-check:** Read base-ref `AGENTS.md`, `release_status`, live callers, and upstream specs/ADRs — verifying `artifact_revision`, `approval_status` (`APPROVED`/`APPROVED_LOCAL_TWO_WAY` vs `PENDING_H1_APPROVAL`/`REVISIONS_REQUIRED`/`BLOCKED_UNGROUNDED`), and open `H1` owners (stop on unapproved one-way-door ADRs). Run [references/premise-check-and-minimal-diff.md](references/premise-check-and-minimal-diff.md).
-2. **Shape boundaries & types:** Check the host's installed skill catalog and first-party framework docs, then the active stack design slot; apply Design It Twice, Deletion Test, and boundary-parsing checks via [references/deep-modules-and-types.md](references/deep-modules-and-types.md).
-3. **Implement core, write-time guards & migrations:** Pair test-first with `spec-tdd` (`RED -> GREEN`). Guard pure core, write-time commit points, errors, cancellation-safe cleanup, and specialized triggers via [references/functional-core-and-errors.md](references/functional-core-and-errors.md) and migrations via [references/safe-feature-migrations.md](references/safe-feature-migrations.md).
-4. **Stage-by-stage `V0` gate & handoff:** Run each required native stage (via the active stack pack's `references/v0-toolchain.md` or `harness-gating`'s `scripts/harness-gate.mjs` if installed; otherwise execute each native command separately, capture status, and verify exact executed test IDs). Emit the Handoff Packet for fresh read-only `evidence-review` (or `PENDING_INDEPENDENT_REVIEW`).
+1. **Ground & premise check:** Verify `policy_source` `AGENTS.md`, `release_status`, live callers, and upstream ADR/issue (`target_scenario_ids` when present) via [references/premise-check-and-minimal-diff.md](references/premise-check-and-minimal-diff.md).
+2. **Design slice (only when shaping boundaries/types):** Load [references/deep-modules-and-types.md](references/deep-modules-and-types.md) (+ Slot 2 below if needed).
+3. **Spec-first `RED -> GREEN`, core & migrations:** Lock Pack A oracles cold via `spec-tdd` before editing. Load [references/functional-core-and-errors.md](references/functional-core-and-errors.md) for core/commit/error safety; load [references/safe-feature-migrations.md](references/safe-feature-migrations.md) **only** on contract, wire, config-key, or schema edits.
+4. **Separate `V0` slice & handoff:** Run a separate verification slice loading Slot 1 below or `harness-gating`'s `scripts/harness-gate.mjs` (`--parser none --min-tests 0` for static stages, `--shell` for pipelines; else native per-stage checks capturing exit codes and exact test IDs). Emit the canonical Handoff Packet (in [references/premise-check-and-minimal-diff.md](references/premise-check-and-minimal-diff.md)).
 
-## Reference Routing (One per Branch)
+## Reference & Specialized Boundary Routing (One per Slice)
 
-| Branch / Trigger | Reference |
+| Branch / Trigger | Reference / Dedicated Slice |
 | :--- | :--- |
-| Deep modules, Deletion Test, Design It Twice, boundary-enforced constructive/branded types | [references/deep-modules-and-types.md](references/deep-modules-and-types.md) |
-| Pure core + write-time invariants, error channels, cancellation-safe cleanup, i18n/a11y/FFI triggers | [references/functional-core-and-errors.md](references/functional-core-and-errors.md) |
-| Calibrated `TPR-Bench` premise check, minimal diff, stop-on-conflict, stage-by-stage `V0` gate | [references/premise-check-and-minimal-diff.md](references/premise-check-and-minimal-diff.md) |
-| `pre-release` vs `released` consumer/encoding compatibility, engine DDL safety, Expand-Switch-Contract | [references/safe-feature-migrations.md](references/safe-feature-migrations.md) |
+| Deep modules, Deletion Test, Wrong Abstraction, boundary parsing, units | [references/deep-modules-and-types.md](references/deep-modules-and-types.md) |
+| Pure core/Sans-I/O, commit oracle, redaction, hot-reload LKG, ReDoS, money/i18n | [references/functional-core-and-errors.md](references/functional-core-and-errors.md) |
+| `TPR-Bench` premise check, minimal diff, stop-on-conflict, `V0` & Handoff Packet | [references/premise-check-and-minimal-diff.md](references/premise-check-and-minimal-diff.md) |
+| `pre-release`/`released` compatibility, round-trip test, DDL locks, Expand-Contract | [references/safe-feature-migrations.md](references/safe-feature-migrations.md) |
+| **Web UI a11y** (`SC 1.4.4`/`1.4.10`/`2.2.2`/`2.3.3`, semantics, focus/modal) | `stack-web-ui`'s `references/a11y-rendering.md` (else WCAG 2.2) |
+| **Systems `unsafe`/FFI** (preconditions, unwind, callback quiescence) | `stack-rust`'s `references/unsafe-ffi-formal.md` or `stack-c-cpp`'s `references/unsafe-ffi-formal.md` (else ABI docs) |
+| **PostgreSQL DDL / RLS** (lock queues, concurrent indexes, non-superuser RLS) | `stack-postgres-data`'s `references/migrations-rls.md` (else engine DDL docs) |
 
-## Handoffs and Optional Stack Slots
+## Handoffs and Optional Stack Slots (Strict 1-Slot Discipline)
 
-Load at most **one** matching stack pack per slice for the highest-risk changed boundary (route a second stack boundary to a separate slice or native checks; fallback: inspect repo configs directly):
+Load <= **1 reference (1 slot)** from <= **1** `stack-*` pack per active slice (fallback: repo configs/docs):
 
-- **Stack slots:** `stack-typescript`, `stack-python`, `stack-go`, `stack-postgres-data`, `stack-web-ui`, `stack-rust`, or `stack-c-cpp` -> its `references/design-and-idioms.md` and its `references/v0-toolchain.md`; in a dedicated boundary slice, `stack-postgres-data`'s `references/migrations-rls.md`, `stack-web-ui`'s `references/a11y-rendering.md`, `stack-rust`'s `references/unsafe-ffi-formal.md`, or `stack-c-cpp`'s `references/unsafe-ffi-formal.md`.
-- **Core peers (conditional; fallback when absent):** `L1–L3` contracts -> `system-architect`'s `references/l3-boundaries-and-contracts.md` (otherwise log assumptions for owner approval); Pack A oracles/debug -> `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` or `spec-tdd`'s `references/scientific-debugging.md` (otherwise write spec-derived tests first); CI/harnesses -> `harness-gating`'s `references/tiered-ci-and-economics.md` or `harness-gating`'s `scripts/harness-gate.mjs` (otherwise run native per-stage checks); fresh review -> `evidence-review`'s `references/risk-routing-t0-t4.md` or `evidence-review`'s `references/lens-l3-l4-arch-design.md` (otherwise emit Handoff Packet marked `PENDING_INDEPENDENT_REVIEW`); multi-deploy migrations -> `untangle-evolve`'s `references/diagnostic-lens-and-hotspots.md` or `untangle-evolve`'s `references/release-switch-and-expand-contract.md` (otherwise run full Expand-Switch-Drain-Contract).
+- **Stack slots (separate slices — never combine Slot 2 and Slot 1!):** For `stack-typescript`, `stack-python`, `stack-go`, `stack-postgres-data`, `stack-web-ui`, `stack-rust`, or `stack-c-cpp`: design slice -> its `references/design-and-idioms.md`; separate `V0` slice -> its `references/v0-toolchain.md`; Slot 5 slices above.
+- **Core peers (conditional; fallbacks in parentheses):** `L1–L3` -> `system-architect`'s `references/l3-boundaries-and-contracts.md` (else log assumptions for `H1`); oracles/debug -> `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` or its `references/scientific-debugging.md` (else fresh spec-derived tests); CI -> `harness-gating`'s `references/tiered-ci-and-economics.md` or its `scripts/harness-gate.mjs` (else native checks); review -> `evidence-review`'s `references/risk-routing-t0-t4.md` or its `references/lens-l3-l4-arch-design.md` (else `PENDING_INDEPENDENT_REVIEW`); migrations -> `untangle-evolve`'s `references/diagnostic-lens-and-hotspots.md` or its `references/release-switch-and-expand-contract.md` (else `Expand -> Backfill/Reconcile -> Switch -> Stop Legacy Writes / Relax Legacy Constraints -> Contract`, dual-write active through `Switch`).
 
-## Done When
+## Done When (Scoped to Applicable Triggers)
 
-- Upstream ADR revision/approval status and premises are verified with minimal sufficient evidence, and blocking conflicts are reported verbatim.
-- Interfaces are deep, runtime-validated at every boundary, concurrency-safe at persistence time, and minimal in diff scope for `release_status`.
-- Each required native `V0` stage exited `0` independently with exact executed test IDs verified (or approved non-test gate), and the Handoff Packet is emitted for fresh review (`PENDING_INDEPENDENT_REVIEW` if isolation is unavailable).
+- **Upstream ADR** (`APPROVED`/`APPROVED_LOCAL_TWO_WAY`, fresh `evaluated_repo_sha`) or `ADR: N/A` and premises verified; conflicts reported verbatim.
+- Touched boundaries are deep, runtime-validated, write-time safe, and minimal for `release_status` (inapplicable branches logged).
+- Required `V0` stages exited `0` independently with exact test IDs (or approved static gate), and the canonical Handoff Packet is emitted.

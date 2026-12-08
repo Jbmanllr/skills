@@ -10,9 +10,9 @@ Resolve the bundled helper from the installed skill directory (`<skill-dir>`) wi
 node <skill-dir>/scripts/pass0-ledger.mjs --repo <target-repo> --out-dir <abs-out-dir> --format json
 ```
 
-Pass 0 enumerates and reads blobs strictly from the pinned Git commit tree (`HEAD^{tree}` or `--head-sha`) via `git ls-tree` and `git cat-file --batch`, never uncommitted working-tree files. Symlinks (`120000`) and submodules (`160000`) are explicitly classified as `OUT_OF_SCOPE` (`SYMLINK`, `GITLINK_SUBMODULE`). Pass 0 records `policy_source` (`ref`, `sha`, `merge_base_sha`, `path`, `basis`) in both `pass0-inventory.json` and `coverage-ledger.json`, and emits a dedicated mandatory `specialist:ABI-FFI-01` unit (`SPECIALIST_MANDATORY`) whenever native headers or C-ABI/FFI files are present.
+Pass 0 enumerates and reads blobs strictly from the pinned Git commit tree (`HEAD^{tree}` or `--head-sha`) via `git ls-tree` and `git cat-file --batch`, never uncommitted working-tree files, and confines in-repo `--out-dir` strictly to gitignored paths (never overwriting tracked files). Symlinks (`120000`) and submodules (`160000`) are explicitly classified as `OUT_OF_SCOPE` (`SYMLINK`, `GITLINK_SUBMODULE`). Pass 0 records `policy_source` (`ref`, `sha`, `merge_base_sha`, `path`, `basis` — pinning `origin/<base>` when `--base` is supplied), guarantees at least one mandatory `T1_HOTSPOT` unit on any non-empty in-scope repo, persists bilateral `side_a`/`side_b`/`entry_point` scope on seam/journey/specialist units for Pass 3 binding, and emits `specialist:ABI-FFI-01` (`SPECIALIST_MANDATORY`) only when native headers or FFI-capable source files trigger it (never prose docs).
 
-Scale profile is computed **before** hotspot ranking (`pass0-inventory.json#repo_stats`):
+Scale profile and numeric caps (`15K`/`150K` LOC, top `25%`/`15%`, `< 50` commits, `90` days, `>= 5` co-changes / `0.35`, `3–6` workers, `25–32K` tokens, `10–15` turns, `3–7` journeys) are **local operational heuristics** (not universal empirical breakpoints), computed **before** hotspot ranking (`pass0-inventory.json#repo_stats`):
 
 | `scale_profile` | In-Scope LOC | Dispatch Strategy | Coverage Requirement |
 | :--- | :--- | :--- | :--- |
@@ -20,8 +20,8 @@ Scale profile is computed **before** hotspot ranking (`pass0-inventory.json#repo
 | **`medium`** | `15,000–150,000` | `3–6` parallel fresh-context read-only workers per wave (or Clean-Reset Sequential if subagents are unavailable) | `100%` of `T1_HOTSPOT` (top `25%` + mandatory exceptions), all active seams/specialists, and verified critical journeys; unread `T3_COLD` units logged as `DEFERRED_COLD` |
 | **`large`** | `> 150,000` | Two-stage hotspot funnel: top `15%` churn×health `T1_HOTSPOT` slices (plus mandatory trust-boundary, cyclic-core, and ABI/FFI exceptions) + active seams/specialists + critical journeys | `100%` of selected `T1_HOTSPOT`, mandatory seams, specialists, and journeys; every unread `T2_ACTIVE`/`T3_COLD` unit listed verbatim under `UNVERIFIED_SCOPE` |
 
-- **Window-Bounded Cold-Start Mode (`commit_count_analyzed < 50`):** `cold_start_mode` counts non-ignored commits inside the `--churn-days` window (`commit_count_analyzed`), not lifetime repo history (`total_repo_commits`), so dormant repos with sparse recent churn automatically fall back to structural weights (trust-boundary ingress, cyclic cores, static fan-in, complexity deficit).
-- **Candidate Seams & Import Graph Coverage:** Path-based seams and `vertical_journeys_suggested[]` are **candidates**, not exhaustive product inventories; reconcile them with owner-named critical paths (libraries without recognized HTTP/CLI entrypoints may legitimately record `0` suggested journeys with reason). For languages without a built-in static import extractor (e.g., Go, C/C++), `S7_invisible_cochange` marks `static_import_edge: "unknown"` unless `--import-graph <json>` is supplied — verify both sides before claiming hidden coupling.
+- **Window-Bounded Cold-Start Mode (`commit_count_analyzed < 50`, local heuristic):** `cold_start_mode` counts non-merge, non-ignored commits touching `>= 1` in-scope file inside `--churn-days` (`commit_count_analyzed`), not lifetime repo history (`total_repo_commits`) or lockfile/merge noise, so dormant repos automatically fall back to structural weights.
+- **Candidate Seams & Import Graph Coverage:** Path-based seams (partitioned against `maxSliceTokens`) and `vertical_journeys_suggested[]` are **candidates**, not exhaustive product inventories; reconcile them with owner-named critical paths (libraries without recognized HTTP/CLI entrypoints may legitimately record `0` suggested journeys with reason). Built-in static import resolution covers JS/TS, Python (including relative imports), and Rust (`mod` + `use crate::`/`super::`/`self::`); for languages without a built-in extractor (e.g., Go, C/C++), `S7_invisible_cochange` marks `static_import_edge: "unknown"` unless `--import-graph <json>` is supplied — verify both sides before claiming hidden coupling.
 
 ## 2. Pass 1A — Bounded 2D Specialists (`Slice × 1 Orthogonal Lens`)
 
@@ -47,7 +47,7 @@ For each `JOURNEY_MANDATORY` unit:
 2. **Verify context propagation:** Check verified tenant identity, authorization claims, idempotency keys, propagated deadlines/cancellation signals, and trace correlation headers (`traceparent` or structured request IDs) across every boundary.
 3. **Inspect failure and retry branches:** At every external call or durable write along the journey, trace timeout, partial commit, process crash before/after remote effect, unknown remote outcome reconciliation, and duplicate redelivery.
 4. **Ground against runtime traces if present:** Cross-check live spans/logs against documented topology (`live code overrides stale diagrams`).
-5. **Emit a journey receipt:** Record either grounded findings (`INSPECTED_FINDING`) or a Parnas Active Clean Receipt (`INSPECTED_CLEAN`) bound 1-to-1 to the journey unit.
+5. **Emit a journey receipt:** Record either grounded findings (`INSPECTED_FINDING`) or an active clean receipt (adapted from Parnas & Weiss, 1985; `INSPECTED_CLEAN`) bound 1-to-1 to the journey unit and its `entry_point`/hops.
 
 ## 4. Clean-Reset Sequential and Single-Context Fallbacks
 
@@ -56,6 +56,6 @@ For each `JOURNEY_MANDATORY` unit:
   2. Load only that unit's files and its single assigned lens (`<= 25–32K` tokens).
   3. Write `<abs-out-dir>/shards/<unit-slug>.json` atomically.
   4. Start a **fresh clean session** (never in-place compaction) before moving to the next unit.
-- **Single-Context Host Fallback (host cannot spawn subagents or reset context):** Persist each unit's shard to disk in sequence, then emit an explicit **manual completion receipt** disclosing `(a)` single-context execution (reduced independence), `(b)` any unexecuted automated gate, and `(c)` which high-risk units require an independent second reader (`H1` decision).
+- **Single-Context Host Fallback (host cannot spawn subagents or reset context):** Persist each unit's shard to disk in sequence, then emit an explicit **manual completion receipt** marked `PENDING_INDEPENDENT_REVIEW` disclosing `(a)` single-context execution (reduced independence), `(b)` any unexecuted automated gate, and `(c)` which high-risk units require an independent second reader (`H1` decision).
 
 **Done when:** Every `T1_HOTSPOT`, `SEAM_MANDATORY`, `SPECIALIST_MANDATORY`, and `JOURNEY_MANDATORY` unit has a persisted disk shard with contiguous verbatim anchors bound 1-to-1 to its unit and locked to `head_sha` and `head_tree_oid`.

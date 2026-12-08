@@ -11,64 +11,58 @@ metadata:
 
 # Evidence-First Code & Architecture Review
 
-Strictly **READ-ONLY** PR review and codebase audit grounded in deterministic scripts, fresh-context lenses, contiguous verbatim anchors, and 3-verdict refutation.
+Strictly **READ-ONLY** PR review and codebase audit grounded in deterministic scripts, fresh-context lenses, exact-span verbatim anchors, and 3-verdict refutation.
 
 ## Core Invariants
 
-- **Read-only & untrusted PR safety:** Zero repo edits; write JSON only in gitignored `.scratch/<run-id>/` or OS temp dir. Pin `AGENTS.md`, `TESTING.md`, `SECURITY.md`, and CI from trusted `origin/<base>` SHA (`base_sha` vs `merge_base_sha`), never PR `HEAD`. Never run untrusted PR build/test/doc scripts with reviewer credentials — use isolated CI receipts or a no-secret offline sandbox, else static review (`UNVERIFIED_RUNTIME` / `NOT_RECORDED`).
-- **Distinct tier domains:** Separate PR risk (`pr_tier: T0–T3`), async dynamic proof (`T4`), codebase unit priority (`T1_HOTSPOT`, `T2_ACTIVE`, `T3_COLD`, `SEAM_MANDATORY`, `JOURNEY_MANDATORY`, `SPECIALIST_MANDATORY`), and deletion preservation (`Law T4`).
-- **Premise check & clean receipts:** Verify comments/docs against live code (`premise_checks[]`). **`0` findings is valid** once every required unit has an inspected clean receipt.
-- **Worker caps & fallbacks:** Each specialist runs in a **fresh context** (`<= 25–32K` tokens, `<= 10–15` turns, 1 lens / `<= 5` invariants, zero debate), writing worker-namespaced `schema_version: "1.0"` shards to `<out-dir>/shards/<id>.json`. Without subagents (or `< 15K` LOC), reset cleanly per unit; if reset/Node is absent, emit a manual receipt noting reduced independence and unrun gates for human owners (`H1`).
-- **Closure vs `H1` authority:** `pass3-verify-gate.mjs` `PASS` (`exit 0`) certifies **protocol closure** only and can coexist with confirmed `P0`/`P1` defects (`blocking_findings_count > 0`) or `unverified_runtime_probes[]`; `H1` decides merge/launch separately.
+- **Read-only & untrusted PR safety:** Zero repo edits; write artifacts only in gitignored `.scratch/<run-id>/` or OS temp dir. Pin `AGENTS.md`, `TESTING.md`, `SECURITY.md`, and `--policy-files` from trusted `origin/<base>` (`base_sha`), never `merge-base` or PR `HEAD`. Never execute untrusted PR code with reviewer credentials — consume isolated CI receipts or an offline no-secret sandbox, else static review (`UNVERIFIED_RUNTIME` / `NOT_RECORDED`).
+- **Distinct tiers:** PR risk (`tier`/`pr_tier: T0–T3`), async dynamic proof (`T4`), codebase tiers (`T1_HOTSPOT`, `T2_ACTIVE`, `T3_COLD`, `SEAM_MANDATORY`, `JOURNEY_MANDATORY`, `SPECIALIST_MANDATORY`), and deletion preservation (`Law T4`).
+- **Premise check & zero-finding runs:** Verify claims against live blobs (`premise_checks[]`). **`0` findings is valid** once every required unit has a bound active clean receipt.
+- **Fresh-context caps & fallbacks:** Dispatch 1 lens (`<= 5` invariants, local caps `<= 25–32K` tokens, `<= 10–15` turns, zero debate) per fresh context, writing `schema_version: "1.0"` shards to `<abs-out-dir>/shards/<id>.json`. Without subagents (or `< 15K` LOC), clean-reset per unit; without reset or Node, emit a `PENDING_INDEPENDENT_REVIEW` manual receipt for `H1`.
+- **Closure vs `H1`:** `pass3-verify-gate.mjs` `exit 0` certifies **protocol closure** only (can coexist with `blocking_findings_count > 0` or `unverified_runtime_probes[]`); `H1` owns merge/launch approval.
 
 ## Entry Modes & Scale Profiles
 
-Resolve helpers from `<skill-dir>` with explicit `--repo <target-repo>` and `<abs-out-dir>`:
+Run helpers from `<skill-dir>` with `--repo <target-repo>` and gitignored/temp `<abs-out-dir>`:
 
-1. **PR / Diff Review (`pr_tier: T0–T3` + manual `T4` dynamic proof):**
+1. **PR / Diff Review (`tier`/`pr_tier: T0–T3` + manual `T4`):**
    ```bash
    node <skill-dir>/scripts/diff-intake-and-route.mjs --repo <target-repo> --base origin/main --head HEAD --out-dir <abs-out-dir> --format json
    ```
-   Use `--pr-meta-file <json>` + `--redact-pr-metadata` before security scans; `--purge-clone-hooks <dir> --confirm-disposable-clone` works **only** on a disposable git clone in OS temp root carrying `.evidence-review-disposable-clone` at `--head`. *(Fallback: `git show <base-sha>:AGENTS.md` + `git diff --name-status <merge-base>...HEAD`.)*
-   - **`T0` fast-exit:** Stop with `0` findings **only** when `tier === "T0"` AND `fast_exit_eligible === true` (pure prose — never `*.txt` manifests/builds, executable `.mdx`, or risk triggers) and safe doc checks pass.
-   - **Exit `10` or `T3`:** Force `T3` security + orthogonal lenses in risk order; load [references/risk-routing-t0-t4.md](references/risk-routing-t0-t4.md).
+   Pass `--pr-meta-file <json> --redact-pr-metadata` before security scans; use `--purge-clone-hooks <dir> --confirm-disposable-clone` only on a marked OS-temp clone at `--head`. *(Fallback: `git show <base-sha>:AGENTS.md` + `git diff --no-ext-diff --no-textconv --name-status <merge-base>...HEAD`.)* Fast-exit with `0` findings **only** when `tier === "T0"` and `fast_exit_eligible === true` with safe green base-pinned doc checks; on `exit 10` or `T3`, load [references/risk-routing-t0-t4.md](references/risk-routing-t0-t4.md).
 
-2. **Full-Codebase 4-Pass Audit (`Pass 0–3`):**
+2. **Full-Codebase Audit (`Pass 0–3`):**
    ```bash
    node <skill-dir>/scripts/pass0-ledger.mjs --repo <target-repo> --out-dir <abs-out-dir> --format json
    ```
-   Reads strictly from pinned `HEAD^{tree}`, records `policy_source`, and emits `specialist:ABI-FFI-01` for native/FFI/headers. *(Fallback: `git rev-parse HEAD HEAD^{tree}`, `git ls-tree -r --full-tree`, 90d `git log --numstat HEAD`.)*
-   - **`small` (`< 15K` LOC):** Clean-Reset Sequential across mandatory hotspots, seams, specialists, journeys.
-   - **`medium` (`15K–150K` LOC):** `3–6` parallel fresh-context workers/wave.
-   - **`large` (`> 150K` LOC):** Top `15%` `T1_HOTSPOT` + mandatory exceptions + seams + journeys; list unread in `UNVERIFIED_SCOPE`.
+   Reads strictly from pinned `HEAD^{tree}`, guarantees mandatory coverage on non-empty repos, and emits `specialist:ABI-FFI-01` for native/FFI source files. *(Fallback: `git rev-parse HEAD HEAD^{tree}`, `git ls-tree -r --full-tree <tree-oid>`, `git log --no-merges --since="90 days ago" --numstat HEAD`.)*
+   - **Profiles (local heuristics):** `small` (`< 15K` LOC) clean-reset sequential; `medium` (`15K–150K`) `3–6` parallel workers/wave (top `25%` `T1_HOTSPOT`); `large` (`> 150K`) top `15%` + mandatory units, listing unread in `UNVERIFIED_SCOPE`.
 
 ## 4-Pass Execution & Optional Stack Slots
 
-1. **Pass 0 (`V0` — Repo-Native Checks):** Run safe-sandbox or isolated-CI typecheck, lint, DDL, API/ABI diff, and SAST gates first (if `harness-gating` is installed, wrap with its `scripts/harness-gate.mjs` and its `scripts/floor-guard.mjs`; else check tool exits, counting `executed_tests >= 1` only for test runners). Record `v0_tool_runs[]`; omit raw SAST dumps.
-2. **Pass 1A & 1B (2D + Journeys):** Dispatch 1 lens + `<= 1` active `stack-*` slot/worker returning receipts to coordinator. Check `.agents/skills/` and package docs first. Load **one** slot of `stack-typescript`, `stack-python`, `stack-go`, `stack-postgres-data`, `stack-web-ui`, `stack-rust`, or `stack-c-cpp` (its `references/v0-toolchain.md` in Pass 0, its `references/review-footguns.md` in review); open specialty slots (`stack-postgres-data`'s `references/migrations-rls.md`, `stack-web-ui`'s `references/a11y-rendering.md`, `stack-rust`'s `references/unsafe-ffi-formal.md`, or `stack-c-cpp`'s `references/unsafe-ffi-formal.md`) in a **separate** slice. Else inspect manifests.
-3. **Pass 2 (`S1–S7` + `ABI/FFI` Seams):** Load *both sides* (`<= 25K` tokens/seam) via def-use; verify external idempotency/reconciliation, storage, and ABI contracts before filing or dismissing.
-4. **Pass 3 (Gate & Refutation):** Spawn a fresh refuter with **only** `(claim_only_summary, anchors[], trigger_trace)` + raw files/callers/tests (never finder CoT), then run:
+1. **Pass 0 (`V0`):** Run safe-sandbox or isolated-CI checks first (if `harness-gating` is installed, wrap with its `scripts/harness-gate.mjs` and its `scripts/floor-guard.mjs`; else record `v0_tool_runs[]` requiring `executed_tests >= 1` for test runners and `exit_code: 0` for static linters).
+2. **Pass 1A & 1B (2D + Journeys):** Dispatch 1 lens + `<= 1` active `stack-*` slot/worker. Load **one** slot of `stack-typescript`, `stack-python`, `stack-go`, `stack-postgres-data`, `stack-web-ui`, `stack-rust`, or `stack-c-cpp` (its `references/v0-toolchain.md` in Pass 0, its `references/review-footguns.md` in review); open specialty slots (`stack-postgres-data`'s `references/migrations-rls.md`, `stack-web-ui`'s `references/a11y-rendering.md`, `stack-rust`'s `references/unsafe-ffi-formal.md`, or `stack-c-cpp`'s `references/unsafe-ffi-formal.md`) in a **separate** slice.
+3. **Pass 2 (`S1–S7` + `ABI/FFI`):** Load *both sides* (`<= 25K` tokens/seam) via def-use; anchor both sides before filing or marking clean.
+4. **Pass 3 (Merge, Refutation & Gate):** Merge shards first (`--merge-shards --merge-only --namespace-shard-ids`), spawn a fresh refuter with **only** `(claim_only_summary, invariant_id, anchors[], trigger_trace)` + raw blobs/callers/tests (zero finder CoT), then gate:
    ```bash
-   node <skill-dir>/scripts/pass3-verify-gate.mjs --run-dir <abs-out-dir> --repo <target-repo> --mode codebase --merge-shards --format json
+   node <skill-dir>/scripts/pass3-verify-gate.mjs --run-dir <abs-out-dir> --repo <target-repo> --mode codebase --format json
    ```
-   *(Use `--mode pr` blocking empty `T3`, or `--mode untangle --expected-delete-sha <sha>`. Exits: `2` schema; `3` stale SHA; `5` anchor/collision/verdict; `6` missing receipts, reuse, shallow/unaudited receipt, or undeclared/`RESCUE_REQUIRED` deletion.)*
+   *(Modes: `--mode pr`, or `--mode untangle --base <ref> --expected-delete-sha <sha>`. Exits: `2` schema/base, `3` stale, `5` anchor/verdict, `6` coverage/bilateral/deletion; failures invalidate stale `pass3-gate-receipt.json`.)*
 
 ## Reference Routing (One per Fresh Context)
 
 | Phase or Lens | Reference |
 | :--- | :--- |
-| PR `T0–T3` + `T4` dynamic, risk order, `T0` rule, AI-PR | [references/risk-routing-t0-t4.md](references/risk-routing-t0-t4.md) |
-| Pass 1A 2D slices, Pass 1B journeys, cold-start, fallback | [references/pass1-2d-and-journeys.md](references/pass1-2d-and-journeys.md) |
-| Pass 2 `S1–S7` + `ABI/FFI` seams, `S4` reconcile, 1-slot | [references/pass2-seven-seams.md](references/pass2-seven-seams.md) |
-| `L1–L2` systems: boundaries, locks, idempotency, deadlines | [references/lens-l1-l2-systems.md](references/lens-l1-l2-systems.md) |
-| `L3–L4` arch: bounded contexts, compatibility, WCAG, premise | [references/lens-l3-l4-arch-design.md](references/lens-l3-l4-arch-design.md) |
-| Security diff: `origin/<base>` policy, RLS, ASVS `V15`/`V17` | [references/lens-security-diff.md](references/lens-security-diff.md) |
-| Pass 3 SHA lock, 3-verdict, handoff receipts, `Law T4` | [references/pass3-refutation-and-preservation.md](references/pass3-refutation-and-preservation.md) |
+| PR `tier`/`pr_tier` `T0–T3` + `T4`, risk order, AI-PR | [references/risk-routing-t0-t4.md](references/risk-routing-t0-t4.md) |
+| Pass 1A slices, Pass 1B journeys, cold-start, fallback | [references/pass1-2d-and-journeys.md](references/pass1-2d-and-journeys.md) |
+| Pass 2 `S1–S7` + `ABI/FFI`, bilateral receipts, 1-slot | [references/pass2-seven-seams.md](references/pass2-seven-seams.md) |
+| `L1–L2` systems: locks, SI write skew, idempotency | [references/lens-l1-l2-systems.md](references/lens-l1-l2-systems.md) |
+| `L3–L4` arch: Shared Kernel, compat, WCAG, unsafe | [references/lens-l3-l4-arch-design.md](references/lens-l3-l4-arch-design.md) |
+| Security diff: `origin/<base>`, RLS, JWT/CSRF, TOCTOU | [references/lens-security-diff.md](references/lens-security-diff.md) |
+| Pass 3 schemas, 3-verdict, receipt contract, `Law T4` | [references/pass3-refutation-and-preservation.md](references/pass3-refutation-and-preservation.md) |
 
-## Evidence-First Output & Handoffs
+## Output & Done When
 
-1. **Header & Receipt:** Pinned `head_sha`, `head_tree_oid`, `release_status` + `policy_source`, tier/profile, `non_functional_gates_status`, `deterministic_counters`.
-2. **Confirmed (`P0` → `P3`):** Contiguous `file:start-end` anchor, invariant ID, trigger trace, repro/reason **first**; explanation **second**.
-3. **Handoffs (`untangle-evolve` / `ops-readiness`):** Persist `pass3-gate-receipt.json` (`head_sha`, `head_tree_oid`, `reviewed_sha`, `status`, `preservation_passed`, `blocking_findings_count`, `unverified_runtime_probes[]`, `non_functional_gates_passed`), `UNVERIFIED_SCOPE`, and `H1` notice.
+Emit: (1) `head_sha`, `head_tree_oid`, `release_status` + `policy_source`, tier/profile, `non_functional_gates_status`, `deterministic_counters`; (2) confirmed `P0`→`P3` findings (exact anchor, invariant, trigger trace, repro first; explanation second); (3) `pass3-gate-receipt.json` (for `untangle-evolve` / `ops-readiness`), `UNVERIFIED_SCOPE`, and `H1` notice.
 
-**Done when:** `HEAD`/`HEAD^{tree}` + `policy_source` pinned, clean `T0` fast-exited after safe checks OR `pass3-verify-gate.mjs` exited `0` (or manual receipt logged limits/unrun gates), zero repo edits, and counters/probes/`UNVERIFIED_SCOPE` cited.
+**Done when:** Clean `T0` fast-exited OR `pass3-verify-gate.mjs` exited `0` (or `PENDING_INDEPENDENT_REVIEW` manual receipt logged limits), zero repo edits, and all output fields above are cited.

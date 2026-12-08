@@ -3017,7 +3017,6 @@ test("untangle-transition-gate (P0 cross-script): pass0-ledger -> pass3-verify-g
         adversarial_scenario_checked: `Verified ${relPath} after retiring legacyCalcFee so checkout fee calculation matches canonical implementation.`,
         why_guard_holds: `${relPath}:1 binds directly to canonical fee logic with no remaining legacyCalcFee dependency.`,
         runtime_assumptions: [],
-        spot_audit_status: "VALID",
       });
     }
     writeFileSync(join(runDir, "coverage-ledger.json"), `${JSON.stringify(coverageLedger, null, 2)}\n`, "utf8");
@@ -3047,6 +3046,10 @@ test("untangle-transition-gate (P0 cross-script): pass0-ledger -> pass3-verify-g
           head_sha: shas.deleteSha,
           head_tree_oid: deleteTree,
           refuter_context_isolated: true,
+          clean_receipt_spot_audits: cleanReceipts.map((r) => ({
+            receipt_id: r.receipt_id,
+            spot_audit_status: "VALID",
+          })),
           verdicts: [],
           dismissal_audit_trail: [],
           deletion_preservation_audit: [
@@ -3093,15 +3096,9 @@ test("untangle-transition-gate (P0 cross-script): pass0-ledger -> pass3-verify-g
     assert.equal(p3Out.non_functional_gates_status, "NOT_RECORDED");
     assert.equal(p3Out.non_functional_gates_passed, null);
     assert.equal(p3Out.preservation_passed, true);
+    assert.equal(p3Out.refuter_context_isolated, true);
 
     const pass3ReceiptPath = join(runDir, "pass3-gate-receipt.json");
-    // Pre-merge compatibility bridge: if the unmerged pass3-verify-gate.mjs does not yet propagate
-    // refuter_context_isolated onto pass3-gate-receipt.json, hydrate it from the test's isolated refutation-report.json.
-    if (p3Out.refuter_context_isolated === undefined) {
-      const hydrated = JSON.parse(readFileSync(pass3ReceiptPath, "utf8"));
-      hydrated.refuter_context_isolated = true;
-      writeFileSync(pass3ReceiptPath, `${JSON.stringify(hydrated, null, 2)}\n`, "utf8");
-    }
 
     // 3a. Default NOT_RECORDED PASSES (exit 0) when step5_sha_locked_review.non_functional_gates_passed === true
     const passLedgerPath = join(dir, "ledger-pass.json");

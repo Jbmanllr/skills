@@ -220,6 +220,7 @@ export const RULE_REGISTRY: readonly RuleDescriptor[] = [
       "Target-project paths in backticks (e.g. `docs/adr/`)",
       "External http(s)/mailto URIs, #fragment anchors, template placeholders (<name>, {{var}}, *)",
       "Angle-bracket links with spaces like [doc](<references/User guide.md>)",
+      'Possessive peer-skill backtick references prefixed per path with `<peer>`\'s or "its" (conjoined second paths like `peer`\'s `references/a.md` and `references/b.md` must each repeat the possessive prefix)',
     ],
   },
   {

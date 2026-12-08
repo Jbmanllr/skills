@@ -462,30 +462,32 @@ function resolveCanonicalReleasePolicy(repoDir, baseBranch, baseBranchTipOid) {
   let sha = null;
   if (isNonEmptyString(baseBranch)) {
     const trimmed = baseBranch.trim();
-    const isRemoteRef =
-      trimmed.startsWith("refs/remotes/") ||
-      trimmed.startsWith("origin/");
-    if (isRemoteRef) {
-      const remoteOid = resolveCommitOid(repoDir, trimmed);
-      if (remoteOid) {
-        basis = "origin_base_ref";
-        ref = trimmed;
-        sha = remoteOid;
-      }
-    } else {
-      const strippedBranch = trimmed.startsWith("refs/heads/")
-        ? trimmed.slice("refs/heads/".length)
-        : trimmed;
-      const originRef = `refs/remotes/origin/${strippedBranch}`;
-      const originOid = resolveCommitOid(repoDir, originRef);
-      if (originOid) {
-        basis = "origin_base_ref";
-        ref = `origin/${strippedBranch}`;
-        sha = originOid;
-      } else if (baseBranchTipOid) {
-        basis = "local_base_ref";
-        ref = trimmed;
-        sha = baseBranchTipOid;
+    if (!trimmed.startsWith("-") && !/[\s\0]/.test(baseBranch)) {
+      const isRemoteRef =
+        trimmed.startsWith("refs/remotes/") ||
+        trimmed.startsWith("origin/");
+      if (isRemoteRef) {
+        const remoteOid = resolveCommitOid(repoDir, trimmed);
+        if (remoteOid) {
+          basis = "origin_base_ref";
+          ref = trimmed;
+          sha = remoteOid;
+        }
+      } else {
+        const strippedBranch = trimmed.startsWith("refs/heads/")
+          ? trimmed.slice("refs/heads/".length)
+          : trimmed;
+        const originRef = `refs/remotes/origin/${strippedBranch}`;
+        const originOid = resolveCommitOid(repoDir, originRef);
+        if (originOid) {
+          basis = "origin_base_ref";
+          ref = `origin/${strippedBranch}`;
+          sha = originOid;
+        } else if (baseBranchTipOid) {
+          basis = "local_base_ref";
+          ref = trimmed;
+          sha = baseBranchTipOid;
+        }
       }
     }
   }
@@ -4086,6 +4088,15 @@ function validateLedgerHeader(ledger, maxHexLen) {
     throw new GateError(2, "stop_budget.max_batches must be a non-negative integer");
   }
 
+  if (isNonEmptyString(ledger.base_branch)) {
+    const trimmedBase = ledger.base_branch.trim();
+    if (trimmedBase.startsWith("-") || /[\s\0]/.test(ledger.base_branch)) {
+      throw new GateError(
+        2,
+        `Invalid base_branch (${JSON.stringify(ledger.base_branch)}): unsafe git ref`,
+      );
+    }
+  }
   if (ledger.characterization_baseline_sha !== undefined && ledger.characterization_baseline_sha !== null) {
     assertHexSha(ledger.characterization_baseline_sha, "characterization_baseline_sha", maxHexLen);
   }
@@ -4234,25 +4245,37 @@ function validateLedgerAndPickBatch(ledger, batchId, nowMs, nowIso, maxHexLen = 
 
 function resolveCommitOid(repoDir, ref, { requireCommitObject = false } = {}) {
   if (!isNonEmptyString(ref)) return null;
+  const trimmed = ref.trim();
+  if (trimmed.startsWith("-") || /[\s\0]/.test(ref)) return null;
   if (requireCommitObject) {
-    const typeRes = runGit(repoDir, ["cat-file", "-t", "--", ref], { allowFail: true });
+    const typeRes = runGit(repoDir, ["cat-file", "-t", "--", trimmed], { allowFail: true });
     if (!typeRes.ok || typeRes.stdout.trim() !== "commit") return null;
   }
-  const res = runGit(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`], { allowFail: true });
+  const res = runGit(repoDir, ["rev-parse", "--verify", "--end-of-options", `${trimmed}^{commit}`], {
+    allowFail: true,
+  });
   return res.ok ? res.stdout.trim() : null;
 }
 
 function resolveTreeOid(repoDir, commitOid) {
   if (!isNonEmptyString(commitOid)) return null;
-  const res = runGit(repoDir, ["rev-parse", "--verify", `${commitOid}^{tree}`], { allowFail: true });
+  const trimmed = commitOid.trim();
+  if (trimmed.startsWith("-") || /[\s\0]/.test(commitOid)) return null;
+  const res = runGit(repoDir, ["rev-parse", "--verify", "--end-of-options", `${trimmed}^{tree}`], {
+    allowFail: true,
+  });
   return res.ok ? res.stdout.trim() : null;
 }
 
 function resolveTreeObjectOid(repoDir, treeRef) {
   if (!isNonEmptyString(treeRef)) return null;
-  const typeRes = runGit(repoDir, ["cat-file", "-t", "--", treeRef], { allowFail: true });
+  const trimmed = treeRef.trim();
+  if (trimmed.startsWith("-") || /[\s\0]/.test(treeRef)) return null;
+  const typeRes = runGit(repoDir, ["cat-file", "-t", "--", trimmed], { allowFail: true });
   if (!typeRes.ok || typeRes.stdout.trim() !== "tree") return null;
-  const res = runGit(repoDir, ["rev-parse", "--verify", `${treeRef}^{tree}`], { allowFail: true });
+  const res = runGit(repoDir, ["rev-parse", "--verify", "--end-of-options", `${trimmed}^{tree}`], {
+    allowFail: true,
+  });
   return res.ok ? res.stdout.trim() : null;
 }
 

@@ -1520,20 +1520,24 @@ function collectDirImmediateGlobals(repoDir, dirAbs, collector, excludedAbsList)
   }
 }
 
+function runGitLarge(repoDir, args, maxBuffer = 64 * 1024 * 1024) {
+  return spawnSync("git", ["-c", "core.fsmonitor=false", ...args], {
+    cwd: repoDir,
+    encoding: "utf8",
+    env: sanitizedEnv(),
+    maxBuffer,
+  });
+}
+
 function listGitIgnoredGlobalFiles(repoDir, excludedAbsList) {
   const skipPathspecs = [...DIGEST_SKIP_DIRS].flatMap((d) => [
     `:(exclude)${d}`,
     `:(exclude,glob)**/${d}/**`,
   ]);
-  const res = spawnSync(
-    "git",
+  const res = runGitLarge(
+    repoDir,
     ["ls-files", "-z", "--others", "--ignored", "--exclude-standard", "--", ".", ...skipPathspecs],
-    {
-      cwd: repoDir,
-      encoding: "utf8",
-      env: sanitizedEnv(),
-      maxBuffer: 64 * 1024 * 1024,
-    },
+    64 * 1024 * 1024,
   );
   if (res.status !== 0) {
     return [];
@@ -1560,12 +1564,7 @@ function listGitIgnoredGlobalFiles(repoDir, excludedAbsList) {
 }
 
 function collectGitSubmoduleEntries(repoDir, excludedAbsList) {
-  const stageRes = spawnSync("git", ["ls-files", "-z", "--stage"], {
-    cwd: repoDir,
-    encoding: "utf8",
-    env: sanitizedEnv(),
-    maxBuffer: 64 * 1024 * 1024,
-  });
+  const stageRes = runGitLarge(repoDir, ["ls-files", "-z", "--stage"], 64 * 1024 * 1024);
   if (stageRes.status !== 0 || !stageRes.stdout) {
     return null;
   }
@@ -1587,12 +1586,7 @@ function collectGitSubmoduleEntries(repoDir, excludedAbsList) {
     return null;
   }
   gitlinks.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-  const subStatusRes = spawnSync("git", ["submodule", "status", "--recursive"], {
-    cwd: repoDir,
-    encoding: "utf8",
-    env: sanitizedEnv(),
-    maxBuffer: 16 * 1024 * 1024,
-  });
+  const subStatusRes = runGit(repoDir, ["submodule", "status", "--recursive"]);
   const recursiveStatus = subStatusRes.status === 0 ? subStatusRes.stdout : "";
   return { gitlinks, recursiveStatus };
 }
@@ -1610,40 +1604,34 @@ function hashGitSubmoduleState(hash, submoduleInfo, chunkBuf) {
     }
     const headRes = runGit(link.abs, ["rev-parse", "HEAD"]);
     hashLengthPrefixedString(hash, headRes.status === 0 ? headRes.stdout.trim() : "uninitialized");
-    const statusRes = spawnSync(
-      "git",
-      ["-c", "core.quotepath=false", "status", "--porcelain=v1", "-z"],
-      {
-        cwd: link.abs,
-        encoding: "utf8",
-        env: sanitizedEnv(),
-        maxBuffer: 16 * 1024 * 1024,
-      },
-    );
+    const statusRes = runGit(link.abs, [
+      "-c",
+      "core.quotepath=false",
+      "status",
+      "--porcelain=v1",
+      "-z",
+    ]);
     const statusOut = statusRes.status === 0 ? statusRes.stdout : "";
     hashLengthPrefixedString(hash, statusOut);
     if (statusOut.length > 0) {
-      const diffRes = spawnSync(
-        "git",
-        ["-c", "core.quotepath=false", "diff", "--no-color", "HEAD"],
-        {
-          cwd: link.abs,
-          encoding: "utf8",
-          env: sanitizedEnv(),
-          maxBuffer: 32 * 1024 * 1024,
-        },
+      const diffRes = runGitLarge(
+        link.abs,
+        [
+          "-c",
+          "core.quotepath=false",
+          "-c",
+          "diff.external=",
+          "diff",
+          "--no-ext-diff",
+          "--no-textconv",
+          "--no-color",
+          "HEAD",
+          "--",
+        ],
+        32 * 1024 * 1024,
       );
       hashLengthPrefixedString(hash, diffRes.status === 0 ? diffRes.stdout : "");
-      const untrackedRes = spawnSync(
-        "git",
-        ["ls-files", "-z", "--others", "--exclude-standard"],
-        {
-          cwd: link.abs,
-          encoding: "utf8",
-          env: sanitizedEnv(),
-          maxBuffer: 16 * 1024 * 1024,
-        },
-      );
+      const untrackedRes = runGit(link.abs, ["ls-files", "-z", "--others", "--exclude-standard"]);
       if (untrackedRes.status === 0 && untrackedRes.stdout) {
         const untracked = untrackedRes.stdout
           .split("\0")
@@ -1671,12 +1659,11 @@ function listGitWorkingTreeFiles(repoDir, excludedAbsList) {
   if (inside.status !== 0 || inside.stdout.trim() !== "true") {
     return null;
   }
-  const res = spawnSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard"], {
-    cwd: repoDir,
-    encoding: "utf8",
-    env: sanitizedEnv(),
-    maxBuffer: 64 * 1024 * 1024,
-  });
+  const res = runGitLarge(
+    repoDir,
+    ["ls-files", "-z", "--cached", "--others", "--exclude-standard"],
+    64 * 1024 * 1024,
+  );
   if (res.status !== 0) {
     return null;
   }
@@ -3186,6 +3173,12 @@ export function validateGatePlanConfig(parsed, sourceLabel = ".gate-plan.json") 
     if (typeof parsed.baseRef !== "string" || parsed.baseRef.trim().length === 0) {
       throw new Error(`Invalid "baseRef" in ${sourceLabel}: must be a non-empty string`);
     }
+    const trimmedBaseRef = parsed.baseRef.trim();
+    if (trimmedBaseRef.startsWith("-") || /[\s\0]/.test(trimmedBaseRef)) {
+      throw new Error(
+        `Invalid "baseRef" in ${sourceLabel} (${JSON.stringify(parsed.baseRef)}): unsafe git ref`,
+      );
+    }
   }
   const docsPatterns =
     parsed.docsPatterns !== undefined
@@ -3272,12 +3265,18 @@ function loadGatePlanConfig(repoDir, explicitPath, configRef = null) {
       throw new Error(`Invalid --config-ref "${configRef}": unsafe git ref`);
     }
     const posixRelPath = resolvePinnedConfigRelPath(explicitPath);
-    const refProbe = runGit(repoDir, ["rev-parse", "--verify", "--quiet", `${ref}^{tree}`]);
+    const refProbe = runGit(repoDir, [
+      "rev-parse",
+      "--verify",
+      "--quiet",
+      "--end-of-options",
+      `${ref}^{tree}`,
+    ]);
     if (refProbe.status !== 0) {
       throw new Error(`Unable to resolve --config-ref "${ref}"`);
     }
     const spec = `${ref}:${posixRelPath}`;
-    const showRes = runGit(repoDir, ["show", spec]);
+    const showRes = runGit(repoDir, ["show", "--end-of-options", spec]);
     if (showRes.status !== 0) {
       const detail = (showRes.stderr || "").trim();
       throw new Error(
@@ -3319,20 +3318,33 @@ function loadGatePlanConfig(repoDir, explicitPath, configRef = null) {
   return { config: parsed, compiled, configUsed: target };
 }
 
+function assertSafeBaseRef(rawRef, label) {
+  if (typeof rawRef !== "string" || rawRef.trim().length === 0) {
+    throw new Error(`Invalid ${label}: must be a non-empty git ref`);
+  }
+  const trimmed = rawRef.trim();
+  if (trimmed.startsWith("-") || /[\s\0]/.test(trimmed)) {
+    throw new Error(`Invalid ${label} "${rawRef}": unsafe git ref`);
+  }
+  return trimmed;
+}
+
 function detectBaseRef(repoDir, explicitBase, configBase) {
   const candidates = [];
-  if (explicitBase) candidates.push(explicitBase);
-  if (typeof configBase === "string" && configBase.trim()) candidates.push(configBase.trim());
-  if (!explicitBase && !configBase) {
+  if (explicitBase !== null && explicitBase !== undefined) {
+    candidates.push(assertSafeBaseRef(explicitBase, "--base ref"));
+  } else if (configBase !== null && configBase !== undefined) {
+    candidates.push(assertSafeBaseRef(configBase, "baseRef"));
+  } else {
     candidates.push("origin/main", "main", "origin/master", "master", "HEAD~1");
   }
   for (const ref of candidates) {
-    const probe = runGit(repoDir, ["rev-parse", "--verify", "--quiet", ref]);
+    const probe = runGit(repoDir, ["rev-parse", "--verify", "--quiet", "--end-of-options", ref]);
     if (probe.status === 0) {
       return ref;
     }
   }
-  if (explicitBase) {
+  if (explicitBase !== null && explicitBase !== undefined) {
     throw new Error(`Unable to resolve --base ref "${explicitBase}"`);
   }
   return null;

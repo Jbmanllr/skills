@@ -4,11 +4,12 @@ import {
   existsSync,
   mkdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, extname, join, posix, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage: pass0-ledger.mjs [options]
@@ -45,6 +46,15 @@ Exit codes:
 `;
 
 const GIT_ENV_LEAKS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"];
+
+const SAFE_GIT_DIFF_ARGS = [
+  "-c",
+  "core.quotepath=false",
+  "-c",
+  "diff.external=",
+  "-c",
+  "core.fsmonitor=false",
+];
 
 const LOCKFILE_NAMES = new Set([
   "package-lock.json",
@@ -95,6 +105,27 @@ const TRUST_BOUNDARY_RE =
 
 const ABI_FFI_PATH_RE =
   /(?:\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|def)$|(?:^|\/)(?:abi|ffi|bindgen|native|include)(?:\/|\.|$))/i;
+
+const ABI_FFI_SOURCE_EXTS = new Set([
+  ".rs",
+  ".go",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".h",
+  ".hpp",
+  ".hh",
+  ".hxx",
+  ".py",
+  ".zig",
+  ".swift",
+  ".m",
+  ".mm",
+  ".cs",
+  ".java",
+  ".kt",
+]);
 
 const ABI_FFI_CONTENT_RE =
   /\bextern\s+"C"|#\[\s*(?:no_mangle|repr\s*\(\s*C\s*\))\s*\]|__declspec\s*\(\s*dllexport\s*\)|__attribute__\s*\(\s*\(\s*visibility\b|\bcgo\b/;
@@ -198,6 +229,104 @@ function writeAtomic(filePath, content) {
   renameSync(tmp, filePath);
 }
 
+function toPosix(relPath) {
+  return sep === "\\" ? relPath.replaceAll("\\", "/") : relPath;
+}
+
+function isSameOrContains(parentPath, childPath) {
+  const rel = relative(parentPath, childPath);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function canonicalRealpath(targetPath) {
+  let resolved =
+    typeof realpathSync.native === "function" ? realpathSync.native(targetPath) : realpathSync(targetPath);
+  if (process.platform === "win32") {
+    resolved = resolved.replace(/^\\\\\?\\/, "");
+    if (/^[A-Z]:/.test(resolved)) {
+      resolved = resolved[0].toLowerCase() + resolved.slice(1);
+    }
+  }
+  return resolved;
+}
+
+function canonicalizeMaybeMissing(targetPath) {
+  const abs = resolve(targetPath);
+  const tail = [];
+  let cur = abs;
+  while (!existsSync(cur)) {
+    const parent = dirname(cur);
+    if (parent === cur) return abs;
+    tail.unshift(basename(cur));
+    cur = parent;
+  }
+  return join(canonicalRealpath(cur), ...tail);
+}
+
+function assertConfinedOutDir(repoDir, outDir, outputFilenames) {
+  const repoReal = canonicalRealpath(repoDir);
+  const outCanonical = canonicalizeMaybeMissing(outDir);
+  if (!isSameOrContains(repoReal, outCanonical)) return;
+
+  const relOut = toPosix(relative(repoReal, outCanonical));
+  if (relOut === "") {
+    process.stderr.write("ERROR: --out-dir must not be the repository root itself.\n");
+    process.exit(2);
+  }
+  const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", relOut], { allowFail: true });
+  if (!ignRes.ok) {
+    process.stderr.write(
+      `ERROR: --out-dir inside repository must be gitignored (got "${relOut}").\n`,
+    );
+    process.exit(2);
+  }
+  for (const name of outputFilenames) {
+    const relTarget = posix.join(relOut, name);
+    const trackedRes = runGit(repoDir, ["ls-files", "--error-unmatch", "--", relTarget], {
+      allowFail: true,
+    });
+    if (trackedRes.ok) {
+      process.stderr.write(
+        `ERROR: Refusing to overwrite git-tracked artifact path "${relTarget}" inside --out-dir.\n`,
+      );
+      process.exit(2);
+    }
+  }
+}
+
+function computeMarkdownFenceLineSet(text) {
+  const fencedLines = new Set();
+  if (!text) return fencedLines;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let openChar = null;
+  let openLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const raw = lines[i];
+    const openMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(raw);
+    if (openChar === null) {
+      if (openMatch) {
+        const marker = openMatch[1];
+        const ch = marker[0];
+        const rest = raw.slice(openMatch[0].length);
+        if (ch === "`" && rest.includes("`")) continue;
+        openChar = ch;
+        openLen = marker.length;
+        fencedLines.add(lineNo);
+      }
+    } else {
+      fencedLines.add(lineNo);
+      const closeRe = new RegExp(`^[ ]{0,3}${openChar}{${openLen},}[ \\t]*$`);
+      if (closeRe.test(raw)) {
+        openChar = null;
+        openLen = 0;
+      }
+    }
+  }
+  return fencedLines;
+}
+
 function globToRegex(glob) {
   const escaped = glob
     .replace(/[.+^${}()|[\]\\]/g, "\\$&")
@@ -213,15 +342,16 @@ function detectReleaseStatus(repoDir, refForPolicy) {
   if (!res.ok) {
     return { status: "released", found: false, declared: false, contradictory: false };
   }
-  const text = res.stdout.replace(/\r\n/g, "\n");
+  const normalized = res.stdout.replace(/\r\n/g, "\n");
+  const fencedLines = computeMarkdownFenceLineSet(normalized);
+  const text = normalized
+    .split("\n")
+    .map((line, idx) => (fencedLines.has(idx + 1) ? "" : line))
+    .join("\n");
+
   const declaredValues = new Set();
 
-  // 1. Inline declaration: "Release status: pre-release" / "Release status — released"
-  for (const m of text.matchAll(/release\s+status\s*[:—-]\s*`?(pre-release|released)`?(?![a-z0-9-])/gi)) {
-    declaredValues.add(m[1].toLowerCase());
-  }
-
-  // 2. Markdown heading section: "## Release status\n\n`pre-release`" (with or without explanation/dash)
+  // 1. Markdown heading section: "## Release status" (accepts plain, backticked, bold/italic)
   const headingRe = /^#{1,6}\s+release\s+status\b[^\n]*$/gim;
   let hm = headingRe.exec(text);
   while (hm !== null) {
@@ -230,8 +360,10 @@ function detectReleaseStatus(repoDir, refForPolicy) {
     for (const rawLine of lines) {
       const trimmed = rawLine.trim();
       if (!trimmed) continue;
-      if (trimmed.startsWith("#")) break;
-      const valMatch = /^(?:[-*]\s*)?`?(pre-release|released)`?(?:\s*[—:.-]|\s*$)/i.exec(trimmed);
+      if (/^#{1,6}\s/.test(trimmed)) break;
+      const valMatch =
+        /^(?:[-*+]\s*)?[*_`]*\b(pre-release|released)\b[*_`]*\s*(?:[—:.-]|$)/i.exec(trimmed) ??
+        /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/i.exec(trimmed);
       if (valMatch) {
         declaredValues.add(valMatch[1].toLowerCase());
       }
@@ -240,8 +372,10 @@ function detectReleaseStatus(repoDir, refForPolicy) {
     hm = headingRe.exec(text);
   }
 
-  // 3. Standalone lead line: "`pre-release` — ..."
-  for (const m of text.matchAll(/^`?(pre-release|released)`?\s*[—-]/gim)) {
+  // 2. Inline declaration outside fenced code blocks ("Release status: pre-release" / "Release status — released")
+  for (const m of text.matchAll(
+    /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/gi,
+  )) {
     declaredValues.add(m[1].toLowerCase());
   }
 
@@ -276,8 +410,6 @@ function classifyOutOfScope(relPath, rawBuf, excludeRegexes) {
   if (
     lower.startsWith("dist/") ||
     lower.includes("/dist/") ||
-    lower.startsWith("build/") ||
-    lower.includes("/build/") ||
     lower.startsWith(".next/") ||
     lower.includes("/.next/") ||
     lower.startsWith("coverage/") ||
@@ -333,41 +465,308 @@ function resolveJsImport(fromFile, spec, fileSet) {
   return null;
 }
 
+function stripCStyleComments(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (ch === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "/" && next === "*") {
+      out += "  ";
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
+        out += text[i] === "\n" ? "\n" : " ";
+        i += 1;
+      }
+      if (i < text.length) {
+        out += "  ";
+        i += 2;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'" || ch === "`") {
+      const q = ch;
+      out += q;
+      i += 1;
+      while (i < text.length && text[i] !== q) {
+        if (text[i] === "\\" && i + 1 < text.length) {
+          out += text[i] + text[i + 1];
+          i += 2;
+          continue;
+        }
+        if (q !== "`" && text[i] === "\n") break;
+        out += text[i];
+        i += 1;
+      }
+      if (i < text.length && text[i] === q) {
+        out += q;
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function stripPythonComments(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    const ch = text[i];
+    if (ch === "#") {
+      while (i < text.length && text[i] !== "\n") {
+        out += " ";
+        i += 1;
+      }
+      continue;
+    }
+    if ((ch === '"' || ch === "'") && text[i + 1] === ch && text[i + 2] === ch) {
+      const q = ch;
+      out += q + q + q;
+      i += 3;
+      while (i < text.length && !(text[i] === q && text[i + 1] === q && text[i + 2] === q)) {
+        if (text[i] === "\\" && i + 1 < text.length) {
+          out += text[i] + text[i + 1];
+          i += 2;
+          continue;
+        }
+        out += text[i];
+        i += 1;
+      }
+      if (i + 2 < text.length) {
+        out += q + q + q;
+        i += 3;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      const q = ch;
+      out += q;
+      i += 1;
+      while (i < text.length && text[i] !== q && text[i] !== "\n") {
+        if (text[i] === "\\" && i + 1 < text.length) {
+          out += text[i] + text[i + 1];
+          i += 2;
+          continue;
+        }
+        out += text[i];
+        i += 1;
+      }
+      if (i < text.length && text[i] === q) {
+        out += q;
+        i += 1;
+      }
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function resolvePythonCandidates(baseDir, modParts, fileSet, relPath, targets) {
+  if (modParts.length === 0) return;
+  const joined = baseDir && baseDir !== "." ? posix.join(baseDir, ...modParts) : posix.join(...modParts);
+  const norm = posix.normalize(joined);
+  for (const cand of [`${norm}.py`, `${norm}/__init__.py`]) {
+    if (fileSet.has(cand) && cand !== relPath) {
+      targets.add(cand);
+    }
+  }
+}
+
+function inferRustCrateSrcRoot(relPath, fileSet) {
+  let cur = posix.dirname(relPath);
+  while (cur && cur !== ".") {
+    if (fileSet.has(posix.join(cur, "lib.rs")) || fileSet.has(posix.join(cur, "main.rs"))) {
+      return cur;
+    }
+    const parent = posix.dirname(cur);
+    if (parent === cur) break;
+    cur = parent;
+  }
+  if (fileSet.has("lib.rs") || fileSet.has("main.rs")) return ".";
+
+  // Fallback when lib.rs/main.rs isn't present in a minimal crate fixture: nearest ancestor "src" dir
+  const segs = relPath.split("/");
+  for (let idx = segs.length - 2; idx >= 0; idx -= 1) {
+    if (segs[idx] === "src") {
+      return segs.slice(0, idx + 1).join("/");
+    }
+  }
+  return posix.dirname(relPath);
+}
+
+function expandRustUseTree(tree) {
+  const trimmed = tree.trim();
+  if (!trimmed) return [];
+  const braceIdx = trimmed.indexOf("{");
+  if (braceIdx === -1) {
+    const clean = trimmed.replace(/\s+as\s+[A-Za-z0-9_]+$/i, "").trim();
+    return clean ? [clean] : [];
+  }
+  const closeIdx = trimmed.lastIndexOf("}");
+  if (closeIdx <= braceIdx) return [];
+  const prefix = trimmed.slice(0, braceIdx).trim();
+  const inner = trimmed.slice(braceIdx + 1, closeIdx);
+  const results = [];
+  let depth = 0;
+  let cur = "";
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "{") depth += 1;
+    else if (ch === "}") depth -= 1;
+    if (ch === "," && depth === 0) {
+      for (const item of expandRustUseTree(cur)) {
+        results.push(item === "self" ? prefix.replace(/::$/, "") : `${prefix}${item}`);
+      }
+      cur = "";
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur.trim()) {
+    for (const item of expandRustUseTree(cur)) {
+      results.push(item === "self" ? prefix.replace(/::$/, "") : `${prefix}${item}`);
+    }
+  }
+  return results;
+}
+
+function resolveRustModulePath(baseDir, segs, fileSet, relPath, targets) {
+  for (let len = segs.length; len >= 1; len -= 1) {
+    const sub = segs.slice(0, len);
+    const joined = baseDir && baseDir !== "." ? posix.join(baseDir, ...sub) : posix.join(...sub);
+    const norm = posix.normalize(joined);
+    for (const cand of [`${norm}.rs`, `${norm}/mod.rs`]) {
+      if (fileSet.has(cand) && cand !== relPath) {
+        targets.add(cand);
+        return;
+      }
+    }
+  }
+}
+
 function extractStaticImports(relPath, text, fileSet) {
   const ext = extname(relPath).toLowerCase();
   const targets = new Set();
 
   if (JS_EXTENSIONS.includes(ext)) {
+    const clean = stripCStyleComments(text);
     const re =
-      /(?:import\s+(?:[\s\S]*?\s+from\s+)?|export\s+[\s\S]*?\s+from\s+|require\s*\(\s*|import\s*\(\s*)["']([^"'\n]+)["']/g;
-    let m = re.exec(text);
+      /(?:import\s+(?:(?:type\s+)?(?:[A-Za-z0-9_$*,\s]+|\{[^;{}]*\})\s+from\s+)?|export\s+(?:type\s+)?(?:\*(?:\s+as\s+[A-Za-z0-9_$]+)?|\{[^;{}]*\})\s+from\s+|require\s*\(\s*|import\s*\(\s*)["']([^"'\n]+)["']/g;
+    let m = re.exec(clean);
     while (m !== null) {
       const resolved = resolveJsImport(relPath, m[1], fileSet);
       if (resolved && resolved !== relPath) targets.add(resolved);
-      m = re.exec(text);
+      m = re.exec(clean);
     }
   } else if (ext === ".py") {
-    const re = /^\s*(?:from\s+([a-zA-Z0-9_.]+)\s+import|import\s+([a-zA-Z0-9_.]+))/gm;
-    let m = re.exec(text);
+    const clean = stripPythonComments(text);
+    const fromRe = /^\s*from\s+(\.*)((?:[a-zA-Z0-9_]+(?:\.[a-zA-Z0-9_]+)*)?)\s+import\s+([^\n;#]+)/gm;
+    let m = fromRe.exec(clean);
     while (m !== null) {
-      const mod = (m[1] ?? m[2] ?? "").replace(/^\.+/, "").replaceAll(".", "/");
-      if (mod) {
-        for (const cand of [`${mod}.py`, `${mod}/__init__.py`]) {
-          if (fileSet.has(cand) && cand !== relPath) targets.add(cand);
+      const dots = m[1] ?? "";
+      const modStr = m[2] ?? "";
+      const importedRaw = (m[3] ?? "").replace(/[()]/g, "");
+      const importedNames = importedRaw
+        .split(",")
+        .map((s) => s.trim().split(/\s+as\s+/i)[0]?.trim())
+        .filter((s) => s && s !== "*");
+
+      if (dots.length > 0) {
+        let baseDir = posix.dirname(relPath);
+        let hopsUp = dots.length - 1;
+        while (hopsUp > 0 && baseDir && baseDir !== ".") {
+          baseDir = posix.dirname(baseDir);
+          hopsUp -= 1;
+        }
+        const modParts = modStr ? modStr.split(".") : [];
+        if (modParts.length > 0) {
+          resolvePythonCandidates(baseDir, modParts, fileSet, relPath, targets);
+          for (const imp of importedNames) {
+            resolvePythonCandidates(baseDir, [...modParts, imp], fileSet, relPath, targets);
+          }
+        } else {
+          for (const imp of importedNames) {
+            resolvePythonCandidates(baseDir, [imp], fileSet, relPath, targets);
+          }
+        }
+      } else if (modStr) {
+        const modParts = modStr.split(".");
+        for (const rootDir of [".", "src", "lib"]) {
+          resolvePythonCandidates(rootDir, modParts, fileSet, relPath, targets);
+          for (const imp of importedNames) {
+            resolvePythonCandidates(rootDir, [...modParts, imp], fileSet, relPath, targets);
+          }
         }
       }
-      m = re.exec(text);
+      m = fromRe.exec(clean);
+    }
+
+    const importRe = /^\s*import\s+([a-zA-Z0-9_.,\s]+?)(?:\s+as\s+[a-zA-Z0-9_]+)?\s*$/gm;
+    let im = importRe.exec(clean);
+    while (im !== null) {
+      for (const rawMod of im[1].split(",")) {
+        const modStr = rawMod.trim().split(/\s+as\s+/i)[0]?.trim();
+        if (!modStr) continue;
+        const modParts = modStr.split(".");
+        for (const rootDir of [".", "src", "lib"]) {
+          resolvePythonCandidates(rootDir, modParts, fileSet, relPath, targets);
+        }
+      }
+      im = importRe.exec(clean);
     }
   } else if (ext === ".rs") {
-    const modRe = /^\s*(?:pub\s+)?mod\s+([a-zA-Z0-9_]+)\s*;/gm;
-    let m = modRe.exec(text);
+    const clean = stripCStyleComments(text);
+    const dir = posix.dirname(relPath);
+    const baseName = posix.basename(relPath, ".rs");
+    const isModRoot = baseName === "lib" || baseName === "main" || baseName === "mod";
+    const childDir = isModRoot ? dir : posix.join(dir, baseName);
+    const crateSrcRoot = inferRustCrateSrcRoot(relPath, fileSet);
+
+    const modRe = /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?mod\s+([a-zA-Z0-9_]+)\s*;/gm;
+    let m = modRe.exec(clean);
     while (m !== null) {
-      const dir = posix.dirname(relPath);
-      for (const cand of [posix.join(dir, `${m[1]}.rs`), posix.join(dir, m[1], "mod.rs")]) {
-        const norm = posix.normalize(cand);
-        if (fileSet.has(norm) && norm !== relPath) targets.add(norm);
+      for (const searchDir of [dir, childDir]) {
+        for (const cand of [posix.join(searchDir, `${m[1]}.rs`), posix.join(searchDir, m[1], "mod.rs")]) {
+          const norm = posix.normalize(cand);
+          if (fileSet.has(norm) && norm !== relPath) targets.add(norm);
+        }
       }
-      m = modRe.exec(text);
+      m = modRe.exec(clean);
+    }
+
+    const useRe = /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?use\s+([^;]+);/gm;
+    let um = useRe.exec(clean);
+    while (um !== null) {
+      for (const expanded of expandRustUseTree(um[1])) {
+        const parts = expanded.split("::").map((s) => s.trim()).filter(Boolean);
+        if (parts.length < 2) continue;
+        if (parts[0] === "crate") {
+          resolveRustModulePath(crateSrcRoot, parts.slice(1), fileSet, relPath, targets);
+        } else if (parts[0] === "super") {
+          let superDir = isModRoot ? posix.dirname(dir) : dir;
+          let idx = 1;
+          while (parts[idx] === "super" && superDir && superDir !== ".") {
+            superDir = posix.dirname(superDir);
+            idx += 1;
+          }
+          resolveRustModulePath(superDir, parts.slice(idx), fileSet, relPath, targets);
+        } else if (parts[0] === "self") {
+          resolveRustModulePath(childDir, parts.slice(1), fileSet, relPath, targets);
+        }
+      }
+      um = useRe.exec(clean);
     }
   }
 
@@ -468,9 +867,12 @@ function parseGitHistory(repoDir, headSha, sinceEpoch, ignoredShas, inScopeSet) 
   const logRes = runGit(
     repoDir,
     [
-      "-c",
-      "core.quotepath=false",
+      ...SAFE_GIT_DIFF_ARGS,
       "log",
+      "--no-merges",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
       "--no-renames",
       `--since=@${sinceEpoch}`,
       "--pretty=format:COMMIT\t%H\t%ae",
@@ -494,8 +896,9 @@ function parseGitHistory(repoDir, headSha, sinceEpoch, ignoredShas, inScopeSet) 
 
   function flushCommit() {
     if (!currentSha || skipCommit) return;
-    windowCommitCount += 1;
     const unique = Array.from(new Set(commitFiles)).filter((f) => inScopeSet.has(f)).sort();
+    if (unique.length === 0) return;
+    windowCommitCount += 1;
     if (unique.length >= 2 && unique.length <= 30) {
       for (let i = 0; i < unique.length; i += 1) {
         for (let j = i + 1; j < unique.length; j += 1) {
@@ -544,9 +947,11 @@ function parseGitHistory(repoDir, headSha, sinceEpoch, ignoredShas, inScopeSet) 
 
 function computePinnedDiffStats(repoDir, mergeBaseSha, headSha) {
   const numstatRaw = runGit(repoDir, [
-    "-c",
-    "core.quotepath=false",
+    ...SAFE_GIT_DIFF_ARGS,
     "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
     "--numstat",
     "-z",
     mergeBaseSha,
@@ -604,7 +1009,70 @@ function slugify(text) {
     .replace(/^-+|-+$/g, "") || "root";
 }
 
-function buildSeamManifest(fileInfos, s7Pairs) {
+function packBilateralSeams(prefix, sideAAll, sideBAll, maxSliceTokens) {
+  const sideBFiltered = sideBAll.filter((b) => !sideAAll.some((a) => a.path === b.path));
+  if (sideAAll.length === 0 || sideBFiltered.length === 0) return [];
+
+  const seams = [];
+  let idxA = 0;
+  let idxB = 0;
+  let partNum = 0;
+
+  while (idxA < sideAAll.length || idxB < sideBFiltered.length) {
+    partNum += 1;
+    const chunkA = [];
+    const chunkB = [];
+    let tokens = 0;
+
+    // Seed with at least 1 file from each side (wrapping if one side is shorter)
+    const firstA = sideAAll[idxA < sideAAll.length ? idxA : sideAAll.length - 1];
+    const firstB = sideBFiltered[idxB < sideBFiltered.length ? idxB : sideBFiltered.length - 1];
+    chunkA.push(firstA);
+    chunkB.push(firstB);
+    tokens = firstA.estTokens + firstB.estTokens;
+    if (idxA < sideAAll.length) idxA += 1;
+    if (idxB < sideBFiltered.length) idxB += 1;
+
+    const oversized = tokens > maxSliceTokens;
+    if (!oversized) {
+      while (chunkA.length < 6 || chunkB.length < 6) {
+        let added = false;
+        if (idxA < sideAAll.length && chunkA.length < 6 && tokens + sideAAll[idxA].estTokens <= maxSliceTokens) {
+          chunkA.push(sideAAll[idxA]);
+          tokens += sideAAll[idxA].estTokens;
+          idxA += 1;
+          added = true;
+        }
+        if (
+          idxB < sideBFiltered.length &&
+          chunkB.length < 6 &&
+          tokens + sideBFiltered[idxB].estTokens <= maxSliceTokens
+        ) {
+          chunkB.push(sideBFiltered[idxB]);
+          tokens += sideBFiltered[idxB].estTokens;
+          idxB += 1;
+          added = true;
+        }
+        if (!added) break;
+      }
+    }
+
+    seams.push({
+      seam_id: `${prefix}-${String(partNum).padStart(2, "0")}`,
+      side_a: chunkA.map((f) => f.path),
+      side_b: chunkB.map((f) => f.path),
+      est_code_tokens: tokens,
+      oversized_subslice_required: oversized,
+    });
+
+    if (idxA >= sideAAll.length && idxB >= sideBFiltered.length) break;
+    if (partNum >= 20) break;
+  }
+
+  return seams;
+}
+
+function buildSeamManifest(fileInfos, s7Pairs, maxSliceTokens) {
   const manifest = {
     S1_client_api: [],
     S2_auth_tenant_rls: [],
@@ -618,91 +1086,63 @@ function buildSeamManifest(fileInfos, s7Pairs) {
 
   const clientFiles = fileInfos.filter((f) => /(?:^|\/)(?:web|ui|client|frontend|consumers?)\//i.test(f.path));
   const apiFiles = fileInfos.filter((f) => /(?:^|\/)(?:api|routes?|contracts?|schemas?|serializers?)\//i.test(f.path));
-  if (clientFiles.length > 0 && apiFiles.length > 0) {
-    const sideA = clientFiles.slice(0, 6);
-    const sideB = apiFiles.slice(0, 6);
-    manifest.S1_client_api.push({
-      seam_id: "SEAM-S1-01",
-      side_a: sideA.map((f) => f.path),
-      side_b: sideB.map((f) => f.path),
-      est_code_tokens: [...sideA, ...sideB].reduce((acc, f) => acc + f.estTokens, 0),
-    });
-  }
+  manifest.S1_client_api = packBilateralSeams("SEAM-S1", clientFiles, apiFiles, maxSliceTokens);
 
   const authFiles = fileInfos.filter((f) => /(?:auth|rbac|acl|tenant|permission|middleware)/i.test(f.path));
   const rlsFiles = fileInfos.filter((f) => /(?:rls|policy|migrations?|\.sql$)/i.test(f.path));
   if (authFiles.length > 0) {
-    const sideA = authFiles.slice(0, 6);
-    const sideB = (rlsFiles.length > 0 ? rlsFiles : fileInfos.filter((f) => /(?:service|handler|route)/i.test(f.path)))
-      .filter((f) => !sideA.some((a) => a.path === f.path))
-      .slice(0, 6);
-    if (sideB.length > 0) {
-      manifest.S2_auth_tenant_rls.push({
-        seam_id: "SEAM-S2-01",
-        side_a: sideA.map((f) => f.path),
-        side_b: sideB.map((f) => f.path),
-        est_code_tokens: [...sideA, ...sideB].reduce((acc, f) => acc + f.estTokens, 0),
-      });
-    }
+    const sideB = rlsFiles.length > 0 ? rlsFiles : fileInfos.filter((f) => /(?:service|handler|route)/i.test(f.path));
+    manifest.S2_auth_tenant_rls = packBilateralSeams("SEAM-S2", authFiles, sideB, maxSliceTokens);
   }
 
   const ddlFiles = fileInfos.filter((f) => /(?:\.sql$|migrations?\/|schema\.prisma$|store|repo|db)/i.test(f.path));
   const domainFiles = fileInfos.filter((f) => /(?:service|domain|billing|invoice|order|pricing)/i.test(f.path));
-  if (ddlFiles.length > 0 && domainFiles.length > 0) {
-    const sideA = domainFiles.slice(0, 6);
-    const sideB = ddlFiles.filter((f) => !sideA.some((a) => a.path === f.path)).slice(0, 6);
-    if (sideB.length > 0) {
-      manifest.S3_domain_storage_ddl.push({
-        seam_id: "SEAM-S3-01",
-        side_a: sideA.map((f) => f.path),
-        side_b: sideB.map((f) => f.path),
-        est_code_tokens: [...sideA, ...sideB].reduce((acc, f) => acc + f.estTokens, 0),
-      });
-    }
-  }
+  manifest.S3_domain_storage_ddl = packBilateralSeams("SEAM-S3", domainFiles, ddlFiles, maxSliceTokens);
 
   const asyncSideA = fileInfos.filter((f) => /(?:job|worker|queue|outbox|webhook|transport|event)/i.test(f.path));
   const asyncSideB = fileInfos.filter((f) => /(?:ledger|state-store|store|billing|payment|idempoten)/i.test(f.path));
-  if (asyncSideA.length > 0 && asyncSideB.length > 0) {
-    const sideA = asyncSideA.slice(0, 6);
-    const sideB = asyncSideB.filter((f) => !sideA.some((a) => a.path === f.path)).slice(0, 6);
-    if (sideB.length > 0) {
-      manifest.S4_async_outbox_webhooks.push({
-        seam_id: "SEAM-S4-01",
-        side_a: sideA.map((f) => f.path),
-        side_b: sideB.map((f) => f.path),
-        est_code_tokens: [...sideA, ...sideB].reduce((acc, f) => acc + f.estTokens, 0),
-      });
-    }
-  }
+  manifest.S4_async_outbox_webhooks = packBilateralSeams("SEAM-S4", asyncSideA, asyncSideB, maxSliceTokens);
 
-  const resilienceFiles = fileInfos.filter((f) => /(?:retry|timeout|backoff|circuit|rate-limit|client|http)/i.test(f.path));
-  if (resilienceFiles.length >= 2) {
-    const mid = Math.ceil(resilienceFiles.length / 2);
-    const sideA = resilienceFiles.slice(0, Math.min(mid, 5));
-    const sideB = resilienceFiles.slice(mid, mid + 5);
-    manifest.S5_resilience_timeouts_budgets.push({
-      seam_id: "SEAM-S5-01",
-      side_a: sideA.map((f) => f.path),
-      side_b: sideB.map((f) => f.path),
-      est_code_tokens: [...sideA, ...sideB].reduce((acc, f) => acc + f.estTokens, 0),
-    });
+  // S5: Separate outer callers/gateways/routes/jobs (side_a) from inner HTTP/RPC/retry/timeout clients (side_b)
+  const s5InnerClients = fileInfos.filter((f) =>
+    /(?:retry|timeout|backoff|circuit|rate-limit|client|http|fetch|grpc|rpc|transport|pool)/i.test(f.path),
+  );
+  if (s5InnerClients.length > 0) {
+    const innerSet = new Set(s5InnerClients.map((f) => f.path));
+    const s5OuterCallers = fileInfos.filter(
+      (f) =>
+        !innerSet.has(f.path) &&
+        /(?:^|\/)(?:routes?|controllers?|handlers?|gateway|api|scheduler|jobs?|workers?|server|app|service|cli)/i.test(
+          f.path,
+        ),
+    );
+    if (s5OuterCallers.length > 0) {
+      manifest.S5_resilience_timeouts_budgets = packBilateralSeams(
+        "SEAM-S5",
+        s5OuterCallers,
+        s5InnerClients,
+        maxSliceTokens,
+      );
+    } else if (s5InnerClients.length >= 2) {
+      const mid = Math.ceil(s5InnerClients.length / 2);
+      manifest.S5_resilience_timeouts_budgets = packBilateralSeams(
+        "SEAM-S5",
+        s5InnerClients.slice(0, mid),
+        s5InnerClients.slice(mid),
+        maxSliceTokens,
+      );
+    }
   }
 
   const iacFiles = fileInfos.filter((f) => /(?:\.github\/workflows\/|dockerfile|\.tf$|helm|k8s|config)/i.test(f.path));
   if (iacFiles.length > 0) {
-    const sideA = iacFiles.slice(0, 6);
-    const sideB = fileInfos
-      .filter((f) => ENTRYPOINT_RE.test(f.path) && !sideA.some((a) => a.path === f.path))
-      .slice(0, 4);
-    if (sideB.length > 0) {
-      manifest.S6_config_secrets_iac_runtime.push({
-        seam_id: "SEAM-S6-01",
-        side_a: sideA.map((f) => f.path),
-        side_b: sideB.map((f) => f.path),
-        est_code_tokens: [...sideA, ...sideB].reduce((acc, f) => acc + f.estTokens, 0),
-      });
-    }
+    const runtimeEntries = fileInfos.filter((f) => ENTRYPOINT_RE.test(f.path));
+    manifest.S6_config_secrets_iac_runtime = packBilateralSeams(
+      "SEAM-S6",
+      iacFiles,
+      runtimeEntries,
+      maxSliceTokens,
+    );
   }
 
   const abiFiles = fileInfos.filter((f) => f.isAbiFfi);
@@ -814,6 +1254,8 @@ function main() {
     process.exit(2);
   }
 
+  assertConfinedOutDir(repoDir, outDir, ["pass0-inventory.json", "coverage-ledger.json"]);
+
   if (opts["require-clean"]) {
     const porcelain = runGit(repoDir, ["status", "--porcelain"]).stdout.trim();
     if (porcelain.length > 0) {
@@ -862,20 +1304,21 @@ function main() {
 
   let releaseStatus;
   let policySource;
+  const policyRefSha = baseSha ?? headSha;
+  const detected = detectReleaseStatus(repoDir, policyRefSha);
   if (opts["release-status"]) {
     releaseStatus = opts["release-status"];
     policySource = {
       basis: "cli_override",
       ref: baseRef ?? requestedHeadRef,
-      sha: baseSha ?? headSha,
+      sha: policyRefSha,
       merge_base_sha: mergeBaseSha,
-      path: null,
+      path: detected.found ? "AGENTS.md" : null,
+      declared_status: detected.declared ? detected.status : null,
+      override_differs_from_declared: detected.declared && detected.status !== releaseStatus,
       defaulted_released: false,
     };
   } else {
-    // Read trusted policy from origin/<base> (baseSha) when --base is supplied, else pinned headSha
-    const policyRefSha = baseSha ?? headSha;
-    const detected = detectReleaseStatus(repoDir, policyRefSha);
     if (detected.contradictory) {
       process.stderr.write(
         `ERROR: Contradictory release_status declarations in AGENTS.md at ${policyRefSha}.\n`,
@@ -963,7 +1406,10 @@ function main() {
     const estTokens = Math.max(1, Math.ceil(rawBuf.length / 3.5));
     const complexityDeficit = computeComplexityDeficit(text, loc);
     const trustBoundary = TRUST_BOUNDARY_RE.test(entry.path);
-    const isAbiFfi = ABI_FFI_PATH_RE.test(entry.path) || ABI_FFI_CONTENT_RE.test(text);
+    const entryExt = extname(entry.path).toLowerCase();
+    const isAbiFfi =
+      ABI_FFI_PATH_RE.test(entry.path) ||
+      (ABI_FFI_SOURCE_EXTS.has(entryExt) && ABI_FFI_CONTENT_RE.test(text));
     inScopeFiles.push({
       path: entry.path,
       text,
@@ -1022,8 +1468,9 @@ function main() {
 
     const countA = fileChurn.get(fileA)?.commits ?? coCount;
     const countB = fileChurn.get(fileB)?.commits ?? coCount;
-    const conf = Number((coCount / Math.max(1, Math.min(countA, countB))).toFixed(2));
-    if (conf < cochangeMinConf) continue;
+    const rawConf = coCount / Math.max(1, Math.min(countA, countB));
+    if (rawConf < cochangeMinConf) continue;
+    const conf = Number(rawConf.toFixed(2));
 
     const langSupported =
       hasExternalImportGraph ||
@@ -1056,8 +1503,7 @@ function main() {
     for (const c of ch.authors.values()) {
       if (totalAuthorCommits > 0 && c / totalAuthorCommits < 0.05) minorContributors += 1;
     }
-    const minorRatio =
-      ch.authors.size > 0 ? Number((minorContributors / ch.authors.size).toFixed(2)) : 0;
+    const uniqueAuthors90d = ch.authors.size;
     const inCyclic = cyclicCore.has(f.path);
     const fanIn = fanInMap.get(f.path) ?? 0;
 
@@ -1088,7 +1534,8 @@ function main() {
       ...f,
       commits90d: ch.commits,
       relativeChurn,
-      minorRatio,
+      minorContributors,
+      uniqueAuthors90d,
       inCyclic,
       fanIn,
       priorityScore,
@@ -1104,10 +1551,10 @@ function main() {
   const t1SelectionRatio = scaleProfile === "large" ? 0.15 : 0.25;
 
   scoredFiles.sort((a, b) => b.priorityScore - a.priorityScore || a.path.localeCompare(b.path));
-  const t1TargetCount = Math.max(1, Math.ceil(scoredFiles.length * t1SelectionRatio));
+  const t1TargetCount = scoredFiles.length > 0 ? Math.max(1, Math.ceil(scoredFiles.length * t1SelectionRatio)) : 0;
   for (let i = 0; i < scoredFiles.length; i += 1) {
     const f = scoredFiles[i];
-    if (f.trustBoundary || f.inCyclic || f.isAbiFfi || (i < t1TargetCount && f.priorityScore > 0.5)) {
+    if (f.trustBoundary || f.inCyclic || f.isAbiFfi || i < t1TargetCount) {
       f.tier = "T1_HOTSPOT";
     } else if (f.commits90d === 0 && !f.trustBoundary && !f.inCyclic && !f.isAbiFfi && f.fanIn === 0) {
       f.tier = "T3_COLD";
@@ -1142,7 +1589,8 @@ function main() {
     const maxComplex = Math.max(...files.map((f) => f.complexityDeficit));
     const hasCyclic = files.some((f) => f.inCyclic);
     const hasTrust = files.some((f) => f.trustBoundary);
-    const maxMinor = Math.max(...files.map((f) => f.minorRatio));
+    const maxMinorCount = Math.max(...files.map((f) => f.minorContributors));
+    const maxUniqueAuthors = Math.max(...files.map((f) => f.uniqueAuthors90d));
 
     const lenses = ["L3-L4-arch-design"];
     if (hasTrust || files.some((f) => /(?:job|worker|queue|retry|lock|outbox|ledger|store|db)/i.test(f.path))) {
@@ -1174,7 +1622,8 @@ function main() {
         complexity_health_deficit: maxComplex,
         in_cyclic_core: hasCyclic,
         trust_boundary_ingress: hasTrust,
-        minor_contributor_ratio: maxMinor,
+        minor_contributor_count: maxMinorCount,
+        unique_authors_90d: maxUniqueAuthors,
       },
     });
   }
@@ -1237,7 +1686,7 @@ function main() {
       trace_evidence_ref: null,
     }));
 
-  const seamManifest = buildSeamManifest(scoredFiles, s7Pairs);
+  const seamManifest = buildSeamManifest(scoredFiles, s7Pairs, maxSliceTokens);
 
   // Merge untrusted_diff_alerts from intake-route.json if present for same head_sha
   let untrustedDiffAlerts = [];
@@ -1343,6 +1792,10 @@ function main() {
           unit_kind: "specialist",
           tier: "SPECIALIST_MANDATORY",
           specialist_domain: "abi_ffi",
+          headers: abi.headers,
+          implementations: abi.implementations,
+          side_a: abi.headers,
+          side_b: abi.implementations,
           files: abi.files,
           slice_id: null,
           assigned_lens: "abi-ffi",
@@ -1358,10 +1811,17 @@ function main() {
     }
     for (const seam of seamList) {
       seamsTotal += 1;
+      const sideA = Array.isArray(seam.side_a) ? seam.side_a : seam.file_a ? [seam.file_a] : [];
+      const sideB = Array.isArray(seam.side_b) ? seam.side_b : seam.file_b ? [seam.file_b] : [];
+      const seamFiles = Array.from(new Set([...sideA, ...sideB]));
       units.push({
         unit_id: `seam:${seam.seam_id}`,
         unit_kind: "seam",
         tier: "SEAM_MANDATORY",
+        seam_class: seamClass,
+        side_a: sideA,
+        side_b: sideB,
+        files: seamFiles,
         slice_id: null,
         assigned_lens: null,
         status: "UNASSIGNED",
@@ -1379,6 +1839,8 @@ function main() {
       unit_id: `journey:${vj.journey_id}`,
       unit_kind: "journey",
       tier: "JOURNEY_MANDATORY",
+      entry_point: vj.entry_point,
+      files: [vj.entry_point],
       slice_id: null,
       assigned_lens: null,
       status: "UNASSIGNED",

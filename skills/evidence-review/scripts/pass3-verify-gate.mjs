@@ -6,11 +6,13 @@ import {
   mkdirSync,
   readdirSync,
   readFileSync,
+  realpathSync,
   renameSync,
+  rmSync,
   statSync,
   writeFileSync,
 } from "node:fs";
-import { basename, dirname, extname, join, resolve } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage: pass3-verify-gate.mjs [options]
@@ -25,9 +27,11 @@ Options:
   --run-dir <dir>                Required run artifact directory
   --repo <dir>                   Git repository root (default: cwd)
   --mode <pr|codebase|untangle>  Gate mode (default: codebase)
-  --base <ref>                   Optional base git ref for deletion reconciliation
+  --base <ref>                   Base git ref for deletion reconciliation (required in untangle
+                                 mode unless merge_base_sha is pinned in run-dir artifacts)
   --expected-delete-sha <sha>    Optional expected candidate commit SHA (untangle handoff)
   --merge-shards                 Merge <run-dir>/shards/*.json into findings-and-receipts.json
+  --merge-only                   Merge shards deterministically before Pass 3 refutation and exit
   --namespace-shard-ids          Prefix local shard IDs with <worker_id>: when merging
   --sample-rate <float>          Spot-audit sample rate for non-sec T1 receipts (default: 0.20)
   --seed <string>                Deterministic spot-audit seed (default: HEAD SHA)
@@ -38,16 +42,29 @@ Options:
 Exit codes:
   0  PASS (review protocol closure; check blocking_findings_count for merge authority)
   1  Runtime or git error
-  2  Invalid CLI arguments or malformed/missing required JSON schema
+  2  Invalid CLI arguments, missing --base in untangle mode, or malformed/missing JSON schema
   3  stale-review (HEAD, HEAD^{tree}, or --expected-delete-sha TOCTOU mismatch)
   5  Invalid/hallucinated anchor, shard ID collision, or 3-verdict / sibling-sweep failure
-  6  Incomplete coverage/PR-tier receipts, cross-unit reuse, shallow/unaudited clean receipt,
-     or undeclared / RESCUE_REQUIRED deletion
+  6  Incomplete coverage/PR-tier receipts, cross-unit reuse, tier tampering, shallow/unaudited
+     clean receipt, or undeclared / RESCUE_REQUIRED / absent-QUARANTINE_TIER2 deletion
 `;
 
 const GIT_ENV_LEAKS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"];
+const SAFE_GIT_DIFF_PREFIX_ARGS = [
+  "-c",
+  "core.quotepath=false",
+  "-c",
+  "diff.external=",
+  "-c",
+  "diff.noprefix=false",
+  "-c",
+  "diff.mnemonicPrefix=false",
+  "-c",
+  "core.fsmonitor=false",
+];
 
 const VALID_VERDICTS = new Set(["CONFIRMED_EVIDENCE", "REFUTED_EVIDENCE", "UNVERIFIED_RUNTIME"]);
+const VALID_PREMISE_STATUSES = new Set(["CONFIRMED", "REFUTED_STALE_DOC", "REFUTED_FALSE_PREMISE"]);
 const VALID_SEVERITIES = new Set(["P0", "P1", "P2", "P3"]);
 const VALID_PR_TIERS = new Set(["T0", "T1", "T2", "T3"]);
 const VALID_UNIT_STATUSES = new Set([
@@ -58,6 +75,14 @@ const VALID_UNIT_STATUSES = new Set([
   "DEFERRED_COLD",
   "OUT_OF_SCOPE",
   "UNVERIFIED_SCOPE",
+]);
+const UNIT_STATUS_RANK = new Map([
+  ["UNASSIGNED", 0],
+  ["DEFERRED_COLD", 1],
+  ["UNVERIFIED_SCOPE", 1],
+  ["ASSIGNED", 2],
+  ["INSPECTED_CLEAN", 4],
+  ["INSPECTED_FINDING", 5],
 ]);
 const MANDATORY_TIERS = new Set([
   "T1_HOTSPOT",
@@ -70,7 +95,21 @@ const SHALLOW_CLEAN_RE =
   /^(?:lgtm|looks?\s+good(?:\s+to\s+me)?|no\s+issues?(?:\s+found)?|clean|ok|okay|none|n\/a|pass(?:ed)?|all\s+good)\.?$/i;
 const TRUST_BOUNDARY_RE =
   /(?:^|\/)(?:auth|authz|authn|rbac|acl|tenant|rls|middleware|routes?|controllers?|handlers?|api|billing|invoice|payment|charge|ledger|migrations?|crypto|secrets?|webhooks?|outbox|queue|workers?|jobs?|serializers?|contracts?|schemas?|\.github\/workflows)(?:\/|\.|$)/i;
-const PURE_DOC_EXTS = new Set([".md", ".markdown", ".rst", ".adoc"]);
+const NON_CODE_DOC_EXTS = new Set([
+  ".md",
+  ".markdown",
+  ".rst",
+  ".adoc",
+  ".txt",
+  ".json",
+  ".yml",
+  ".yaml",
+  ".toml",
+  ".lock",
+  ".csv",
+]);
+const TEST_RUNNER_TOOL_RE =
+  /\b(?:test|pytest|vitest|jest|mocha|rspec|phpunit|junit|nextest|ctest)\b/i;
 
 function cleanEnv() {
   const env = { ...process.env };
@@ -110,6 +149,151 @@ function writeAtomic(filePath, content) {
   const tmp = `${filePath}.tmp-${process.pid}-${Date.now()}`;
   writeFileSync(tmp, content, "utf8");
   renameSync(tmp, filePath);
+}
+
+function toPosix(relPath) {
+  return sep === "\\" ? relPath.replaceAll("\\", "/") : relPath;
+}
+
+function isSameOrContains(parentPath, childPath) {
+  const rel = relative(parentPath, childPath);
+  return rel === "" || (!rel.startsWith("..") && !isAbsolute(rel));
+}
+
+function canonicalRealpath(targetPath) {
+  let resolved =
+    typeof realpathSync.native === "function" ? realpathSync.native(targetPath) : realpathSync(targetPath);
+  if (process.platform === "win32") {
+    resolved = resolved.replace(/^\\\\\?\\/, "");
+    if (/^[A-Z]:/.test(resolved)) {
+      resolved = resolved[0].toLowerCase() + resolved.slice(1);
+    }
+  }
+  return resolved;
+}
+
+function assertConfinedRunDir(repoDir, runDir) {
+  const repoReal = canonicalRealpath(repoDir);
+  const runReal = canonicalRealpath(runDir);
+  if (!isSameOrContains(repoReal, runReal)) return;
+
+  const relRun = toPosix(relative(repoReal, runReal));
+  if (relRun === "") {
+    throw { exitCode: 2, message: "--run-dir must not be the repository root itself" };
+  }
+  const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", relRun], { allowFail: true });
+  if (!ignRes.ok) {
+    throw {
+      exitCode: 2,
+      message: `--run-dir inside repository must be gitignored (got "${relRun}")`,
+    };
+  }
+  for (const name of [
+    "pass3-gate-receipt.json",
+    "findings-and-receipts.json",
+    "refutation-report.json",
+    "coverage-ledger.json",
+  ]) {
+    const relTarget = posix.join(relRun, name);
+    const trackedRes = runGit(repoDir, ["ls-files", "--error-unmatch", "--", relTarget], {
+      allowFail: true,
+    });
+    if (trackedRes.ok) {
+      throw {
+        exitCode: 2,
+        message: `Refusing to write to git-tracked artifact path "${relTarget}" inside --run-dir`,
+      };
+    }
+  }
+}
+
+function invalidateStaleReceipt(runDir) {
+  const receiptPath = join(runDir, "pass3-gate-receipt.json");
+  try {
+    rmSync(receiptPath, { force: true });
+  } catch {
+    // Ignore if absent
+  }
+}
+
+function computeMarkdownFenceLineSet(text) {
+  const fencedLines = new Set();
+  if (!text) return fencedLines;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let openChar = null;
+  let openLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const raw = lines[i];
+    const openMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(raw);
+    if (openChar === null) {
+      if (openMatch) {
+        const marker = openMatch[1];
+        const ch = marker[0];
+        const rest = raw.slice(openMatch[0].length);
+        if (ch === "`" && rest.includes("`")) continue;
+        openChar = ch;
+        openLen = marker.length;
+        fencedLines.add(lineNo);
+      }
+    } else {
+      fencedLines.add(lineNo);
+      const closeRe = new RegExp(`^[ ]{0,3}${openChar}{${openLen},}[ \\t]*$`);
+      if (closeRe.test(raw)) {
+        openChar = null;
+        openLen = 0;
+      }
+    }
+  }
+  return fencedLines;
+}
+
+function detectReleaseStatus(repoDir, refForPolicy) {
+  const res = runGit(repoDir, ["show", `${refForPolicy}:AGENTS.md`], { allowFail: true });
+  if (!res.ok) {
+    return { status: "released", found: false, declared: false, contradictory: false };
+  }
+  const normalized = res.stdout.replace(/\r\n/g, "\n");
+  const fencedLines = computeMarkdownFenceLineSet(normalized);
+  const text = normalized
+    .split("\n")
+    .map((line, idx) => (fencedLines.has(idx + 1) ? "" : line))
+    .join("\n");
+
+  const declaredValues = new Set();
+  const headingRe = /^#{1,6}\s+release\s+status\b[^\n]*$/gim;
+  let hm = headingRe.exec(text);
+  while (hm !== null) {
+    const after = text.slice(hm.index + hm[0].length);
+    const lines = after.split("\n");
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (/^#{1,6}\s/.test(trimmed)) break;
+      const valMatch =
+        /^(?:[-*+]\s*)?[*_`]*\b(pre-release|released)\b[*_`]*\s*(?:[—:.-]|$)/i.exec(trimmed) ??
+        /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/i.exec(trimmed);
+      if (valMatch) {
+        declaredValues.add(valMatch[1].toLowerCase());
+      }
+      break;
+    }
+    hm = headingRe.exec(text);
+  }
+  for (const m of text.matchAll(
+    /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/gi,
+  )) {
+    declaredValues.add(m[1].toLowerCase());
+  }
+  if (declaredValues.size > 1) {
+    return { status: null, found: true, declared: true, contradictory: true };
+  }
+  if (declaredValues.size === 1) {
+    const [only] = declaredValues;
+    return { status: only, found: true, declared: true, contradictory: false };
+  }
+  return { status: "released", found: true, declared: false, contradictory: false };
 }
 
 function readJsonStrict(filePath, label) {
@@ -169,25 +353,74 @@ function canonicalJson(value) {
 }
 
 function createDiskAnchorVerifier(repoDir, headSha) {
-  const fileLinesCache = new Map();
+  const fileInfoCache = new Map();
 
-  function getFileLines(relPath) {
-    if (fileLinesCache.has(relPath)) return fileLinesCache.get(relPath);
+  function getBlobInfo(relPath) {
+    if (fileInfoCache.has(relPath)) return fileInfoCache.get(relPath);
     if (!isSafeRepoRelPath(relPath)) {
-      fileLinesCache.set(relPath, null);
-      return null;
+      const info = { ok: false, reason: "unsafe_path", lines: null, text: null };
+      fileInfoCache.set(relPath, info);
+      return info;
     }
+
+    // H-04: Verify Git tree entry mode & type (reject directories, symlinks 120000, submodules 160000)
+    const lsRes = runGit(
+      repoDir,
+      ["-c", "core.quotepath=false", "ls-tree", "-z", headSha, "--", relPath],
+      { allowFail: true },
+    );
+    if (!lsRes.ok || !lsRes.stdout) {
+      const info = { ok: false, reason: "not_found", lines: null, text: null };
+      fileInfoCache.set(relPath, info);
+      return info;
+    }
+    const entries = lsRes.stdout.split("\0").filter(Boolean);
+    let matchedEntry = null;
+    for (const rawEntry of entries) {
+      const tabIdx = rawEntry.indexOf("\t");
+      if (tabIdx === -1) continue;
+      const meta = rawEntry.slice(0, tabIdx).trim().split(/\s+/);
+      const entryPath = rawEntry.slice(tabIdx + 1);
+      if (entryPath === relPath && meta.length >= 3) {
+        matchedEntry = { mode: meta[0], type: meta[1], oid: meta[2] };
+        break;
+      }
+    }
+    if (!matchedEntry) {
+      const info = { ok: false, reason: "not_found", lines: null, text: null };
+      fileInfoCache.set(relPath, info);
+      return info;
+    }
+    if (
+      matchedEntry.type !== "blob" ||
+      (matchedEntry.mode !== "100644" && matchedEntry.mode !== "100755")
+    ) {
+      const info = {
+        ok: false,
+        reason: `non_regular_blob:${matchedEntry.mode}:${matchedEntry.type}`,
+        lines: null,
+        text: null,
+      };
+      fileInfoCache.set(relPath, info);
+      return info;
+    }
+
     const res = runGit(repoDir, ["show", `${headSha}:${relPath}`], { allowFail: true });
     if (!res.ok) {
-      fileLinesCache.set(relPath, null);
-      return null;
+      const info = { ok: false, reason: "read_error", lines: null, text: null };
+      fileInfoCache.set(relPath, info);
+      return info;
     }
-    const lines = res.stdout.replace(/\r\n/g, "\n").split("\n");
-    fileLinesCache.set(relPath, lines);
-    return lines;
+    const normalized = res.stdout.replace(/\r\n/g, "\n");
+    // Trim a single trailing newline so EOF never invents a phantom empty line
+    const trimmed = normalized.endsWith("\n") ? normalized.slice(0, -1) : normalized;
+    const lines = trimmed.length === 0 ? [] : trimmed.split("\n");
+    const info = { ok: true, reason: null, lines, text: normalized };
+    fileInfoCache.set(relPath, info);
+    return info;
   }
 
-  return function verifyAnchor(anchor, contextLabel) {
+  function verifyAnchor(anchor, contextLabel) {
     if (!anchor || typeof anchor !== "object") {
       return `${contextLabel}: missing anchor object`;
     }
@@ -207,16 +440,19 @@ function createDiskAnchorVerifier(repoDir, headSha) {
       return `${contextLabel}: anchor.verbatim_lines must be a non-empty array for ${relPath}:${startLine}-${endLine}`;
     }
 
-    const fileLines = getFileLines(relPath);
-    if (fileLines === null) {
+    const blob = getBlobInfo(relPath);
+    if (!blob.ok) {
+      if (blob.reason?.startsWith("non_regular_blob:")) {
+        return `${contextLabel}: "${relPath}" is not a regular git blob (${blob.reason}) at pinned HEAD ${headSha.slice(0, 12)}`;
+      }
       return `${contextLabel}: file "${relPath}" not found at pinned HEAD ${headSha.slice(0, 12)}`;
     }
+
+    const fileLines = blob.lines;
     if (endLine > fileLines.length) {
       return `${contextLabel}: line range ${startLine}-${endLine} exceeds ${relPath} length (${fileLines.length} lines)`;
     }
 
-    // Strict contiguous, indentation-preserving line slice match (CRLF normalized only)
-    const slice = fileLines.slice(startLine - 1, endLine).map((l) => l.replace(/\r$/, ""));
     const expectedLines = [];
     for (const rawExpected of verbatimLines) {
       if (typeof rawExpected !== "string") {
@@ -224,35 +460,76 @@ function createDiskAnchorVerifier(repoDir, headSha) {
       }
       expectedLines.push(rawExpected.replace(/\r$/, ""));
     }
-    if (expectedLines.length > slice.length) {
-      return `${contextLabel}: verbatim_lines length (${expectedLines.length}) exceeds range ${startLine}-${endLine} (${slice.length} lines) in ${relPath}`;
+    if (!expectedLines.some((l) => l.trim().length > 0)) {
+      return `${contextLabel}: verbatim_lines must include at least one non-empty line for ${relPath}:${startLine}-${endLine}`;
     }
 
-    let matchedContiguous = false;
-    for (let offset = 0; offset <= slice.length - expectedLines.length; offset += 1) {
-      let allEqual = true;
-      for (let j = 0; j < expectedLines.length; j += 1) {
-        if (slice[offset + j] !== expectedLines[j]) {
-          allEqual = false;
-          break;
-        }
-      }
-      if (allEqual) {
-        matchedContiguous = true;
-        break;
-      }
+    // Strict exact span match (end_line - start_line + 1 === verbatim_lines.length) with indentation preservation
+    const slice = fileLines.slice(startLine - 1, endLine).map((l) => l.replace(/\r$/, ""));
+    if (slice.length !== expectedLines.length) {
+      return `${contextLabel}: verbatim_lines length (${expectedLines.length}) must exactly match range ${startLine}-${endLine} (${slice.length} lines) in ${relPath}`;
     }
-    if (!matchedContiguous) {
-      return `${contextLabel}: contiguous indentation-preserving verbatim mismatch at ${relPath}:${startLine}-${endLine} ("${expectedLines[0].slice(0, 80)}")`;
+
+    for (let j = 0; j < expectedLines.length; j += 1) {
+      if (slice[j] !== expectedLines[j]) {
+        return `${contextLabel}: contiguous indentation-preserving verbatim mismatch at ${relPath}:${startLine}-${endLine} (line ${startLine + j}: expected "${expectedLines[j].slice(0, 80)}")`;
+      }
     }
 
     return null;
-  };
+  }
+
+  return { verifyAnchor, getBlobInfo };
 }
 
 function prefixIdIfNeeded(prefix, id) {
   if (typeof id !== "string" || id.length === 0) return id;
   return id.startsWith(`${prefix}:`) ? id : `${prefix}:${id}`;
+}
+
+function applyLedgerUpdatesMonotonic(ledger, ledgerUpdates, gateErrors) {
+  if (!ledger || !Array.isArray(ledger.units) || ledgerUpdates.length === 0) return;
+  const unitById = new Map(ledger.units.map((u) => [u.unit_id, u]));
+  for (const upd of ledgerUpdates) {
+    const target = unitById.get(upd.unit_id);
+    if (!target) {
+      gateErrors.push(`shard ledger_updates references unknown unit_id "${upd.unit_id}"`);
+      continue;
+    }
+    if (Array.isArray(upd.finding_ids)) {
+      const mergedFids = new Set([
+        ...(Array.isArray(target.finding_ids) ? target.finding_ids : []),
+        ...upd.finding_ids,
+      ]);
+      target.finding_ids = Array.from(mergedFids);
+    }
+    if (Array.isArray(upd.clean_receipt_ids)) {
+      const mergedRids = new Set([
+        ...(Array.isArray(target.clean_receipt_ids) ? target.clean_receipt_ids : []),
+        ...upd.clean_receipt_ids,
+      ]);
+      target.clean_receipt_ids = Array.from(mergedRids);
+    }
+    if (upd.status && target.status !== "OUT_OF_SCOPE") {
+      const currentRank = UNIT_STATUS_RANK.get(target.status) ?? -1;
+      const incomingRank = UNIT_STATUS_RANK.get(upd.status) ?? -1;
+      if (incomingRank > currentRank) {
+        target.status = upd.status;
+      }
+    }
+    if (upd.lines_read !== undefined) target.lines_read = upd.lines_read;
+    if (upd.assigned_lens !== undefined) {
+      const lenses = new Set([
+        ...(Array.isArray(target.assigned_lenses) ? target.assigned_lenses : []),
+        ...(target.assigned_lens ? [target.assigned_lens] : []),
+        upd.assigned_lens,
+      ]);
+      target.assigned_lens = upd.assigned_lens;
+      target.assigned_lenses = Array.from(lenses);
+    }
+    if (upd.reason !== undefined) target.reason = upd.reason;
+    if (upd.updated_by_worker !== undefined) target.updated_by_worker = upd.updated_by_worker;
+  }
 }
 
 function mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, { namespaceShardIds = false } = {}) {
@@ -270,6 +547,7 @@ function mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, { namespaceShardIds
   const premiseMap = new Map();
   const findingMap = new Map();
   const receiptMap = new Map();
+  const v0RunMap = new Map();
   const ledgerUpdates = [];
   let runId = null;
 
@@ -306,9 +584,19 @@ function mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, { namespaceShardIds
     if (shard.clean_receipts !== undefined && !Array.isArray(shard.clean_receipts)) {
       throw { exitCode: 2, message: `shards/${name}: clean_receipts must be an array` };
     }
+    if (shard.ledger_updates !== undefined && !Array.isArray(shard.ledger_updates)) {
+      throw { exitCode: 2, message: `shards/${name}: ledger_updates must be an array` };
+    }
+    if (shard.v0_tool_runs !== undefined && !Array.isArray(shard.v0_tool_runs)) {
+      throw { exitCode: 2, message: `shards/${name}: v0_tool_runs must be an array` };
+    }
 
-    for (const rawPc of Array.isArray(shard.premise_checks) ? shard.premise_checks : []) {
-      if (!rawPc?.premise_id) continue;
+    const rawPremises = Array.isArray(shard.premise_checks) ? shard.premise_checks : [];
+    for (let idx = 0; idx < rawPremises.length; idx += 1) {
+      const rawPc = rawPremises[idx];
+      if (!rawPc || typeof rawPc !== "object" || typeof rawPc.premise_id !== "string" || !rawPc.premise_id.trim()) {
+        throw { exitCode: 2, message: `shards/${name}: premise_checks[${idx}] missing required premise_id` };
+      }
       const pc = namespaceShardIds
         ? { ...rawPc, premise_id: prefixIdIfNeeded(workerPrefix, rawPc.premise_id) }
         : rawPc;
@@ -322,15 +610,20 @@ function mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, { namespaceShardIds
       }
     }
 
-    for (const rawF of Array.isArray(shard.findings) ? shard.findings : []) {
-      if (!rawF?.finding_id) continue;
+    const shardFindingIdMap = new Map();
+    const rawFindings = Array.isArray(shard.findings) ? shard.findings : [];
+    for (let idx = 0; idx < rawFindings.length; idx += 1) {
+      const rawF = rawFindings[idx];
+      if (!rawF || typeof rawF !== "object" || typeof rawF.finding_id !== "string" || !rawF.finding_id.trim()) {
+        throw { exitCode: 2, message: `shards/${name}: findings[${idx}] missing required finding_id` };
+      }
       const fPrefix =
         typeof rawF.worker_id === "string" && rawF.worker_id.trim() !== ""
           ? rawF.worker_id.trim()
           : workerPrefix;
-      const f = namespaceShardIds
-        ? { ...rawF, finding_id: prefixIdIfNeeded(fPrefix, rawF.finding_id) }
-        : rawF;
+      const namespacedFid = namespaceShardIds ? prefixIdIfNeeded(fPrefix, rawF.finding_id) : rawF.finding_id;
+      shardFindingIdMap.set(rawF.finding_id, namespacedFid);
+      const f = namespaceShardIds ? { ...rawF, finding_id: namespacedFid } : rawF;
       const existing = findingMap.get(f.finding_id);
       if (!existing) {
         findingMap.set(f.finding_id, { item: f, shardName: name });
@@ -341,11 +634,16 @@ function mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, { namespaceShardIds
       }
     }
 
-    for (const rawCr of Array.isArray(shard.clean_receipts) ? shard.clean_receipts : []) {
-      if (!rawCr?.receipt_id) continue;
-      const cr = namespaceShardIds
-        ? { ...rawCr, receipt_id: prefixIdIfNeeded(workerPrefix, rawCr.receipt_id) }
-        : rawCr;
+    const shardReceiptIdMap = new Map();
+    const rawReceipts = Array.isArray(shard.clean_receipts) ? shard.clean_receipts : [];
+    for (let idx = 0; idx < rawReceipts.length; idx += 1) {
+      const rawCr = rawReceipts[idx];
+      if (!rawCr || typeof rawCr !== "object" || typeof rawCr.receipt_id !== "string" || !rawCr.receipt_id.trim()) {
+        throw { exitCode: 2, message: `shards/${name}: clean_receipts[${idx}] missing required receipt_id` };
+      }
+      const namespacedRid = namespaceShardIds ? prefixIdIfNeeded(workerPrefix, rawCr.receipt_id) : rawCr.receipt_id;
+      shardReceiptIdMap.set(rawCr.receipt_id, namespacedRid);
+      const cr = namespaceShardIds ? { ...rawCr, receipt_id: namespacedRid } : rawCr;
       const existing = receiptMap.get(cr.receipt_id);
       if (!existing) {
         receiptMap.set(cr.receipt_id, { item: cr, shardName: name });
@@ -356,25 +654,47 @@ function mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, { namespaceShardIds
       }
     }
 
-    for (const rawUpd of Array.isArray(shard.ledger_updates) ? shard.ledger_updates : []) {
-      if (!rawUpd?.unit_id) continue;
+    const rawUpdates = Array.isArray(shard.ledger_updates) ? shard.ledger_updates : [];
+    for (let idx = 0; idx < rawUpdates.length; idx += 1) {
+      const rawUpd = rawUpdates[idx];
+      if (!rawUpd || typeof rawUpd !== "object" || typeof rawUpd.unit_id !== "string" || !rawUpd.unit_id.trim()) {
+        throw { exitCode: 2, message: `shards/${name}: ledger_updates[${idx}] missing required unit_id` };
+      }
+      if (rawUpd.status !== undefined && !VALID_UNIT_STATUSES.has(rawUpd.status)) {
+        throw {
+          exitCode: 2,
+          message: `shards/${name}: ledger_updates[${idx}] has invalid status "${rawUpd.status}"`,
+        };
+      }
       const upd = namespaceShardIds
         ? {
             ...rawUpd,
             finding_ids: Array.isArray(rawUpd.finding_ids)
-              ? rawUpd.finding_ids.map((id) => prefixIdIfNeeded(workerPrefix, id))
+              ? rawUpd.finding_ids.map((id) => shardFindingIdMap.get(id) ?? prefixIdIfNeeded(workerPrefix, id))
               : rawUpd.finding_ids,
             clean_receipt_ids: Array.isArray(rawUpd.clean_receipt_ids)
-              ? rawUpd.clean_receipt_ids.map((id) => prefixIdIfNeeded(workerPrefix, id))
+              ? rawUpd.clean_receipt_ids.map((id) => shardReceiptIdMap.get(id) ?? prefixIdIfNeeded(workerPrefix, id))
               : rawUpd.clean_receipt_ids,
           }
         : rawUpd;
       ledgerUpdates.push(upd);
     }
+
+    for (const v0Run of Array.isArray(shard.v0_tool_runs) ? shard.v0_tool_runs : []) {
+      const key = canonicalJson(v0Run);
+      if (!v0RunMap.has(key)) {
+        v0RunMap.set(key, v0Run);
+      }
+    }
   }
 
   if (staleErrors.length > 0) {
     return { staleErrors, collisionErrors: [], merged: null, ledgerUpdates: [] };
+  }
+
+  // H-05: Never write partial/truncated merged findings-and-receipts.json when collisions occurred!
+  if (collisionErrors.length > 0) {
+    return { staleErrors: [], collisionErrors, merged: null, ledgerUpdates: [] };
   }
 
   const findings = Array.from(findingMap.values())
@@ -405,85 +725,296 @@ function mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, { namespaceShardIds
     .map((e) => e.item)
     .sort((a, b) => String(a.premise_id).localeCompare(String(b.premise_id)));
 
+  const mergedV0Runs = Array.from(v0RunMap.values());
+
   const merged = {
     schema_version: "1.0",
     artifact_type: "findings-and-receipts",
     run_id: runId ?? `merged-${liveHeadSha.slice(0, 8)}`,
     head_sha: liveHeadSha,
     head_tree_oid: liveTreeOid,
+    v0_tool_runs: mergedV0Runs,
     premise_checks: premiseChecks,
     findings,
     clean_receipts: cleanReceipts,
   };
 
   writeAtomic(join(runDir, "findings-and-receipts.json"), `${JSON.stringify(merged, null, 2)}\n`);
-  return { staleErrors: [], collisionErrors, merged, ledgerUpdates };
+  return { staleErrors: [], collisionErrors: [], merged, ledgerUpdates };
+}
+
+function stripInlineCommentForLang(line, ext) {
+  if (ext === ".py") {
+    return line.replace(/#.*$/, "");
+  }
+  return line.replace(/\/\/.*$/, "").replace(/\/\*[\s\S]*?\*\//g, "");
+}
+
+function extractDeclaredSymbolsFromLines(relPath, lines) {
+  const ext = extname(relPath).toLowerCase();
+  const tests = new Set();
+  const exportsSet = new Set();
+  if (NON_CODE_DOC_EXTS.has(ext)) {
+    return { tests, exportsSet };
+  }
+
+  let prevRustTestAttr = false;
+  for (const rawLine of lines) {
+    const clean = stripInlineCommentForLang(rawLine, ext);
+    if (!clean.trim()) continue;
+
+    if (ext === ".rs") {
+      if (/^\s*#\[\s*(?:[\w:]+::)?test(?:\s*\([^)]*\))?\s*\]/.test(clean)) {
+        prevRustTestAttr = true;
+        continue;
+      }
+      if (prevRustTestAttr) {
+        const fnM = /^\s*(?:pub(?:\s*\([^)]*\))?\s+)?(?:async\s+)?fn\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*(?:<|\()/.exec(clean);
+        if (fnM) {
+          tests.add(fnM[1]);
+          prevRustTestAttr = false;
+          continue;
+        }
+        if (!/^\s*#\[/.test(clean)) {
+          prevRustTestAttr = false;
+        }
+      }
+      const pubM =
+        /^\s*pub(?:\s*\([^)]*\))?\s+(?:async\s+)?(?:unsafe\s+)?(?:extern\s+"[^"]+"\s+)?(?:fn|struct|enum|trait|type|const|static)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b/.exec(
+          clean,
+        );
+      if (pubM) exportsSet.add(pubM[1]);
+      continue;
+    }
+
+    if (ext === ".py") {
+      const pyTestM = /^\s*(?:async\s+)?def\s+(test_[a-zA-Z0-9_]+)\s*\(/.exec(clean);
+      if (pyTestM) {
+        tests.add(pyTestM[1]);
+        continue;
+      }
+      const pyDefM = /^(?:async\s+)?def\s+([a-zA-Z][a-zA-Z0-9_]*)\s*\(/.exec(clean);
+      if (pyDefM && !pyDefM[1].startsWith("_")) {
+        exportsSet.add(pyDefM[1]);
+        continue;
+      }
+      const pyClassM = /^class\s+([a-zA-Z][a-zA-Z0-9_]*)\b/.exec(clean);
+      if (pyClassM && !pyClassM[1].startsWith("_")) {
+        exportsSet.add(pyClassM[1]);
+      }
+      continue;
+    }
+
+    if (ext === ".go") {
+      const goTestM = /^func\s+(Test[a-zA-Z0-9_]+)\s*\(/.exec(clean);
+      if (goTestM) {
+        tests.add(goTestM[1]);
+        continue;
+      }
+      const goExpM =
+        /^func\s+(?:\([^)]+\)\s+)?([A-Z][a-zA-Z0-9_]*)\s*(?:\[|\()|^type\s+([A-Z][a-zA-Z0-9_]*)\b/.exec(clean);
+      if (goExpM) {
+        exportsSet.add(goExpM[1] ?? goExpM[2]);
+      }
+      continue;
+    }
+
+    // JS/TS and generic C-like files
+    const testM =
+      /(?:^|\s)(?:test|it)(?:\.(?:only|skip|concurrent|todo))?\(\s*["'`]([^"'`]{3,120})["'`]/.exec(clean) ??
+      /(?:^|\s)(?:test|it)\.each\b[\s\S]*?\(\s*["'`]([^"'`]{3,120})["'`]/.exec(clean);
+    if (testM) {
+      tests.add(testM[1]);
+      continue;
+    }
+
+    const expDeclM =
+      /^\s*export\s+(?:default\s+)?(?:async\s+)?(?:function|class|const|let|var|type|interface|enum)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/.exec(
+        clean,
+      );
+    if (expDeclM) {
+      exportsSet.add(expDeclM[1]);
+      continue;
+    }
+
+    const expListM = /^\s*export\s*\{([^}]+)\}/.exec(clean);
+    if (expListM) {
+      for (const spec of expListM[1].split(",")) {
+        const parts = spec.trim().split(/\s+as\s+/i);
+        const sym = (parts[1] ?? parts[0] ?? "").trim();
+        if (/^[a-zA-Z_$][a-zA-Z0-9_$]*$/.test(sym)) exportsSet.add(sym);
+      }
+    }
+  }
+
+  return { tests, exportsSet };
+}
+
+function parsePatchWithHunkStateMachine(patchText) {
+  const addedByFile = new Map();
+  const removedByFile = new Map();
+  const renamedOldByNew = new Map();
+
+  let currentFile = null;
+  let pendingRenameFrom = null;
+  let oldRemaining = 0;
+  let newRemaining = 0;
+  let inHunk = false;
+
+  function ensureFile(filePath) {
+    if (!filePath) return;
+    if (!addedByFile.has(filePath)) addedByFile.set(filePath, []);
+    if (!removedByFile.has(filePath)) removedByFile.set(filePath, []);
+  }
+
+  for (const line of patchText.replace(/\r\n/g, "\n").split("\n")) {
+    if (inHunk) {
+      if (line.startsWith("\\ No newline at end of file")) {
+        continue;
+      }
+      if (line.startsWith("+") && newRemaining > 0) {
+        if (currentFile) addedByFile.get(currentFile).push(line.slice(1));
+        newRemaining -= 1;
+        if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
+        continue;
+      }
+      if (line.startsWith("-") && oldRemaining > 0) {
+        if (currentFile) removedByFile.get(currentFile).push(line.slice(1));
+        oldRemaining -= 1;
+        if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
+        continue;
+      }
+      if (line.startsWith(" ") && oldRemaining > 0 && newRemaining > 0) {
+        oldRemaining -= 1;
+        newRemaining -= 1;
+        if (oldRemaining === 0 && newRemaining === 0) inHunk = false;
+        continue;
+      }
+      oldRemaining = 0;
+      newRemaining = 0;
+      inHunk = false;
+    }
+
+    if (line.startsWith("diff --git ")) {
+      pendingRenameFrom = null;
+      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+      currentFile = m ? m[2] : null;
+      ensureFile(currentFile);
+      continue;
+    }
+    if (line.startsWith("rename from ")) {
+      pendingRenameFrom = line.slice(12);
+      continue;
+    }
+    if (line.startsWith("rename to ")) {
+      currentFile = line.slice(10);
+      ensureFile(currentFile);
+      if (pendingRenameFrom) {
+        renamedOldByNew.set(currentFile, pendingRenameFrom);
+      }
+      continue;
+    }
+    if (line.startsWith("+++ b/")) {
+      currentFile = line.slice(6);
+      ensureFile(currentFile);
+      if (pendingRenameFrom && !renamedOldByNew.has(currentFile)) {
+        renamedOldByNew.set(currentFile, pendingRenameFrom);
+      }
+      continue;
+    }
+    if (line.startsWith("@@ ")) {
+      const hm = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
+      if (hm) {
+        oldRemaining = hm[2] !== undefined ? Number.parseInt(hm[2], 10) : 1;
+        newRemaining = hm[4] !== undefined ? Number.parseInt(hm[4], 10) : 1;
+        inHunk = oldRemaining > 0 || newRemaining > 0;
+      }
+    }
+  }
+
+  return { addedByFile, removedByFile, renamedOldByNew };
 }
 
 function collectPinnedGitDeletions(repoDir, diffBaseSha, liveHeadSha) {
   const deletedFilesRes = runGit(
     repoDir,
-    ["-c", "core.quotepath=false", "diff", "--diff-filter=D", "--name-only", "-z", diffBaseSha, liveHeadSha],
+    [
+      ...SAFE_GIT_DIFF_PREFIX_ARGS,
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--diff-filter=D",
+      "--name-only",
+      "-z",
+      diffBaseSha,
+      liveHeadSha,
+    ],
     { allowFail: true },
   );
-  const deletedFiles = deletedFilesRes.ok
-    ? deletedFilesRes.stdout.split("\0").filter(Boolean)
-    : [];
+  if (!deletedFilesRes.ok) {
+    throw {
+      exitCode: 1,
+      message: `git diff --diff-filter=D failed between ${diffBaseSha} and ${liveHeadSha}: ${deletedFilesRes.stderr}`,
+    };
+  }
+  const deletedFiles = deletedFilesRes.stdout.split("\0").filter(Boolean);
 
-  // Also detect removed exported functions/classes or removed test cases in modified non-doc files
+  // Detect removed exported symbols/tests in BOTH modified AND renamed non-doc files (--diff-filter=MR -M)
   const patchRes = runGit(
     repoDir,
-    ["-c", "core.quotepath=false", "diff", "--diff-filter=M", "--unified=0", diffBaseSha, liveHeadSha],
+    [
+      ...SAFE_GIT_DIFF_PREFIX_ARGS,
+      "diff",
+      "--no-ext-diff",
+      "--no-textconv",
+      "--no-color",
+      "--src-prefix=a/",
+      "--dst-prefix=b/",
+      "--diff-filter=MR",
+      "-M",
+      "--unified=0",
+      diffBaseSha,
+      liveHeadSha,
+    ],
     { allowFail: true },
   );
+  if (!patchRes.ok) {
+    throw {
+      exitCode: 1,
+      message: `git diff --diff-filter=MR failed between ${diffBaseSha} and ${liveHeadSha}: ${patchRes.stderr}`,
+    };
+  }
+
   const deletedSymbols = [];
-  if (patchRes.ok && patchRes.stdout) {
-    const addedByFile = new Map();
-    const removedByFile = new Map();
-    let currentFile = null;
-    for (const line of patchRes.stdout.replace(/\r\n/g, "\n").split("\n")) {
-      if (line.startsWith("+++ b/")) {
-        currentFile = line.slice(6);
-        if (!addedByFile.has(currentFile)) addedByFile.set(currentFile, []);
-        if (!removedByFile.has(currentFile)) removedByFile.set(currentFile, []);
-        continue;
-      }
-      if (!currentFile) continue;
-      if (line.startsWith("+") && !line.startsWith("+++")) {
-        addedByFile.get(currentFile).push(line.slice(1));
-      } else if (line.startsWith("-") && !line.startsWith("---")) {
-        removedByFile.get(currentFile).push(line.slice(1));
-      }
+  if (patchRes.stdout) {
+    const { addedByFile, removedByFile, renamedOldByNew } = parsePatchWithHunkStateMachine(patchRes.stdout);
+
+    // Collect ONLY added code declarations across non-doc source files (NEVER CHANGELOG.md / comments / raw text!)
+    const allAddedTests = new Set();
+    const allAddedExports = new Set();
+    for (const [relPath, addedLines] of addedByFile.entries()) {
+      const { tests, exportsSet } = extractDeclaredSymbolsFromLines(relPath, addedLines);
+      for (const t of tests) allAddedTests.add(t);
+      for (const e of exportsSet) allAddedExports.add(e);
     }
 
-    const allAddedText = Array.from(addedByFile.values()).flat().join("\n");
     for (const [relPath, removedLines] of removedByFile.entries()) {
-      if (PURE_DOC_EXTS.has(extname(relPath).toLowerCase())) continue;
+      if (NON_CODE_DOC_EXTS.has(extname(relPath).toLowerCase())) continue;
+      const { tests, exportsSet } = extractDeclaredSymbolsFromLines(relPath, removedLines);
+      const oldPath = renamedOldByNew.get(relPath) ?? null;
       const seenSyms = new Set();
-      for (const rem of removedLines) {
-        const testMatch =
-          /(?:^|\s)(?:test|it)\(\s*["']([^"']{3,120})["']/.exec(rem) ??
-          /^\s*def\s+(test_[a-zA-Z0-9_]+)\s*\(/.exec(rem) ??
-          /^\s*func\s+(Test[a-zA-Z0-9_]+)\s*\(/.exec(rem);
-        if (testMatch) {
-          const sym = testMatch[1];
-          if (!allAddedText.includes(sym) && !seenSyms.has(sym)) {
-            seenSyms.add(sym);
-            deletedSymbols.push({ path: relPath, symbol: sym, id: `${relPath}::${sym}` });
-          }
-          continue;
+
+      for (const sym of tests) {
+        if (!allAddedTests.has(sym) && !seenSyms.has(sym)) {
+          seenSyms.add(sym);
+          deletedSymbols.push({ path: relPath, oldPath, symbol: sym, id: `${relPath}::${sym}` });
         }
-        const exportMatch =
-          /^\s*export\s+(?:async\s+)?(?:function|class|const|let|var)\s+([a-zA-Z_$][a-zA-Z0-9_$]*)/.exec(
-            rem,
-          );
-        if (exportMatch) {
-          const sym = exportMatch[1];
-          const re = new RegExp(`\\b${sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\b`);
-          if (!re.test(allAddedText) && !seenSyms.has(sym)) {
-            seenSyms.add(sym);
-            deletedSymbols.push({ path: relPath, symbol: sym, id: `${relPath}::${sym}` });
-          }
+      }
+      for (const sym of exportsSet) {
+        if (!allAddedExports.has(sym) && !seenSyms.has(sym)) {
+          seenSyms.add(sym);
+          deletedSymbols.push({ path: relPath, oldPath, symbol: sym, id: `${relPath}::${sym}` });
         }
       }
     }
@@ -492,57 +1023,113 @@ function collectPinnedGitDeletions(repoDir, diffBaseSha, liveHeadSha) {
   return { deletedFiles, deletedSymbols };
 }
 
-function isDeletionCovered(targetPath, targetSymbol, deletionAudit) {
+function isDeletionCovered(targetPath, targetSymbol, deletionAudit, oldPath = null) {
   for (const del of deletionAudit) {
     if (!del || typeof del !== "object") continue;
     const item = typeof del.deleted_item === "string" ? del.deleted_item.trim() : "";
     const delPath = typeof del.path === "string" ? del.path.trim() : "";
     if (targetSymbol) {
-      const pathCompatible = !delPath || delPath === targetPath;
+      const pathMatches = !delPath || delPath === targetPath || (oldPath && delPath === oldPath);
       const isExactSymbolMatch =
-        pathCompatible &&
+        pathMatches &&
         (item === `${targetPath}::${targetSymbol}` ||
           item === `${targetPath}:${targetSymbol}` ||
+          (oldPath && (item === `${oldPath}::${targetSymbol}` || item === `${oldPath}:${targetSymbol}`)) ||
           item === targetSymbol);
       const isExplicitFileLevel =
-        (delPath === targetPath && (item === "" || item === targetPath)) ||
-        (!delPath && item === targetPath);
+        ((delPath === targetPath || (oldPath && delPath === oldPath)) &&
+          (item === "" || item === targetPath || (oldPath && item === oldPath))) ||
+        (!delPath && (item === targetPath || (oldPath && item === oldPath)));
       if (isExactSymbolMatch || isExplicitFileLevel) {
         return true;
       }
-    } else if (
-      delPath === targetPath ||
-      item === targetPath ||
-      item.startsWith(`${targetPath}::`) ||
-      item.startsWith(`${targetPath}:`)
-    ) {
-      return true;
+    } else {
+      // C-02(d): Never allow a file::sym entry to cover a wholly deleted file!
+      if (item.includes("::") || (item.includes(":") && item !== targetPath)) {
+        continue;
+      }
+      const isWholeFileMatch =
+        (delPath === targetPath && (item === "" || item === targetPath)) ||
+        (!delPath && item === targetPath);
+      if (isWholeFileMatch) {
+        return true;
+      }
     }
   }
   return false;
 }
 
-function evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc) {
+function evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc, liveHeadSha) {
   const sources = [inventory?.v0_tool_runs, findingsDoc?.v0_tool_runs, refuteDoc?.v0_tool_runs];
+  const seen = new Set();
   const runs = [];
   for (const src of sources) {
     if (Array.isArray(src) && src.length > 0) {
-      runs.push(...src);
+      for (const item of src) {
+        const key = canonicalJson(item);
+        if (!seen.has(key)) {
+          seen.add(key);
+          runs.push(item);
+        }
+      }
     }
   }
   if (runs.length === 0) {
     return { status: "NOT_RECORDED", passed: null, count: 0 };
   }
-  const allOk = runs.every((r) => {
-    if (!r || typeof r !== "object") return false;
-    if (r.status === "NOT_APPLICABLE" && typeof r.reason === "string" && r.reason.trim().length > 0) {
-      return true;
+
+  let applicableCount = 0;
+  let allOk = true;
+
+  for (const r of runs) {
+    if (!r || typeof r !== "object") {
+      allOk = false;
+      continue;
     }
-    if (r.status === "FAIL") return false;
-    if (typeof r.exit_code === "number") return r.exit_code === 0;
-    return r.status === "PASS";
-  });
-  return { status: allOk ? "PASSED" : "FAILED", passed: allOk, count: runs.length };
+    if (typeof r.head_sha === "string" && r.head_sha.trim() !== "" && r.head_sha !== liveHeadSha) {
+      allOk = false;
+      continue;
+    }
+    if (r.status === "NOT_APPLICABLE") {
+      if (typeof r.reason !== "string" || r.reason.trim().length === 0) {
+        allOk = false;
+      }
+      continue;
+    }
+    applicableCount += 1;
+
+    if (r.status !== undefined && r.status !== "PASS") {
+      allOk = false;
+      continue;
+    }
+    if (typeof r.exit_code !== "number" || r.exit_code !== 0) {
+      allOk = false;
+      continue;
+    }
+
+    const toolName = String(r.tool ?? r.name ?? "");
+    const isTestRunner =
+      r.executed_tests !== undefined ||
+      r.kind === "test" ||
+      TEST_RUNNER_TOOL_RE.test(toolName);
+    if (isTestRunner) {
+      if (
+        typeof r.executed_tests !== "number" ||
+        !Number.isFinite(r.executed_tests) ||
+        r.executed_tests < 1
+      ) {
+        allOk = false;
+      }
+    }
+  }
+
+  if (!allOk) {
+    return { status: "FAILED", passed: false, count: runs.length };
+  }
+  if (applicableCount === 0) {
+    return { status: "NOT_RECORDED", passed: null, count: runs.length };
+  }
+  return { status: "PASSED", passed: true, count: runs.length };
 }
 
 function isShallowText(value) {
@@ -556,6 +1143,133 @@ function sha256Hex(text) {
   return createHash("sha256").update(text, "utf8").digest("hex");
 }
 
+function collectReceiptAnchorPaths(cr) {
+  const paths = [];
+  if (cr?.guard_anchor?.path) paths.push(cr.guard_anchor.path);
+  if (cr?.secondary_guard_anchor?.path) paths.push(cr.secondary_guard_anchor.path);
+  if (Array.isArray(cr?.bilateral_anchors)) {
+    for (const a of cr.bilateral_anchors) {
+      if (a?.path) paths.push(a.path);
+    }
+  }
+  return paths;
+}
+
+function resolveExpectedUnitScope(u, inventory) {
+  const scope = {
+    sideA: Array.isArray(u.side_a) ? u.side_a : [],
+    sideB: Array.isArray(u.side_b) ? u.side_b : [],
+    files: Array.isArray(u.files) ? u.files : [],
+    entryPoint: typeof u.entry_point === "string" ? u.entry_point : null,
+    seamClass: typeof u.seam_class === "string" ? u.seam_class : null,
+  };
+
+  if (inventory && typeof inventory === "object") {
+    if (u.unit_kind === "seam" && inventory.seam_manifest && typeof inventory.seam_manifest === "object") {
+      const targetSeamId = u.unit_id.startsWith("seam:") ? u.unit_id.slice(5) : u.unit_id;
+      for (const [seamClass, list] of Object.entries(inventory.seam_manifest)) {
+        if (seamClass === "ABI_FFI_native_boundary" || !Array.isArray(list)) continue;
+        const found = list.find((item) => item?.seam_id === targetSeamId);
+        if (found) {
+          scope.seamClass = seamClass;
+          scope.sideA = Array.isArray(found.side_a) ? found.side_a : found.file_a ? [found.file_a] : [];
+          scope.sideB = Array.isArray(found.side_b) ? found.side_b : found.file_b ? [found.file_b] : [];
+          scope.files = Array.from(new Set([...scope.sideA, ...scope.sideB]));
+          break;
+        }
+      }
+    } else if (
+      u.unit_kind === "specialist" &&
+      Array.isArray(inventory.seam_manifest?.ABI_FFI_native_boundary)
+    ) {
+      const found = inventory.seam_manifest.ABI_FFI_native_boundary.find(
+        (item) => (item?.specialist_unit_id ?? "specialist:ABI-FFI-01") === u.unit_id,
+      );
+      if (found) {
+        scope.sideA = Array.isArray(found.headers) ? found.headers : [];
+        scope.sideB = Array.isArray(found.implementations) ? found.implementations : [];
+        scope.files = Array.isArray(found.files) ? found.files : Array.from(new Set([...scope.sideA, ...scope.sideB]));
+      }
+    } else if (u.unit_kind === "journey" && Array.isArray(inventory.vertical_journeys_suggested)) {
+      const targetJid = u.unit_id.startsWith("journey:") ? u.unit_id.slice(8) : u.unit_id;
+      const found = inventory.vertical_journeys_suggested.find((vj) => vj?.journey_id === targetJid);
+      if (found?.entry_point) {
+        scope.entryPoint = found.entry_point;
+        if (scope.files.length === 0) scope.files = [found.entry_point];
+      }
+    }
+  }
+  return scope;
+}
+
+function checkUnitAnchorCoverage(u, anchorPaths, scope, gateErrors, label) {
+  const pathSet = new Set(anchorPaths.filter(Boolean));
+  if (u.unit_kind === "file") {
+    const unitFilePath = u.unit_id.startsWith("file:") ? u.unit_id.slice(5) : null;
+    if (unitFilePath && !pathSet.has(unitFilePath)) {
+      gateErrors.push(`coverage-ledger unit ${u.unit_id}: ${label} has no verified anchor in "${unitFilePath}"`);
+      return false;
+    }
+    return true;
+  }
+
+  if (u.unit_kind === "seam") {
+    let ok = true;
+    if (scope.sideA.length > 0 && scope.sideB.length > 0) {
+      const hasA = scope.sideA.some((p) => pathSet.has(p));
+      const hasB = scope.sideB.some((p) => pathSet.has(p));
+      if (!hasA || !hasB) {
+        ok = false;
+        gateErrors.push(
+          `coverage-ledger unit ${u.unit_id}: bilateral seam ${label} must anchor on BOTH sides (side_a covered=${hasA}, side_b covered=${hasB})`,
+        );
+      }
+    } else if (scope.files.length > 0 && !scope.files.some((p) => pathSet.has(p))) {
+      ok = false;
+      gateErrors.push(
+        `coverage-ledger unit ${u.unit_id}: seam ${label} has no verified anchor inside seam scope`,
+      );
+    }
+    return ok;
+  }
+
+  if (u.unit_kind === "specialist") {
+    let ok = true;
+    if (scope.files.length > 0 && !scope.files.some((p) => pathSet.has(p))) {
+      ok = false;
+      gateErrors.push(
+        `coverage-ledger unit ${u.unit_id}: specialist ${label} has no verified anchor inside specialist scope`,
+      );
+    }
+    if (scope.sideA.length > 0 && scope.sideB.length > 0) {
+      const hasHeaders = scope.sideA.some((p) => pathSet.has(p));
+      const hasImpls = scope.sideB.some((p) => pathSet.has(p));
+      if (!hasHeaders || !hasImpls) {
+        ok = false;
+        gateErrors.push(
+          `coverage-ledger unit ${u.unit_id}: bilateral specialist ${label} must anchor on both headers (side_a=${hasHeaders}) and implementations (side_b=${hasImpls})`,
+        );
+      }
+    }
+    return ok;
+  }
+
+  if (u.unit_kind === "journey") {
+    const allowedPaths = Array.from(
+      new Set([...(scope.entryPoint ? [scope.entryPoint] : []), ...scope.files]),
+    );
+    if (allowedPaths.length > 0 && !allowedPaths.some((p) => pathSet.has(p))) {
+      gateErrors.push(
+        `coverage-ledger unit ${u.unit_id}: journey ${label} must anchor in journey entry_point/scope (${allowedPaths.join(", ")})`,
+      );
+      return false;
+    }
+    return true;
+  }
+
+  return true;
+}
+
 function main() {
   let parsed;
   try {
@@ -567,6 +1281,7 @@ function main() {
         base: { type: "string" },
         "expected-delete-sha": { type: "string" },
         "merge-shards": { type: "boolean", default: false },
+        "merge-only": { type: "boolean", default: false },
         "namespace-shard-ids": { type: "boolean", default: false },
         "sample-rate": { type: "string", default: "0.20" },
         seed: { type: "string" },
@@ -616,6 +1331,14 @@ function main() {
   if (!insideRes.ok || insideRes.stdout.trim() !== "true") {
     process.stderr.write(`ERROR: Not a git repository: ${repoDir}\n`);
     process.exit(2);
+  }
+
+  assertConfinedRunDir(repoDir, runDir);
+
+  // A03 / ER-08: Immediately invalidate any pre-existing pass3-gate-receipt.json before attempting validation
+  // so no non-zero failure path (exit 1/2/3/5/6) can ever leave a stale PASS receipt on disk!
+  if (!opts["merge-only"]) {
+    invalidateStaleReceipt(runDir);
   }
 
   const headRes = runGit(repoDir, ["rev-parse", "--verify", "HEAD^{commit}"], { allowFail: true });
@@ -670,9 +1393,14 @@ function main() {
     }
   }
 
+  const invPath = join(runDir, "pass0-inventory.json");
+  const ledgerPath = join(runDir, "coverage-ledger.json");
+  const findingsPath = join(runDir, "findings-and-receipts.json");
+  const refutePath = join(runDir, "refutation-report.json");
+  const intakePath = join(runDir, "intake-route.json");
+
   let ledgerUpdates = [];
-  let shardCollisionErrors = [];
-  if (opts["merge-shards"]) {
+  if (opts["merge-shards"] || opts["merge-only"]) {
     const mergeRes = mergeWorkerShards(runDir, liveHeadSha, liveTreeOid, {
       namespaceShardIds: opts["namespace-shard-ids"],
     });
@@ -690,15 +1418,75 @@ function main() {
       }
       process.exit(3);
     }
+    if (mergeRes.collisionErrors.length > 0) {
+      const out = {
+        schema_version: "1.0",
+        status: "INVALID_ANCHOR_OR_VERDICT",
+        exit_code: 5,
+        head_sha: liveHeadSha,
+        head_tree_oid: liveTreeOid,
+        anchor_and_verdict_errors: mergeRes.collisionErrors,
+        gate_errors: [],
+      };
+      if (opts.format === "json") {
+        process.stdout.write(`${JSON.stringify(out, null, 2)}\n`);
+      } else {
+        process.stdout.write(`INVALID_ANCHOR_OR_VERDICT: ${mergeRes.collisionErrors.length} shard collision(s)\n`);
+      }
+      for (const err of mergeRes.collisionErrors) {
+        process.stderr.write(`ERROR: ${err}\n`);
+      }
+      process.exit(5);
+    }
     ledgerUpdates = mergeRes.ledgerUpdates;
-    shardCollisionErrors = mergeRes.collisionErrors;
-  }
 
-  const invPath = join(runDir, "pass0-inventory.json");
-  const ledgerPath = join(runDir, "coverage-ledger.json");
-  const findingsPath = join(runDir, "findings-and-receipts.json");
-  const refutePath = join(runDir, "refutation-report.json");
-  const intakePath = join(runDir, "intake-route.json");
+    if (opts["merge-only"]) {
+      const mergeGateErrors = [];
+      if (existsSync(ledgerPath)) {
+        const ledgerForMerge = readJsonStrict(ledgerPath, "coverage-ledger.json");
+        const drift = checkToctou(ledgerForMerge, "coverage-ledger.json", liveHeadSha, liveTreeOid);
+        if (drift) {
+          const out = {
+            schema_version: "1.0",
+            status: "STALE_REVIEW",
+            exit_code: 3,
+            stale_artifacts: [drift],
+          };
+          process.stdout.write(
+            opts.format === "json"
+              ? `${JSON.stringify(out, null, 2)}\n`
+              : "STALE_REVIEW: coverage-ledger.json drifted from HEAD/tree\n",
+          );
+          process.exit(3);
+        }
+        applyLedgerUpdatesMonotonic(ledgerForMerge, ledgerUpdates, mergeGateErrors);
+        if (mergeGateErrors.length > 0) {
+          throw { exitCode: 2, message: mergeGateErrors.join("; ") };
+        }
+        writeAtomic(ledgerPath, `${JSON.stringify(ledgerForMerge, null, 2)}\n`);
+      }
+      const mergeSummary = {
+        schema_version: "1.0",
+        status: "MERGED",
+        exit_code: 0,
+        head_sha: liveHeadSha,
+        head_tree_oid: liveTreeOid,
+        findings_path: findingsPath,
+        findings_count: mergeRes.merged.findings.length,
+        clean_receipts_count: mergeRes.merged.clean_receipts.length,
+        premise_checks_count: mergeRes.merged.premise_checks.length,
+        v0_tool_runs_count: mergeRes.merged.v0_tool_runs.length,
+      };
+      if (opts.format === "json") {
+        process.stdout.write(`${JSON.stringify(mergeSummary, null, 2)}\n`);
+      } else {
+        process.stdout.write(
+          `MERGED findings=${mergeSummary.findings_count} clean_receipts=${mergeSummary.clean_receipts_count} v0_tool_runs=${mergeSummary.v0_tool_runs_count}\n`,
+        );
+      }
+      process.exit(0);
+    }
+  }
 
   if (!existsSync(findingsPath)) {
     throw { exitCode: 2, message: `Missing required artifact: ${findingsPath}` };
@@ -726,6 +1514,9 @@ function main() {
   if (findingsDoc.clean_receipts !== undefined && !Array.isArray(findingsDoc.clean_receipts)) {
     throw { exitCode: 2, message: "findings-and-receipts.json: clean_receipts must be an array" };
   }
+  if (findingsDoc.v0_tool_runs !== undefined && !Array.isArray(findingsDoc.v0_tool_runs)) {
+    throw { exitCode: 2, message: "findings-and-receipts.json: v0_tool_runs must be an array" };
+  }
   if (ledger && !Array.isArray(ledger.units)) {
     throw { exitCode: 2, message: "coverage-ledger.json: units must be an array" };
   }
@@ -751,10 +1542,65 @@ function main() {
       };
     }
   }
-  if (inventory?.run_id && ledger?.run_id && inventory.run_id !== ledger.run_id) {
+
+  // Reconcile run_id consistency across ALL present artifacts that declare one (L-02 / ER-08)
+  const runIdEntries = [
+    ["pass0-inventory.json", inventory?.run_id],
+    ["coverage-ledger.json", ledger?.run_id],
+    ["findings-and-receipts.json", findingsDoc?.run_id],
+    ["refutation-report.json", refuteDoc?.run_id],
+    ["intake-route.json", intakeDoc?.run_id],
+  ].filter(([, val]) => typeof val === "string" && val.trim() !== "");
+  let resolvedRunId = runIdEntries.length > 0 ? runIdEntries[0][1] : `run-${liveHeadSha.slice(0, 8)}`;
+  for (let i = 1; i < runIdEntries.length; i += 1) {
+    const [label, val] = runIdEntries[i];
+    // Allow synthetic merged-<sha> fallback when shards omitted run_id
+    if (val !== resolvedRunId && !val.startsWith(`merged-${liveHeadSha.slice(0, 8)}`)) {
+      if (resolvedRunId.startsWith(`merged-${liveHeadSha.slice(0, 8)}`)) {
+        resolvedRunId = val;
+      } else {
+        throw {
+          exitCode: 2,
+          message: `run_id mismatch between ${runIdEntries[0][0]} ("${resolvedRunId}") and ${label} ("${val}")`,
+        };
+      }
+    }
+  }
+
+  // Resolve base_sha & merge_base_sha early so --mode untangle fails closed with exit 2 if missing!
+  let resolvedBaseSha = null;
+  let diffBaseSha = null;
+  if (opts.base) {
+    const bRes = runGit(repoDir, ["rev-parse", "--verify", `${opts.base}^{commit}`], { allowFail: true });
+    if (!bRes.ok) {
+      throw { exitCode: 2, message: `Unable to resolve --base ref "${opts.base}"` };
+    }
+    resolvedBaseSha = bRes.stdout.trim();
+    const mbRes = runGit(repoDir, ["merge-base", resolvedBaseSha, liveHeadSha], { allowFail: true });
+    if (!mbRes.ok || !mbRes.stdout.trim()) {
+      throw {
+        exitCode: 2,
+        message: `Unable to compute merge-base between --base "${opts.base}" (${resolvedBaseSha}) and HEAD (${liveHeadSha})`,
+      };
+    }
+    diffBaseSha = mbRes.stdout.trim();
+  } else {
+    resolvedBaseSha = intakeDoc?.base_sha ?? inventory?.base_sha ?? null;
+    diffBaseSha = intakeDoc?.merge_base_sha ?? inventory?.merge_base_sha ?? null;
+    if (!diffBaseSha && resolvedBaseSha) {
+      const mbRes = runGit(repoDir, ["merge-base", resolvedBaseSha, liveHeadSha], { allowFail: true });
+      if (mbRes.ok && mbRes.stdout.trim()) {
+        diffBaseSha = mbRes.stdout.trim();
+      }
+    }
+  }
+
+  // C-02 / A02: --mode untangle MUST have an explicit --base or pinned merge_base_sha!
+  if (opts.mode === "untangle" && !diffBaseSha) {
     throw {
       exitCode: 2,
-      message: `run_id mismatch between pass0-inventory.json ("${inventory.run_id}") and coverage-ledger.json ("${ledger.run_id}")`,
+      message:
+        '--mode untangle requires --base <ref> (or merge_base_sha pinned in run-dir artifacts) for Law T4 deletion reconciliation',
     };
   }
 
@@ -788,58 +1634,25 @@ function main() {
     process.exit(3);
   }
 
-  const verifyAnchor = createDiskAnchorVerifier(repoDir, liveHeadSha);
-  const anchorAndVerdictErrors = [...shardCollisionErrors];
+  const { verifyAnchor, getBlobInfo } = createDiskAnchorVerifier(repoDir, liveHeadSha);
+  const anchorAndVerdictErrors = [];
   const gateErrors = [];
   let anchorsRejected = 0;
 
-  // Apply shard ledger updates by set union (never overwriting prior lens findings/receipts)
-  if (ledger && ledgerUpdates.length > 0 && Array.isArray(ledger.units)) {
-    const unitById = new Map(ledger.units.map((u) => [u.unit_id, u]));
-    for (const upd of ledgerUpdates) {
-      const target = unitById.get(upd.unit_id);
-      if (!target) {
-        gateErrors.push(`shard ledger_updates references unknown unit_id "${upd.unit_id}"`);
-        continue;
-      }
-      if (Array.isArray(upd.finding_ids)) {
-        const mergedFids = new Set([...(Array.isArray(target.finding_ids) ? target.finding_ids : []), ...upd.finding_ids]);
-        target.finding_ids = Array.from(mergedFids);
-      }
-      if (Array.isArray(upd.clean_receipt_ids)) {
-        const mergedRids = new Set([
-          ...(Array.isArray(target.clean_receipt_ids) ? target.clean_receipt_ids : []),
-          ...upd.clean_receipt_ids,
-        ]);
-        target.clean_receipt_ids = Array.from(mergedRids);
-      }
-      if (upd.status) {
-        // Monotonic merge: INSPECTED_FINDING takes precedence over INSPECTED_CLEAN across lenses
-        if (target.status !== "INSPECTED_FINDING" || upd.status === "INSPECTED_FINDING") {
-          target.status = upd.status;
-        }
-      }
-      if (upd.lines_read !== undefined) target.lines_read = upd.lines_read;
-      if (upd.assigned_lens !== undefined) {
-        const lenses = new Set([
-          ...(Array.isArray(target.assigned_lenses) ? target.assigned_lenses : []),
-          ...(target.assigned_lens ? [target.assigned_lens] : []),
-          upd.assigned_lens,
-        ]);
-        target.assigned_lens = upd.assigned_lens;
-        target.assigned_lenses = Array.from(lenses);
-      }
-      if (upd.reason !== undefined) target.reason = upd.reason;
-      if (upd.updated_by_worker !== undefined) target.updated_by_worker = upd.updated_by_worker;
-    }
-  }
+  // Apply shard ledger updates with strict monotonic status rank lattice
+  applyLedgerUpdatesMonotonic(ledger, ledgerUpdates, gateErrors);
 
   const premiseChecks = Array.isArray(findingsDoc.premise_checks) ? findingsDoc.premise_checks : [];
   const findings = Array.isArray(findingsDoc.findings) ? findingsDoc.findings : [];
   const cleanReceipts = Array.isArray(findingsDoc.clean_receipts) ? findingsDoc.clean_receipts : [];
 
-  // 2. Verbatim disk anchor verification + required finding fields (ER09)
+  // 2. Verbatim disk anchor verification + required finding fields (ER09 / L-02)
   for (const pc of premiseChecks) {
+    if (pc?.status !== undefined && !VALID_PREMISE_STATUSES.has(pc.status)) {
+      anchorAndVerdictErrors.push(
+        `premise_checks[${pc.premise_id ?? "?"}]: invalid status "${pc.status}" (expected CONFIRMED, REFUTED_STALE_DOC, or REFUTED_FALSE_PREMISE)`,
+      );
+    }
     const err = verifyAnchor(pc.live_code_anchor, `premise_checks[${pc.premise_id ?? "?"}]`);
     if (err) {
       anchorsRejected += 1;
@@ -909,6 +1722,28 @@ function main() {
     if (err) {
       anchorsRejected += 1;
       anchorAndVerdictErrors.push(err);
+    }
+    if (cr.secondary_guard_anchor !== undefined && cr.secondary_guard_anchor !== null) {
+      const secErr = verifyAnchor(
+        cr.secondary_guard_anchor,
+        `clean_receipt ${cr.receipt_id} secondary_guard_anchor`,
+      );
+      if (secErr) {
+        anchorsRejected += 1;
+        anchorAndVerdictErrors.push(secErr);
+      }
+    }
+    if (Array.isArray(cr.bilateral_anchors)) {
+      for (let bi = 0; bi < cr.bilateral_anchors.length; bi += 1) {
+        const biErr = verifyAnchor(
+          cr.bilateral_anchors[bi],
+          `clean_receipt ${cr.receipt_id} bilateral_anchors[${bi}]`,
+        );
+        if (biErr) {
+          anchorsRejected += 1;
+          anchorAndVerdictErrors.push(biErr);
+        }
+      }
     }
     if (
       cr.spot_audit_status === "SHALLOW_REJECTED" ||
@@ -1056,13 +1891,26 @@ function main() {
           `verdict ${v.finding_id}: UNVERIFIED_RUNTIME requires non-empty recommended_dynamic_probe`,
         );
       }
+      if (v.blocking !== undefined && typeof v.blocking !== "boolean") {
+        anchorAndVerdictErrors.push(
+          `verdict ${v.finding_id}: UNVERIFIED_RUNTIME blocking field must be a boolean when provided`,
+        );
+      }
       unverifiedRuntimeProbes.push({
         finding_id: v.finding_id,
         reason: v.unverified_runtime_reason ?? null,
         recommended_dynamic_probe: v.recommended_dynamic_probe ?? null,
+        expected_outcome:
+          typeof v.expected_outcome === "string" && v.expected_outcome.trim().length > 0
+            ? v.expected_outcome.trim()
+            : v.recommended_dynamic_probe ?? null,
+        blocking: typeof v.blocking === "boolean" ? v.blocking : true,
         anchors: Array.isArray(v.verifier_anchors) ? v.verifier_anchors : [],
         head_sha: liveHeadSha,
-        owner_required: "H1",
+        owner_required:
+          typeof v.owner_required === "string" && v.owner_required.trim().length > 0
+            ? v.owner_required.trim()
+            : "H1",
       });
     }
 
@@ -1082,6 +1930,37 @@ function main() {
             `verdict ${v.finding_id}: sibling_sweep.confirmed_siblings (${ss.confirmed_siblings.length}) exceeds max 5`,
           );
         }
+        // H-04: Validate anchors inside sibling_sweep.confirmed_siblings[]!
+        for (let si = 0; si < ss.confirmed_siblings.length; si += 1) {
+          const sib = ss.confirmed_siblings[si];
+          const sibAnchors = [];
+          if (sib && typeof sib === "object") {
+            if (Array.isArray(sib.anchors) && sib.anchors.length > 0) {
+              sibAnchors.push(...sib.anchors);
+            } else if (sib.anchor && typeof sib.anchor === "object") {
+              sibAnchors.push(sib.anchor);
+            } else if ("path" in sib && "start_line" in sib) {
+              sibAnchors.push(sib);
+            }
+          }
+          if (sibAnchors.length === 0) {
+            anchorsRejected += 1;
+            anchorAndVerdictErrors.push(
+              `verdict ${v.finding_id}: sibling_sweep.confirmed_siblings[${si}] requires at least 1 verifiable anchor`,
+            );
+          } else {
+            for (let ai = 0; ai < sibAnchors.length; ai += 1) {
+              const sibErr = verifyAnchor(
+                sibAnchors[ai],
+                `verdict ${v.finding_id} confirmed_siblings[${si}][${ai}]`,
+              );
+              if (sibErr) {
+                anchorsRejected += 1;
+                anchorAndVerdictErrors.push(sibErr);
+              }
+            }
+          }
+        }
         siblingsConfirmed += ss.confirmed_siblings.length;
       }
     }
@@ -1094,7 +1973,7 @@ function main() {
   }
 
   // 4. Deterministic SHA-seeded Parnas clean-receipt spot-audit sampling
-  // Derive strata from trusted ledger / intake-route rather than trusting worker-supplied flags (ER02)
+  // Derive strata from trusted ledger / intake-route rather than trusting worker-supplied flags (ER02 / C-03)
   const seed = opts.seed ?? liveHeadSha;
   const ledgerUnitById = new Map(
     (ledger && Array.isArray(ledger.units) ? ledger.units : []).map((u) => [u.unit_id, u]),
@@ -1108,19 +1987,34 @@ function main() {
     const anchorPath = cr.guard_anchor?.path ?? "";
     const intakeFile = anchorPath ? intakeFileByPath.get(anchorPath) : null;
 
-    let isHighPriority = cr.tier === "T1_HOTSPOT" || cr.tier === "SPECIALIST_MANDATORY";
+    let isHighPriority = MANDATORY_TIERS.has(cr.tier);
     let isSecOrConc = cr.security_or_concurrency === true;
 
     if (trustedUnit) {
-      if (trustedUnit.tier === "T1_HOTSPOT" || trustedUnit.tier === "SPECIALIST_MANDATORY") {
+      if (MANDATORY_TIERS.has(trustedUnit.tier)) {
         isHighPriority = true;
       }
       const lenses = new Set([
         ...(Array.isArray(trustedUnit.assigned_lenses) ? trustedUnit.assigned_lenses : []),
         ...(trustedUnit.assigned_lens ? [trustedUnit.assigned_lens] : []),
       ]);
+      const unitScope = resolveExpectedUnitScope(trustedUnit, inventory);
+      const highRiskSeamClass =
+        trustedUnit.unit_kind === "seam" &&
+        (unitScope.seamClass === "S2_auth_tenant_rls" ||
+          unitScope.seamClass === "S4_async_outbox_webhooks" ||
+          unitScope.seamClass === "S5_resilience_timeouts_budgets" ||
+          /^seam:SEAM-(?:S2|S4|S5|ABI)/i.test(trustedUnit.unit_id) ||
+          unitScope.files.some((p) => TRUST_BOUNDARY_RE.test(p)));
+      const highRiskJourney =
+        trustedUnit.unit_kind === "journey" &&
+        ((unitScope.entryPoint && TRUST_BOUNDARY_RE.test(unitScope.entryPoint)) ||
+          unitScope.files.some((p) => TRUST_BOUNDARY_RE.test(p)));
+
       if (
         trustedUnit.unit_kind === "specialist" ||
+        highRiskSeamClass ||
+        highRiskJourney ||
         lenses.has("security-diff") ||
         lenses.has("L1-L2-systems") ||
         lenses.has("abi-ffi") ||
@@ -1175,6 +2069,7 @@ function main() {
   // 5. Deletion Preservation Audit (Law T4) — reconcile against pinned Git diff!
   let deletionsRescued = 0;
   let invalidDeletionVerdicts = 0;
+  let unretainedQuarantines = 0;
   for (const del of deletionAudit) {
     if (!VALID_DELETION_VERDICTS.has(del?.verdict)) {
       invalidDeletionVerdicts += 1;
@@ -1194,18 +2089,41 @@ function main() {
         `deletion_preservation_audit: RESCUE_REQUIRED for "${del.deleted_item}" (${del.preservation_evidence ?? "contract not preserved"})`,
       );
     }
-  }
-
-  let diffBaseSha = null;
-  if (opts.base) {
-    const bRes = runGit(repoDir, ["rev-parse", "--verify", `${opts.base}^{commit}`], { allowFail: true });
-    if (!bRes.ok) {
-      throw { exitCode: 2, message: `Unable to resolve --base ref "${opts.base}"` };
+    if (del.verdict === "QUARANTINE_TIER2") {
+      if (isShallowText(del.preservation_evidence)) {
+        gateErrors.push(
+          `deletion_preservation_audit[${del.deleted_item ?? del.path ?? "?"}]: QUARANTINE_TIER2 requires substantive preservation_evidence (deprecation/telemetry plan)`,
+        );
+      }
+      // ER-02: Verify quarantined surface actually still exists at pinned HEAD (never already hard-deleted!)
+      const rawItem = typeof del.deleted_item === "string" ? del.deleted_item.trim() : "";
+      const delPath = typeof del.path === "string" ? del.path.trim() : "";
+      let targetFile = delPath;
+      let targetSym = null;
+      if (rawItem.includes("::")) {
+        const sepIdx = rawItem.indexOf("::");
+        if (!targetFile) targetFile = rawItem.slice(0, sepIdx).trim();
+        targetSym = rawItem.slice(sepIdx + 2).trim();
+      } else if (!targetFile) {
+        targetFile = rawItem;
+      }
+      const liveBlob = targetFile ? getBlobInfo(targetFile) : { ok: false, text: null };
+      if (!liveBlob.ok) {
+        unretainedQuarantines += 1;
+        gateErrors.push(
+          `deletion_preservation_audit: QUARANTINE_TIER2 target "${targetFile || rawItem}" is already absent at HEAD (quarantined surface must remain retained and deprecated)`,
+        );
+      } else if (targetSym) {
+        const escSym = targetSym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const symPresent = new RegExp(`\\b${escSym}\\b`).test(liveBlob.text ?? "");
+        if (!symPresent) {
+          unretainedQuarantines += 1;
+          gateErrors.push(
+            `deletion_preservation_audit: QUARANTINE_TIER2 symbol "${rawItem}" is already absent in "${targetFile}" at HEAD`,
+          );
+        }
+      }
     }
-    const mbRes = runGit(repoDir, ["merge-base", bRes.stdout.trim(), liveHeadSha], { allowFail: true });
-    diffBaseSha = mbRes.ok ? mbRes.stdout.trim() : bRes.stdout.trim();
-  } else {
-    diffBaseSha = intakeDoc?.merge_base_sha ?? inventory?.merge_base_sha ?? inventory?.base_sha ?? null;
   }
 
   const undeclaredDeletions = [];
@@ -1215,22 +2133,26 @@ function main() {
     intakeDoc?.fast_exit_eligible === true &&
     (!Array.isArray(intakeDoc?.untrusted_diff_alerts) || intakeDoc.untrusted_diff_alerts.length === 0);
 
-  if (diffBaseSha && diffBaseSha !== liveHeadSha && !isCleanT0Pr) {
-    const { deletedFiles, deletedSymbols } = collectPinnedGitDeletions(repoDir, diffBaseSha, liveHeadSha);
-    for (const delFile of deletedFiles) {
-      if (!isDeletionCovered(delFile, null, deletionAudit)) {
-        undeclaredDeletions.push(delFile);
-        gateErrors.push(
-          `deletion_preservation_audit: undeclared deleted file "${delFile}" missing preservation verdict`,
-        );
+  let preservationEvaluated = false;
+  if (diffBaseSha && !isCleanT0Pr) {
+    preservationEvaluated = true;
+    if (diffBaseSha !== liveHeadSha) {
+      const { deletedFiles, deletedSymbols } = collectPinnedGitDeletions(repoDir, diffBaseSha, liveHeadSha);
+      for (const delFile of deletedFiles) {
+        if (!isDeletionCovered(delFile, null, deletionAudit)) {
+          undeclaredDeletions.push(delFile);
+          gateErrors.push(
+            `deletion_preservation_audit: undeclared deleted file "${delFile}" missing preservation verdict`,
+          );
+        }
       }
-    }
-    for (const delSym of deletedSymbols) {
-      if (!isDeletionCovered(delSym.path, delSym.symbol, deletionAudit)) {
-        undeclaredDeletions.push(delSym.id);
-        gateErrors.push(
-          `deletion_preservation_audit: undeclared removed symbol/test "${delSym.id}" missing preservation verdict`,
-        );
+      for (const delSym of deletedSymbols) {
+        if (!isDeletionCovered(delSym.path, delSym.symbol, deletionAudit, delSym.oldPath)) {
+          undeclaredDeletions.push(delSym.id);
+          gateErrors.push(
+            `deletion_preservation_audit: undeclared removed symbol/test "${delSym.id}" missing preservation verdict`,
+          );
+        }
       }
     }
   }
@@ -1239,28 +2161,44 @@ function main() {
   let gateSummary = null;
   let requiredUnitsTotal = 0;
   let requiredUnitsInspected = 0;
+  const combinedUnverifiedManifest = [];
 
   if (ledger && Array.isArray(ledger.units)) {
-    // Reconcile pass0-inventory expected mandatory units against coverage-ledger when inventory is present
+    // Reconcile pass0-inventory expected mandatory units AND their tiers/kinds against coverage-ledger (C-03(d))
     if (inventory) {
-      const ledgerIdSet = new Set(ledger.units.map((u) => u.unit_id));
+      const ledgerUnitMap = new Map(ledger.units.map((u) => [u.unit_id, u]));
       for (const h of Array.isArray(inventory.hotspots) ? inventory.hotspots : []) {
-        if (h?.path && !ledgerIdSet.has(`file:${h.path}`)) {
-          gateErrors.push(`coverage-ledger missing pass0-inventory hotspot unit "file:${h.path}"`);
+        if (!h?.path) continue;
+        const expectedId = `file:${h.path}`;
+        const lu = ledgerUnitMap.get(expectedId);
+        if (!lu) {
+          gateErrors.push(`coverage-ledger missing pass0-inventory hotspot unit "${expectedId}"`);
+        } else if (lu.tier !== "T1_HOTSPOT" || lu.unit_kind !== "file") {
+          gateErrors.push(
+            `coverage-ledger unit "${expectedId}" tier/kind tampered (expected T1_HOTSPOT/file, got ${lu.tier}/${lu.unit_kind})`,
+          );
         }
       }
       if (inventory.seam_manifest && typeof inventory.seam_manifest === "object") {
         for (const [k, list] of Object.entries(inventory.seam_manifest)) {
           if (!Array.isArray(list)) continue;
           for (const item of list) {
-            const expectedId =
-              k === "ABI_FFI_native_boundary"
-                ? item?.specialist_unit_id ?? "specialist:ABI-FFI-01"
-                : item?.seam_id
-                  ? `seam:${item.seam_id}`
-                  : null;
-            if (expectedId && !ledgerIdSet.has(expectedId)) {
+            const isAbi = k === "ABI_FFI_native_boundary";
+            const expectedId = isAbi
+              ? item?.specialist_unit_id ?? "specialist:ABI-FFI-01"
+              : item?.seam_id
+                ? `seam:${item.seam_id}`
+                : null;
+            if (!expectedId) continue;
+            const lu = ledgerUnitMap.get(expectedId);
+            const expTier = isAbi ? "SPECIALIST_MANDATORY" : "SEAM_MANDATORY";
+            const expKind = isAbi ? "specialist" : "seam";
+            if (!lu) {
               gateErrors.push(`coverage-ledger missing pass0-inventory mandatory unit "${expectedId}"`);
+            } else if (lu.tier !== expTier || lu.unit_kind !== expKind) {
+              gateErrors.push(
+                `coverage-ledger unit "${expectedId}" tier/kind tampered (expected ${expTier}/${expKind}, got ${lu.tier}/${lu.unit_kind})`,
+              );
             }
           }
         }
@@ -1268,8 +2206,15 @@ function main() {
       for (const vj of Array.isArray(inventory.vertical_journeys_suggested)
         ? inventory.vertical_journeys_suggested
         : []) {
-        if (vj?.journey_id && !ledgerIdSet.has(`journey:${vj.journey_id}`)) {
-          gateErrors.push(`coverage-ledger missing pass0-inventory journey unit "journey:${vj.journey_id}"`);
+        if (!vj?.journey_id) continue;
+        const expectedId = `journey:${vj.journey_id}`;
+        const lu = ledgerUnitMap.get(expectedId);
+        if (!lu) {
+          gateErrors.push(`coverage-ledger missing pass0-inventory journey unit "${expectedId}"`);
+        } else if (lu.tier !== "JOURNEY_MANDATORY" || lu.unit_kind !== "journey") {
+          gateErrors.push(
+            `coverage-ledger unit "${expectedId}" tier/kind tampered (expected JOURNEY_MANDATORY/journey, got ${lu.tier}/${lu.unit_kind})`,
+          );
         }
       }
     }
@@ -1285,6 +2230,7 @@ function main() {
     let deferredCold = 0;
     let outOfScope = 0;
     let unverifiedScope = 0;
+    let inScopeUnitsCount = 0;
 
     const receiptOwnerById = new Map();
     const existingManifestById = new Map(
@@ -1294,12 +2240,59 @@ function main() {
     );
     const updatedManifest = [];
 
+    function validateBoundCleanReceiptsForUnit(u, rids, scope) {
+      if (rids.length === 0 || !rids.every((rid) => receiptById.has(rid) && !shallowReceiptIds.has(rid))) {
+        return { ok: false, reason: "missing_or_shallow" };
+      }
+      let boundOk = true;
+      const anchorPaths = [];
+      const unitFilePath =
+        u.unit_kind === "file" && typeof u.unit_id === "string" && u.unit_id.startsWith("file:")
+          ? u.unit_id.slice(5)
+          : null;
+
+      for (const rid of rids) {
+        const cr = receiptById.get(rid);
+        const prevOwner = receiptOwnerById.get(rid);
+        if (prevOwner && prevOwner !== u.unit_id) {
+          boundOk = false;
+          gateErrors.push(
+            `coverage-ledger unit ${u.unit_id}: clean_receipt ${rid} already credited to "${prevOwner}" (1-to-1 unit binding violation)`,
+          );
+          continue;
+        }
+        receiptOwnerById.set(rid, u.unit_id);
+
+        if (!cr.unit_id || cr.unit_id !== u.unit_id) {
+          boundOk = false;
+          gateErrors.push(
+            `coverage-ledger unit ${u.unit_id}: clean_receipt ${rid} declares unit_id "${cr.unit_id ?? "MISSING"}" !== "${u.unit_id}"`,
+          );
+          continue;
+        }
+        if (unitFilePath && cr.guard_anchor?.path !== unitFilePath) {
+          boundOk = false;
+          gateErrors.push(
+            `coverage-ledger unit ${u.unit_id}: clean_receipt ${rid} guard_anchor.path "${cr.guard_anchor?.path ?? "MISSING"}" !== "${unitFilePath}"`,
+          );
+          continue;
+        }
+        anchorPaths.push(...collectReceiptAnchorPaths(cr));
+      }
+
+      if (boundOk && !checkUnitAnchorCoverage(u, anchorPaths, scope, gateErrors, "clean_receipts")) {
+        boundOk = false;
+      }
+      return { ok: boundOk, reason: boundOk ? null : "binding_failed" };
+    }
+
     for (const u of ledger.units) {
       if (!VALID_UNIT_STATUSES.has(u.status)) {
         gateErrors.push(`coverage-ledger unit ${u.unit_id}: invalid status "${u.status}"`);
         continue;
       }
 
+      if (u.tier !== "OUT_OF_SCOPE") inScopeUnitsCount += 1;
       if (u.tier === "T1_HOTSPOT") t1Total += 1;
       if (u.tier === "SEAM_MANDATORY") seamsTotal += 1;
       if (u.tier === "JOURNEY_MANDATORY") journeysTotal += 1;
@@ -1316,10 +2309,7 @@ function main() {
         unverifiedScope += 1;
       }
 
-      const unitFilePath =
-        u.unit_kind === "file" && typeof u.unit_id === "string" && u.unit_id.startsWith("file:")
-          ? u.unit_id.slice(5)
-          : null;
+      const unitScope = resolveExpectedUnitScope(u, inventory);
 
       let unitValidlyInspected = false;
       if (u.status === "INSPECTED_FINDING") {
@@ -1330,75 +2320,63 @@ function main() {
           );
         } else {
           let boundOk = true;
+          const findingAnchorPaths = [];
+          let nonRefutedFindingsCount = 0;
+
           for (const fid of fids) {
             const f = findingById.get(fid);
-            if (f.unit_id && f.unit_id !== u.unit_id && u.unit_kind === "file") {
+            if (f.unit_id && f.unit_id !== u.unit_id) {
               boundOk = false;
               gateErrors.push(
                 `coverage-ledger unit ${u.unit_id}: finding ${fid} belongs to "${f.unit_id}", not "${u.unit_id}"`,
               );
-            } else if (
-              unitFilePath &&
-              !(Array.isArray(f.anchors) && f.anchors.some((a) => a?.path === unitFilePath))
-            ) {
+              continue;
+            }
+            if (Array.isArray(f.anchors)) {
+              for (const a of f.anchors) {
+                if (a?.path) findingAnchorPaths.push(a.path);
+              }
+            }
+            const v = verdictByFinding.get(fid);
+            if (v && Array.isArray(v.verifier_anchors)) {
+              for (const a of v.verifier_anchors) {
+                if (a?.path) findingAnchorPaths.push(a.path);
+              }
+            }
+            if (!v || v.verdict !== "REFUTED_EVIDENCE") {
+              nonRefutedFindingsCount += 1;
+            }
+          }
+
+          if (boundOk && !checkUnitAnchorCoverage(u, findingAnchorPaths, unitScope, gateErrors, "findings")) {
+            boundOk = false;
+          }
+
+          // C-03(c): If ALL findings credited to this unit were REFUTED_EVIDENCE, require a valid bound clean_receipt!
+          if (boundOk && nonRefutedFindingsCount === 0) {
+            const rids = Array.isArray(u.clean_receipt_ids) ? u.clean_receipt_ids : [];
+            const crRes = validateBoundCleanReceiptsForUnit(u, rids, unitScope);
+            if (!crRes.ok) {
               boundOk = false;
               gateErrors.push(
-                `coverage-ledger unit ${u.unit_id}: finding ${fid} has no anchor in "${unitFilePath}"`,
+                `coverage-ledger unit ${u.unit_id}: all findings were REFUTED_EVIDENCE; requires a valid bound clean_receipt to close unit`,
               );
             }
           }
+
           if (boundOk) unitValidlyInspected = true;
         }
       } else if (u.status === "INSPECTED_CLEAN") {
         const rids = Array.isArray(u.clean_receipt_ids) ? u.clean_receipt_ids : [];
-        if (
-          rids.length === 0 ||
-          !rids.every((rid) => receiptById.has(rid) && !shallowReceiptIds.has(rid))
-        ) {
-          gateErrors.push(
-            `coverage-ledger unit ${u.unit_id}: INSPECTED_CLEAN requires valid non-shallow clean_receipt_ids on disk`,
-          );
-        } else {
-          let boundOk = true;
-          for (const rid of rids) {
-            const cr = receiptById.get(rid);
-            const prevOwner = receiptOwnerById.get(rid);
-            if (prevOwner && prevOwner !== u.unit_id) {
-              boundOk = false;
-              gateErrors.push(
-                `coverage-ledger unit ${u.unit_id}: clean_receipt ${rid} already credited to "${prevOwner}" (1-to-1 unit binding violation)`,
-              );
-              continue;
-            }
-            receiptOwnerById.set(rid, u.unit_id);
-
-            if (!cr.unit_id || cr.unit_id !== u.unit_id) {
-              boundOk = false;
-              gateErrors.push(
-                `coverage-ledger unit ${u.unit_id}: clean_receipt ${rid} declares unit_id "${cr.unit_id ?? "MISSING"}" !== "${u.unit_id}"`,
-              );
-              continue;
-            }
-            if (unitFilePath && cr.guard_anchor?.path !== unitFilePath) {
-              boundOk = false;
-              gateErrors.push(
-                `coverage-ledger unit ${u.unit_id}: clean_receipt ${rid} guard_anchor.path "${cr.guard_anchor?.path ?? "MISSING"}" !== "${unitFilePath}"`,
-              );
-              continue;
-            }
-            if (
-              u.unit_kind === "specialist" &&
-              Array.isArray(u.files) &&
-              u.files.length > 0 &&
-              !u.files.includes(cr.guard_anchor?.path)
-            ) {
-              boundOk = false;
-              gateErrors.push(
-                `coverage-ledger unit ${u.unit_id}: clean_receipt ${rid} guard_anchor.path "${cr.guard_anchor?.path ?? "MISSING"}" is not in specialist scope`,
-              );
-            }
+        const crRes = validateBoundCleanReceiptsForUnit(u, rids, unitScope);
+        if (!crRes.ok) {
+          if (crRes.reason === "missing_or_shallow") {
+            gateErrors.push(
+              `coverage-ledger unit ${u.unit_id}: INSPECTED_CLEAN requires valid non-shallow clean_receipt_ids on disk`,
+            );
           }
-          if (boundOk) unitValidlyInspected = true;
+        } else {
+          unitValidlyInspected = true;
         }
       }
 
@@ -1427,6 +2405,18 @@ function main() {
     requiredUnitsTotal = t1Total + seamsTotal + journeysTotal + specialistsTotal;
     requiredUnitsInspected = t1Inspected + seamsInspected + journeysInspected + specialistsInspected;
 
+    // A01 / ER-10: Reject closure on a non-empty codebase with 0 mandatory units
+    if (
+      (opts.mode === "codebase" || opts.mode === "untangle") &&
+      inScopeUnitsCount > 0 &&
+      requiredUnitsTotal === 0 &&
+      !ledger.units.some((u) => u.status === "INSPECTED_CLEAN" || u.status === "INSPECTED_FINDING")
+    ) {
+      gateErrors.push(
+        `coverage-ledger has ${inScopeUnitsCount} in-scope unit(s) but 0 mandatory/inspected units; cannot close with empty inspection`,
+      );
+    }
+
     const ledgerPassed =
       anchorAndVerdictErrors.length === 0 &&
       gateErrors.length === 0 &&
@@ -1453,9 +2443,11 @@ function main() {
     ledger.unverified_scope_manifest = updatedManifest;
     ledger.gate_summary = gateSummary;
     writeAtomic(ledgerPath, `${JSON.stringify(ledger, null, 2)}\n`);
+    combinedUnverifiedManifest.push(...updatedManifest);
   }
 
-  // PR-mode completeness gate (ER01): NEVER return PASS for T3 or uninspected changed files!
+  // PR-mode completeness gate (ER01 / ER-04): NEVER return PASS for T3 or uninspected changed files!
+  let prGateSummary = null;
   if (opts.mode === "pr" && intakeDoc) {
     const prFiles = intakeDoc.files;
     let requiredPrFiles = [];
@@ -1469,6 +2461,17 @@ function main() {
           f.status !== "D" &&
           (f.risk_score >= 40 || (f.risk_reasons?.length ?? 0) > 0 || prFiles.length <= 20),
       );
+      // ER-04: Large >20-file test-only T3 PRs must still require grounded inspection of changed tests!
+      if (requiredPrFiles.length === 0) {
+        const nonDeletedNonDoc = prFiles.filter((f) => f.status !== "D" && !f.is_docs_only);
+        if (nonDeletedNonDoc.length > 0) {
+          const minRequired = Math.min(
+            nonDeletedNonDoc.length,
+            Math.max(5, Math.ceil(nonDeletedNonDoc.length * 0.25)),
+          );
+          requiredPrFiles = nonDeletedNonDoc.slice(0, minRequired);
+        }
+      }
     } else {
       requiredPrFiles = prFiles.filter((f) => f.status !== "D" && (!f.is_docs_only || f.fenced_code_changed));
     }
@@ -1486,26 +2489,38 @@ function main() {
     }
 
     const usedPrReceiptIds = new Set();
+    const inspectedPrPaths = new Set();
     let prInspected = 0;
-    for (const rf of requiredPrFiles) {
-      const targetUnitId = `file:${rf.path}`;
-      const hasBoundFinding = findings.some(
-        (f) =>
+
+    function isPrFileInspected(prFile) {
+      const targetUnitId = `file:${prFile.path}`;
+      const hasActiveFinding = findings.some((f) => {
+        const v = verdictByFinding.get(f.finding_id);
+        if (v && v.verdict === "REFUTED_EVIDENCE") return false;
+        return (
           Array.isArray(f.anchors) &&
-          f.anchors.some((a) => a?.path === rf.path) &&
-          (!f.unit_id || f.unit_id === targetUnitId || !f.unit_id.startsWith("file:")),
-      );
+          f.anchors.some((a) => a?.path === prFile.path) &&
+          (!f.unit_id || f.unit_id === targetUnitId || !f.unit_id.startsWith("file:"))
+        );
+      });
+      if (hasActiveFinding) return true;
       const matchingReceipt = cleanReceipts.find(
         (cr) =>
           !shallowReceiptIds.has(cr.receipt_id) &&
           !usedPrReceiptIds.has(cr.receipt_id) &&
-          cr.guard_anchor?.path === rf.path &&
+          cr.guard_anchor?.path === prFile.path &&
           (!cr.unit_id || cr.unit_id === targetUnitId),
       );
-      if (hasBoundFinding) {
-        prInspected += 1;
-      } else if (matchingReceipt) {
+      if (matchingReceipt) {
         usedPrReceiptIds.add(matchingReceipt.receipt_id);
+        return true;
+      }
+      return false;
+    }
+
+    for (const rf of requiredPrFiles) {
+      if (isPrFileInspected(rf)) {
+        inspectedPrPaths.add(rf.path);
         prInspected += 1;
       } else {
         gateErrors.push(
@@ -1514,23 +2529,48 @@ function main() {
       }
     }
 
+    // Track any remaining changed PR files not inspected in unverified_scope_manifest (ER-04 / ER-09)
+    const existingManifestIds = new Set(combinedUnverifiedManifest.map((m) => m.unit_id));
+    for (const pf of prFiles) {
+      if (pf.status === "D") continue;
+      if (inspectedPrPaths.has(pf.path)) continue;
+      if (isCleanT0Pr) continue;
+      if (isPrFileInspected(pf)) {
+        inspectedPrPaths.add(pf.path);
+        continue;
+      }
+      const uid = `file:${pf.path}`;
+      if (!existingManifestIds.has(uid)) {
+        existingManifestIds.add(uid);
+        combinedUnverifiedManifest.push({
+          unit_id: uid,
+          status: "UNVERIFIED_SCOPE",
+          reason: `Changed PR file not inspected in PR ${intakeDoc.tier} pass`,
+        });
+      }
+    }
+
+    const prPassed =
+      anchorAndVerdictErrors.length === 0 &&
+      gateErrors.length === 0 &&
+      prInspected === requiredPrFiles.length;
+    prGateSummary = {
+      pr_tier: intakeDoc.tier,
+      changed_files_total: prFiles.length,
+      required_files_total: requiredPrFiles.length,
+      required_files_inspected: prInspected,
+      uninspected_changed_files: prFiles.filter((f) => f.status !== "D" && !inspectedPrPaths.has(f.path)).length,
+      gate_status: prPassed ? "PASS" : "BLOCKED",
+    };
+
     if (!gateSummary) {
       requiredUnitsTotal = requiredPrFiles.length;
       requiredUnitsInspected = prInspected;
-      const prPassed =
-        anchorAndVerdictErrors.length === 0 &&
-        gateErrors.length === 0 &&
-        prInspected === requiredPrFiles.length;
-      gateSummary = {
-        pr_tier: intakeDoc.tier,
-        required_files_total: requiredPrFiles.length,
-        required_files_inspected: prInspected,
-        gate_status: prPassed ? "PASS" : "BLOCKED",
-      };
+      gateSummary = prGateSummary;
     }
   }
 
-  // 7. Write deterministic_counters into refutation-report.json & emit machine-consumable handoff receipt
+  // 7. Write deterministic_counters into refutation-report.json & emit canonical handoff receipt
   const deterministicCounters = {
     computed_by: "pass3-verify-gate.mjs",
     candidates_total: findings.length,
@@ -1560,14 +2600,15 @@ function main() {
     refuteDoc.deterministic_counters = deterministicCounters;
     writeAtomic(refutePath, `${JSON.stringify(refuteDoc, null, 2)}\n`);
   } else if (exitCode === 0 && findings.length === 0) {
-    // Run 1 #16: persist minimal refutation-report.json on clean zero-candidate PASS
+    // ER-09: Represent absence of an independent refuter honestly (refuter_context_isolated: null, refutation_mode: "no_candidates")
     const minimalRefute = {
       schema_version: "1.0",
       artifact_type: "refutation-report",
-      run_id: findingsDoc.run_id ?? `clean-${liveHeadSha.slice(0, 8)}`,
+      run_id: resolvedRunId,
       head_sha: liveHeadSha,
       head_tree_oid: liveTreeOid,
-      refuter_context_isolated: true,
+      refuter_context_isolated: null,
+      refutation_mode: "no_candidates",
       verdicts: [],
       dismissal_audit_trail: [],
       deletion_preservation_audit: [],
@@ -1577,24 +2618,96 @@ function main() {
   }
 
   const blockingFindingsCount = confirmedBySev.P0 + confirmedBySev.P1;
-  const preservationPassed =
-    invalidDeletionVerdicts === 0 &&
-    deletionsRescued === 0 &&
-    undeclaredDeletions.length === 0 &&
-    !gateErrors.some((e) => e.startsWith("deletion_preservation_audit:"));
-  const nonFuncGates = evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc);
+  const hasPreservationError =
+    invalidDeletionVerdicts > 0 ||
+    deletionsRescued > 0 ||
+    unretainedQuarantines > 0 ||
+    undeclaredDeletions.length > 0 ||
+    gateErrors.some((e) => e.startsWith("deletion_preservation_audit:"));
+
+  let preservationStatus;
+  let preservationPassed;
+  if (hasPreservationError) {
+    preservationStatus = "FAILED";
+    preservationPassed = false;
+  } else if (isCleanT0Pr) {
+    preservationStatus = "NOT_APPLICABLE_T0";
+    preservationPassed = true;
+  } else if (preservationEvaluated) {
+    preservationStatus = "PASSED";
+    preservationPassed = true;
+  } else {
+    preservationStatus = "NOT_EVALUATED";
+    preservationPassed = null;
+  }
+
+  const nonFuncGates = evaluateNonFunctionalGates(inventory, findingsDoc, refuteDoc, liveHeadSha);
+
+  // Resolve release_status & policy_source canonically for downstream ops-readiness / untangle-evolve consumers
+  let resolvedReleaseStatus = inventory?.release_status ?? intakeDoc?.release_status ?? null;
+  let resolvedPolicySource = inventory?.policy_source ?? ledger?.policy_source ?? intakeDoc?.policy_source ?? null;
+  if (!resolvedReleaseStatus || !resolvedPolicySource) {
+    const policyRefSha = resolvedBaseSha ?? liveHeadSha;
+    const detected = detectReleaseStatus(repoDir, policyRefSha);
+    if (!resolvedReleaseStatus) {
+      resolvedReleaseStatus = detected.contradictory ? "released" : detected.status;
+    }
+    if (!resolvedPolicySource) {
+      resolvedPolicySource = {
+        basis: resolvedBaseSha ? "base_ref" : "head_standalone",
+        ref: opts.base ?? intakeDoc?.base_ref ?? inventory?.base_ref ?? "HEAD",
+        sha: policyRefSha,
+        merge_base_sha: diffBaseSha,
+        path: detected.found ? "AGENTS.md" : null,
+        defaulted_released: !detected.declared,
+      };
+    }
+  }
+
+  const migrationCompletenessPassed =
+    opts.mode === "untangle"
+      ? preservationPassed === true &&
+        undeclaredDeletions.length === 0 &&
+        deletionsRescued === 0 &&
+        unretainedQuarantines === 0 &&
+        requiredUnitsInspected === requiredUnitsTotal &&
+        exitCode === 0
+      : null;
+
+  const receiptFindings = findings.map((f) => {
+    const v = verdictByFinding.get(f.finding_id);
+    return {
+      finding_id: f.finding_id,
+      unit_id: f.unit_id ?? null,
+      invariant_id: f.invariant_id ?? null,
+      verdict: v?.verdict ?? null,
+      final_severity: v?.final_severity ?? null,
+      claim_only_summary: f.claim_only_summary ?? null,
+      anchors: Array.isArray(f.anchors) ? f.anchors : [],
+      verifier_anchors: Array.isArray(v?.verifier_anchors) ? v.verifier_anchors : [],
+    };
+  });
 
   const output = {
     schema_version: "1.0",
     artifact_type: "pass3-gate-receipt",
+    run_id: resolvedRunId,
     status,
     exit_code: exitCode,
     mode: opts.mode,
     head_sha: liveHeadSha,
     head_tree_oid: liveTreeOid,
     reviewed_sha: liveHeadSha,
+    base_sha: resolvedBaseSha,
+    merge_base_sha: diffBaseSha,
+    release_status: resolvedReleaseStatus,
+    policy_source: resolvedPolicySource,
+    unverified_scope_manifest: combinedUnverifiedManifest,
     preservation_passed: preservationPassed,
+    preservation_status: preservationStatus,
+    migration_completeness_passed: migrationCompletenessPassed,
     blocking_findings_count: blockingFindingsCount,
+    findings: receiptFindings,
     unverified_runtime_probes: unverifiedRuntimeProbes,
     non_functional_gates_status: nonFuncGates.status,
     non_functional_gates_passed: nonFuncGates.passed,
@@ -1610,19 +2723,25 @@ function main() {
     },
     deterministic_counters: deterministicCounters,
     gate_summary: gateSummary,
+    ...(prGateSummary && gateSummary !== prGateSummary ? { pr_gate_summary: prGateSummary } : {}),
     spot_audit_required: spotAuditRequired,
     undeclared_deletions: undeclaredDeletions,
     anchor_and_verdict_errors: anchorAndVerdictErrors,
     gate_errors: gateErrors,
   };
 
-  writeAtomic(join(runDir, "pass3-gate-receipt.json"), `${JSON.stringify(output, null, 2)}\n`);
+  // A03 / ER-08: Persist pass3-gate-receipt.json ONLY on exitCode === 0; on any non-zero failure, ensure no stale PASS receipt remains!
+  if (exitCode === 0) {
+    writeAtomic(join(runDir, "pass3-gate-receipt.json"), `${JSON.stringify(output, null, 2)}\n`);
+  } else {
+    invalidateStaleReceipt(runDir);
+  }
 
   if (opts.format === "json") {
     process.stdout.write(`${JSON.stringify(output, null, 2)}\n`);
   } else {
     process.stdout.write(
-      `status=${status} confirmed=${confirmedCount} blocking=${blockingFindingsCount} refuted=${refutedCount} unverified_runtime=${unverifiedRuntimeCount} preservation_passed=${preservationPassed} anchor_errors=${anchorAndVerdictErrors.length} gate_errors=${gateErrors.length}\n`,
+      `status=${status} confirmed=${confirmedCount} blocking=${blockingFindingsCount} refuted=${refutedCount} unverified_runtime=${unverifiedRuntimeCount} preservation_status=${preservationStatus} preservation_passed=${preservationPassed} anchor_errors=${anchorAndVerdictErrors.length} gate_errors=${gateErrors.length}\n`,
     );
   }
 

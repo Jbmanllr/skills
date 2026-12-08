@@ -7,25 +7,36 @@ Use this reference when proving whether a candidate test deletion has zero uniqu
 Neither coverage nor raw mutation score is magic on its own — treat them as complementary signals with known empirical limits:
 
 - **Suite-size confounding affects both metrics:** Controlled studies show that once test-suite size is controlled, *both* statement/branch coverage and raw mutation score drop to weak correlation with real fault detection (`0.05–0.20`, Papadakis et al., ICSE 2018).
-- **Coverage guides discovery up to saturation:** Structural coverage remains a useful low-cost compass while exploring untested branches, until coverage saturates (Chen et al., TSE 2020).
-- **High-threshold strong mutation adds oracle power:** Pushing strong mutation scores into the high band (`>= 80%–90%`) adds roughly `+12–13 pp` fault detection over coverage alone (Chekam et al., ICSE 2017) because mutants verify assertions, not mere execution.
+- **Coverage guides discovery up to saturation:** Structural coverage remains a useful low-cost compass while exploring untested branches, until coverage saturates (Chen et al., ASE 2020).
+- **High relative strong mutation adds oracle power; weak mutation does not:** Pushing strong mutation adequacy into the **relative top `5%` band** on CoREBench adds roughly `+12–13 pp` fault detection over coverage alone (Chekam et al., ICSE 2017) because strong mutants verify state-propagating assertions, not mere execution (this is a relative top-`5%` adequacy band on CoREBench, not a universal `80%–90%` score threshold). By contrast, **weak mutation** (infection-only, without error propagation to an assertion) yields essentially null fault-detection gain over coverage alone.
+- **Score-inflation & scope caveats:** Raw mutation scores suffer **`91%–98.8%` redundant-mutant inflation** unless subsumption/deduplication filtering is applied, and **small-diff denominators are unstable** (percentage swings on a handful of changed-line mutants are noisy — inspect absolute mutant counts and individual survivors rather than raw percentages).
 
 Whole-repo mutation on every PR is too slow and noisy — bound cost with two scoped modes:
 
 - **Targeted pruning proof (on-demand):** Mutate ONLY the specific production owner branches exercised by a borderline or lookalike `C`/`D` candidate to test whether the candidate holds any **unique mutant kill**.
-- **Periodic diff-scoped audit (non-blocking):** Run mutation on recently changed lines/files (weekly or on high-risk diffs such as billing, authz, parsing, and state machines) as an advisory signal — never as a brittle blocking percentage gate on every PR. Apply **Trivial Compiler Equivalence (TCE)** pre-filtering where supported to discard compiled-identical equivalent/duplicate mutants automatically, and cap human review at `1` mutant/line and `<= 7` mutants/file to keep survivor economics bounded.
+- **Periodic diff-scoped audit (non-blocking):** Run mutation on recently changed lines/files (weekly or on high-risk diffs such as billing, authz, parsing, and state machines) as an advisory signal — never as a brittle blocking percentage gate on every PR. Apply **Trivial Compiler Equivalence (TCE)** pre-filtering where supported (**compiled-only scope**: TCE applies to compiled languages with deterministic optimizing compilers, not interpreted JS/Python) to discard compiled-identical equivalent/duplicate mutants automatically, and cap human review at `1` mutant/line and `<= 7` mutants/file to keep survivor economics bounded.
 
 ## 2. Unique-Kill Proof and Subsumption Limits
 
 Two tests with nearly identical syntax frequently guard disjoint domain contracts. Textual similarity fails here; mutant killing provides an objective syntactic check, subject to explicit uncoupled-fault limits.
 
-### Formal Necessary Condition (Not Sufficient)
+### Monotonic Keeper-Set & Cumulative Subsumption (Necessary, Not Sufficient)
 
-Over a fixed set of non-equivalent, non-timeout, non-compile-error strong mutants for a production owner, let $K(t)$ be the set of mutants killed by test $t$ and $K$ be the surviving keeper set. Zero unique kills by candidate test $T$:
+Over a fixed set of non-equivalent, non-compile-error strong mutants for a production owner (excluding ambiguous harness/environmental timeouts while **preserving deterministic termination/livelock timeout kills** — see below), let `Kills(t)` be the set of mutants killed by test `t` and let $S_{\text{keep}}$ be the surviving keeper set.
 
-$$K(T) \setminus \bigcup_{k \in K} K(k) = \emptyset$$
+1. **Monotonic Keeper-Set Invariant (no non-additive parallel subsumption):** Restrict $S_{\text{keep}}$ strictly to **already-committed `R`-only keepers disjoint from all `C`/`D` candidates across every lane** ($S_{\text{keep}} \cap (C \cup D) = \emptyset$). Never allow two mutually redundant `D` candidates (within a lane or across parallel lanes) to cite each other as keepers and jointly eliminate all coverage.
+2. **Nonempty reached eligible mutant requirement:** Before crediting zero-unique-kill evidence for any candidate $T$, verify that $T$ **reaches `>= 1` eligible non-equivalent mutant** on its production owner. Zero reached eligible mutants (`0 / 0`) is vacuous (**inconclusive**, not proof of safe deletion) and requires manual contract/reachability audit.
+3. **Deterministic termination/livelock kills vs. ambiguous harness timeouts:** Exclude ambiguous environmental timeouts (host load, network stall), **but preserve deterministic termination/livelock timeout kills** (mutants that break loop exit bounds, retry caps, or state-machine progress and are reliably caught by bounded-step/timeout guards) as real kills so pruning never deletes the sole non-termination proof.
+4. **Cumulative batch subsumption check:** Verify zero unique kills not only per candidate ($\mathrm{Kills}(T) \setminus \bigcup_{k \in S_{\text{keep}}} \mathrm{Kills}(k) = \emptyset$) but **cumulatively over the entire deletion batch $D$ against the final post-cutover keeper set $S_{\text{keep}}$**:
 
-is **necessary for syntactic subsumption, NEVER sufficient** to certify safe deletion on its own. Roughly `18%–27%` of real faults are uncoupled from standard syntactic mutants (Just et al., FSE 2014). Before deleting any candidate that passes the syntactic zero-unique-kill check, verify surviving keepers still cover uncoupled defect classes:
+$$\left(\bigcup_{T \in D} \mathrm{Kills}(T)\right) \setminus \left(\bigcup_{k \in S_{\text{keep}}} \mathrm{Kills}(k)\right) = \emptyset$$
+
+5. **Keeper Dominance Invariant:** Even when cumulative syntactic subsumption holds, a keeper $k \in S_{\text{keep}}$ dominates candidate $T$ only if $k$:
+   - Runs in an **equal-or-earlier blocking CI tier** (never let a nightly, manual, quarantined, or non-blocking E2E suite subsume a PR-blocking fast test);
+   - Is **at least as deterministic** as $T$ (never let a flaky/probabilistic test subsume a deterministic contract guard);
+   - Preserves **inner-loop fault localization** for pure algorithmic cores (parsers, pricing/rounding engines, crypto/state-machine kernels) where losing a focused unit oracle would slow debugging behind coarse integration failures.
+
+Cumulative zero-unique-kill subsumption is **necessary for syntactic subsumption, NEVER sufficient** to certify safe deletion on its own. In Just et al. (FSE 2014, Defects4J), **`95/357` (`~27%`)** of real faults were uncoupled from generated mutants, and **`63/357` (`~18%`)** lacked any matching mutation operator (a distinct operator-coverage subset of the uncoupled faults). Before deleting any candidate that passes the syntactic zero-unique-kill check, verify surviving keepers in $S_{\text{keep}}$ still cover uncoupled defect classes:
 
 - **Concurrency and ordering races:** lock ordering, TOCTOU, retry/idempotency interleavings, and async cancellation.
 - **Provider, DB, and RLS fidelity:** query planner/transaction isolation, row-level security policies, external API wire quirks.
@@ -71,5 +82,5 @@ A surviving mutant does **not** automatically mean "write a new unit test." Clas
 
 ## 5. Safe Worktree Isolation and Stack Delegation
 
-- **Safe fault seeding and restoration:** Apply manual or scripted mutations inside an **isolated temporary copy or worktree**, OR capture a **pre-mutation content snapshot** (exact bytes/hash) of each touched file and restore byte-for-byte against that snapshot immediately after observing the kill. Never use destructive resets or assume `git diff` is empty when pre-existing uncommitted work exists. Clear incremental test caches so cached passes never mask a mutant.
+- **Safe fault seeding and restoration:** Apply manual or scripted mutations — and **always run in-place mutators** (mutation engines that overwrite source files directly on disk) — inside an **isolated temporary copy or disposable `git worktree`**, OR (for single-line manual probes only) capture a **pre-mutation content snapshot** (exact bytes/hash) of each touched file and restore byte-for-byte against that snapshot immediately after observing the kill. Never run in-place mutators directly in an active checkout (an interrupted run corrupts working files and caches), never use destructive resets, and clear incremental test caches so cached passes never mask a mutant.
 - **Stack-specific mutation tools:** Load the matching stack pack when installed — `stack-typescript`'s `references/testing-and-perf.md`, `stack-python`'s `references/testing-and-perf.md`, `stack-go`'s `references/testing-and-perf.md`, `stack-rust`'s `references/testing-and-perf.md`, or `stack-c-cpp`'s `references/testing-and-perf.md`. *Standalone fallback:* seed targeted single-line mutants on the production owner branch in an isolated copy and verify the keeper turns red before cleaning up.

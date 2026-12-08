@@ -44,7 +44,7 @@ Use Lightpanda `1.0.7` strictly as a **measured optional fast smoke pilot** (`*.
   ```bash
   LIGHTPANDA_DISABLE_TELEMETRY=true lightpanda serve --host 127.0.0.1 --port <ephemeral> --load-resources stylesheet
   ```
-  Raw CLI skips CSS unless `--load-resources stylesheet` is passed (note that `--load-resources stylesheet` may still omit non-stylesheet subresources such as auth iframes or workers; verify before opting a flow in). Poll `http://127.0.0.1:<port>/json/version` until ready, attach via `chromium.connectOverCDP(wsEndpoint)` — in `@playwright/test`, wire custom `test.extend` CDP fixtures rather than the default built-in launcher — and delegate `-pgid` process-group teardown to `<skill-dir>/scripts/harness-gate.mjs` ([adaptive-execution-and-resume.md](adaptive-execution-and-resume.md)).
+  Raw CLI skips CSS unless `--load-resources stylesheet` is passed (note that `--load-resources stylesheet` may still omit non-stylesheet subresources such as auth iframes or workers; verify before opting a flow in). Poll `http://127.0.0.1:<port>/json/version` until ready, attach via `chromium.connectOverCDP(wsEndpoint)` — in `@playwright/test`, wire custom `test.extend` CDP fixtures rather than the default built-in launcher — and delegate `-pgid` process-group teardown to `<skill-dir>/scripts/harness-gate.mjs` ([adaptive-workers-and-teardown.md](adaptive-workers-and-teardown.md)).
 - **Open `lightpanda-io/browser#3076` & `1.0.7` caveats (verify or keep on Chromium):**
   - **Multi-context isolation & per-context overrides:** Separate `BrowserContext` isolation and per-context `timezoneId`, `locale`, and `userAgent` overrides are not reliable across all flows.
   - **MSW service workers:** Browser-mode Service Worker interception (such as MSW in the browser) is unsupported/unreliable; use `page.route` or loopback HTTP stubs in pilot flows.
@@ -69,7 +69,8 @@ Use Lightpanda `1.0.7` strictly as a **measured optional fast smoke pilot** (`*.
 - Keep a fast unit test verifying harness configuration invariants (browser binary/deps list, non-overlapping ports, active journey tags, non-zero timeout bounds, and no orphaned spec files excluded by runner globs).
 - **Seeded fault probe:** Break one visible user assertion or trigger one unmocked external request and verify the browser harness fails deterministically with a captured failure trace and non-zero exit code.
 
-## 7. Stack Delegation
+## 7. Stack Delegation (At Most One Stack Slot per Slice)
 
-- If `stack-web-ui` is installed, load its `references/testing-and-perf.md` and its `references/a11y-rendering.md` for framework browser tooling, rendering checks, and accessibility automation; otherwise inspect the repository's browser test configuration and package scripts.
+Load at most one matching stack slot per slice (open a separate slice when a second slot is needed):
+- If `stack-web-ui` is installed, load its `references/testing-and-perf.md` (framework browser tooling and rendering checks) OR its `references/a11y-rendering.md` (accessibility automation) in the matching slice; otherwise inspect the repository's browser test configuration and package scripts.
 - If `stack-typescript` is installed, load its `references/testing-and-perf.md` for TypeScript runner and module resolution settings; otherwise inspect `package.json` and `tsconfig.json`.

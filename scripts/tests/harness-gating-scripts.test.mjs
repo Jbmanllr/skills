@@ -1924,7 +1924,7 @@ setTimeout(() => {}, 30_000);
   }
 });
 
-test("parseMacVmStat parses Apple Silicon 16KB and Intel 4KB vm_stat outputs accurately", async () => {
+test("parseMacVmStat parses Apple Silicon 16KB and Intel 4KB vm_stat outputs without double-counting speculative pages", async () => {
   const { parseMacVmStat } = await import(HARNESS_GATE_URL);
 
   const armSample = `Mach Virtual Memory Statistics: (page size of 16384 bytes)
@@ -1938,10 +1938,21 @@ Swapouts:                                     123456.
   const arm = parseMacVmStat(armSample);
   assert.ok(arm);
   assert.equal(arm.pageSize, 16384);
-  // (16384 + 4096 + 8192 + 233472) = 262144 pages * 16384 B = 4 GiB exact
-  assert.equal(arm.headroomPages, 262144);
-  assert.equal(arm.mHeadroomGb, 4);
+  assert.equal(arm.pagesSpeculative, 4096);
+  // XNU File-backed already includes Pages speculative:
+  // (16384 + 8192 + 233472) = 258048 pages * 16384 B = 3.9375 GiB exact (NOT +4096 double-counted)
+  assert.equal(arm.headroomPages, 258048);
+  assert.equal(arm.mHeadroomGb, 3.9375);
   assert.equal(arm.swapouts, 123456);
+
+  // Varying Pages speculative while File-backed stays fixed must not inflate headroom
+  const armHigherSpeculative = parseMacVmStat(
+    armSample.replace("Pages speculative:                              4096.", "Pages speculative:                             65536."),
+  );
+  assert.ok(armHigherSpeculative);
+  assert.equal(armHigherSpeculative.pagesSpeculative, 65536);
+  assert.equal(armHigherSpeculative.headroomPages, 258048);
+  assert.equal(armHigherSpeculative.mHeadroomGb, 3.9375);
 
   const intelSample = `Mach Virtual Memory Statistics: (page size of 4096 bytes)
 Pages free:                                   262144.

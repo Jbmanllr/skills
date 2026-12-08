@@ -385,7 +385,8 @@ export function parseMacVmStat(rawText) {
   const fileBackedPages = readField(/^File-backed pages:\s+(\d+)/m);
   const swapouts = readField(/^Swapouts:\s+(\d+)/m);
 
-  const headroomPages = pagesFree + pagesSpeculative + pagesPurgeable + fileBackedPages;
+  // XNU File-backed pages already include Pages speculative; avoid double-counting speculative.
+  const headroomPages = pagesFree + pagesPurgeable + fileBackedPages;
   const mHeadroomGb = Number(((headroomPages * pageSize) / 1024 ** 3).toFixed(4));
 
   return {

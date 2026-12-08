@@ -11,10 +11,11 @@ import {
   renameSync,
   rmSync,
   statSync,
+  unlinkSync,
   writeFileSync,
 } from "node:fs";
 import { tmpdir } from "node:os";
-import { basename, dirname, extname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { basename, dirname, extname, isAbsolute, join, posix, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage: diff-intake-and-route.mjs [options]
@@ -48,7 +49,29 @@ Exit codes:
   10  Sanitized WITH privilege or hidden-text alerts logged (forces T3)
 `;
 
-const GIT_ENV_LEAKS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"];
+const GIT_ENV_EXACT_LEAKS = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_DIFF_OPTS",
+  "GIT_PAGER",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_ASKPASS",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
+]);
 
 const SAFE_GIT_DIFF_PREFIX_ARGS = [
   "-c",
@@ -70,7 +93,16 @@ const SAFE_CLONE_GIT_ARGS = [
   "core.fsmonitor=false",
   "-c",
   "core.sshCommand=false",
+  "-c",
+  "core.pager=cat",
+  "-c",
+  "credential.helper=",
+  "-c",
+  "diff.external=",
 ];
+
+const DANGEROUS_GIT_CONFIG_RE =
+  "^(core\\.(hookspath|fsmonitor|sshcommand|pager|editor|askpass|gitproxy)|filter\\..*\\.(smudge|clean|process)|credential(\\..*)?\\.helper|include\\.path|includeif\\..*\\.path|diff\\.external|diff\\..*\\.(textconv|command)|merge\\..*\\.driver|alias\\..*|ssh\\.variant|uploadpack\\.packobjectshook|remote\\..*\\.(uploadpack|receivepack))$";
 
 const HARNESS_CONFIG_DIRS = [
   ".claude",
@@ -97,6 +129,11 @@ const PRIVILEGE_FILENAMES = new Set([
   "security.md",
   "codeowners",
   ".gitmodules",
+  ".gitattributes",
+  ".npmrc",
+  ".yarnrc",
+  ".yarnrc.yml",
+  ".envrc",
   ".mcp.json",
   "mcp.json",
   ".cursorrules",
@@ -185,9 +222,41 @@ const RGI_SUBDIVISION_FLAGS = [
 
 const EMOJI_CHAR_RE = /^\p{Emoji}$/u;
 const CJK_IDEOGRAPH_RE = /^\p{Unified_Ideograph}$/u;
+const JOINING_SCRIPT_CHAR_RE =
+  /^(?:\p{Script=Arabic}|\p{Script=Devanagari}|\p{Script=Bengali}|\p{Script=Gurmukhi}|\p{Script=Gujarati}|\p{Script=Oriya}|\p{Script=Tamil}|\p{Script=Telugu}|\p{Script=Kannada}|\p{Script=Malayalam}|\p{Script=Sinhala}|\p{Script=Syriac})$/u;
+const MARKDOWN_EXTS = new Set([".md", ".markdown", ".mdx"]);
 
-const PKG_LIFECYCLE_RE =
-  /"(?:preinstall|install|postinstall|prepare|prepack|prepublish|prepublishOnly|preuninstall|postuninstall)"\s*:/;
+const LIFECYCLE_SCRIPT_KEYS = new Set([
+  "preinstall",
+  "install",
+  "postinstall",
+  "preprepare",
+  "prepare",
+  "postprepare",
+  "prepack",
+  "postpack",
+  "prepublish",
+  "prepublishOnly",
+  "preuninstall",
+  "uninstall",
+  "postuninstall",
+  "preversion",
+  "version",
+  "postversion",
+]);
+const PACKAGE_JSON_PATH_RE = /(?:^|\/)package\.json$/i;
+const PKG_EXEC_TOP_KEYS = [
+  "scripts",
+  "dependencies",
+  "devDependencies",
+  "optionalDependencies",
+  "peerDependencies",
+  "overrides",
+  "resolutions",
+  "pnpm",
+  "bin",
+  "workspaces",
+];
 
 const RISK_DIMENSIONS = [
   {
@@ -237,23 +306,31 @@ const RISK_DIMENSIONS = [
     id: "systems_unsafe_ffi",
     score: 65,
     pathRe: /(?:\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|def)$|(?:^|\/)(?:abi|ffi|unsafe|bindgen|native|include)(?:\/|\.|$))/i,
-    hunkRe: /\b(?:unsafe\s*\{|extern\s+"C"|ctypes\.|cgo)\b|#\[\s*(?:no_mangle|repr\s*\(\s*C\s*\))\s*\]|__declspec\s*\(\s*dllexport\s*\)/,
+    hunkRe:
+      /\bunsafe\s*\{|\bextern\s+"(?:C|C-unwind|system|system-unwind|stdcall)"|\bimport\s+"C"|\b(?:ctypes|cffi)\b|\bcgo\b|#\[\s*(?:unsafe\s*\(\s*)?(?:no_mangle|export_name|repr\s*\(\s*C\s*\))|__declspec\s*\(\s*dllexport\s*\)/,
   },
 ];
 
 function cleanEnv() {
   const env = { ...process.env };
-  for (const key of GIT_ENV_LEAKS) {
-    delete env[key];
+  for (const key of Object.keys(env)) {
+    if (
+      GIT_ENV_EXACT_LEAKS.has(key) ||
+      key.startsWith("GIT_CONFIG_KEY_") ||
+      key.startsWith("GIT_CONFIG_VALUE_")
+    ) {
+      delete env[key];
+    }
   }
   return env;
 }
 
 function runGit(repoDir, args, { allowFail = false } = {}) {
+  const fullArgs = ["-c", "core.fsmonitor=false", ...args];
   try {
     return {
       ok: true,
-      stdout: execFileSync("git", args, {
+      stdout: execFileSync("git", fullArgs, {
         cwd: repoDir,
         env: cleanEnv(),
         encoding: "utf8",
@@ -419,6 +496,17 @@ function isTrojanBidiCp(cp) {
   );
 }
 
+function isValidJoiningScriptZwnjAt(text, idx) {
+  const prev = prevCodePointBefore(text, idx);
+  if (prev === null || idx + 1 >= text.length) return false;
+  const nextCp = text.codePointAt(idx + 1);
+  if (nextCp === undefined) return false;
+  return (
+    JOINING_SCRIPT_CHAR_RE.test(String.fromCodePoint(prev.cp)) &&
+    JOINING_SCRIPT_CHAR_RE.test(String.fromCodePoint(nextCp))
+  );
+}
+
 function isZeroWidthCp(cp, idx) {
   if (cp === 0xfeff) return idx > 0;
   return (
@@ -512,7 +600,10 @@ function stripInvisibleUnicode(text, sourcePath, baseLine, alerts) {
     }
 
     if (isZeroWidthCp(cp, idx)) {
-      if (cp === 0x200d && isValidEmojiZwjAt(text, idx)) {
+      if (
+        (cp === 0x200d && isValidEmojiZwjAt(text, idx)) ||
+        (cp === 0x200c && isValidJoiningScriptZwnjAt(text, idx))
+      ) {
         out += text.slice(idx, idx + step);
       } else {
         const key = `zero_width:${line}`;
@@ -628,8 +719,140 @@ function isHiddenMdRefDestination(dest) {
   return false;
 }
 
-function stripHiddenComments(text, sourcePath, baseLine, alerts, fullFileText = null) {
+function findInlineCodeSpanEnd(line, openIdx) {
+  let backslashes = 0;
+  for (let k = openIdx - 1; k >= 0 && line[k] === "\\"; k -= 1) backslashes += 1;
+  if (backslashes % 2 === 1) return -1;
+
+  let tickLen = 1;
+  while (openIdx + tickLen < line.length && line[openIdx + tickLen] === "`") tickLen += 1;
+  const delim = "`".repeat(tickLen);
+  let closeIdx = line.indexOf(delim, openIdx + tickLen);
+  while (
+    closeIdx !== -1 &&
+    ((closeIdx > 0 && line[closeIdx - 1] === "`") || line[closeIdx + tickLen] === "`")
+  ) {
+    closeIdx = line.indexOf(delim, closeIdx + 1);
+  }
+  return closeIdx === -1 ? -1 : closeIdx + tickLen;
+}
+
+function computeHtmlCommentLineStates(fullFileText, sourcePath = null) {
+  // Returns Map<1-based lineNo, { startsInComment: boolean, fullLineComment: boolean }>
+  const states = new Map();
+  if (!fullFileText || !fullFileText.includes("<!--")) return states;
+  const lines = fullFileText.replace(/\r\n/g, "\n").split("\n");
+  const trackFences = isMarkdownCommentTarget(sourcePath);
+  let inComment = false;
+  let openFenceChar = null;
+  let openFenceLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const raw = lines[i];
+
+    // Inside a Markdown fenced code block (opened while NOT inside an HTML comment),
+    // literal `<!--` examples must not open a multi-line HTML comment for prose below.
+    // Conversely, fences appearing inside an already-open HTML comment are ignored so
+    // an attacker cannot hide prompt injection behind a fake fence inside `<!-- ... -->`.
+    if (trackFences && !inComment) {
+      if (openFenceChar === null) {
+        const openMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(raw);
+        if (openMatch) {
+          const marker = openMatch[1];
+          const ch = marker[0];
+          const rest = raw.slice(openMatch[0].length);
+          if (!(ch === "`" && rest.includes("`"))) {
+            openFenceChar = ch;
+            openFenceLen = marker.length;
+            continue;
+          }
+        }
+      } else {
+        const closeRe = new RegExp(`^[ ]{0,3}${openFenceChar}{${openFenceLen},}[ \\t]*$`);
+        if (closeRe.test(raw)) {
+          openFenceChar = null;
+          openFenceLen = 0;
+        }
+        continue;
+      }
+    }
+
+    const startsInComment = inComment;
+    let cursor = 0;
+    let sawVisibleOutside = false;
+
+    while (cursor < raw.length) {
+      if (inComment) {
+        const end = raw.indexOf("-->", cursor);
+        if (end === -1) {
+          cursor = raw.length;
+          break;
+        }
+        inComment = false;
+        cursor = end + 3;
+      } else {
+        const start = raw.indexOf("<!--", cursor);
+        const tick = trackFences ? raw.indexOf("`", cursor) : -1;
+        if (tick !== -1 && (start === -1 || tick < start)) {
+          sawVisibleOutside = true;
+          const spanEnd = findInlineCodeSpanEnd(raw, tick);
+          if (spanEnd !== -1) {
+            cursor = spanEnd;
+          } else {
+            // Unbalanced or backslash-escaped backtick run: consume only the run so any following `<!--` is still scanned.
+            let runEnd = tick + 1;
+            while (runEnd < raw.length && raw[runEnd] === "`") runEnd += 1;
+            cursor = runEnd;
+          }
+          continue;
+        }
+        if (start === -1) {
+          if (raw.slice(cursor).trim().length > 0) sawVisibleOutside = true;
+          cursor = raw.length;
+          break;
+        }
+        if (raw.slice(cursor, start).trim().length > 0) sawVisibleOutside = true;
+        inComment = true;
+        cursor = start + 4;
+      }
+    }
+
+    if (startsInComment) {
+      states.set(lineNo, {
+        startsInComment: true,
+        fullLineComment: !sawVisibleOutside && (inComment || raw.includes("-->")),
+      });
+    }
+  }
+  return states;
+}
+
+function isMarkdownCommentTarget(sourcePath) {
+  if (!sourcePath || typeof sourcePath !== "string") return false;
+  if (sourcePath.startsWith("pr-meta.json")) return true;
+  return MARKDOWN_EXTS.has(extname(sourcePath).toLowerCase());
+}
+
+function stripHiddenComments(text, sourcePath, baseLine, alerts, fullFileText = null, commentLineStates = null) {
   let result = text;
+
+  // 0. If this contiguous added chunk begins inside a pre-existing open multi-line HTML comment
+  //    from an earlier line (< baseLine), strip up to its closing `-->` (or chunk end) as one alert
+  //    before Step 1 scans for any new `<!--` opened inside the chunk itself.
+  if (commentLineStates && commentLineStates.get(baseLine)?.startsInComment) {
+    const closeIdx = result.indexOf("-->");
+    const commentEnd = closeIdx === -1 ? result.length : closeIdx + 3;
+    const hiddenPrefix = result.slice(0, commentEnd);
+    const prefixNewlines = (hiddenPrefix.match(/\n/g) ?? []).length;
+    alerts.push({
+      kind: "hidden_html_comment",
+      path: sourcePath,
+      line: baseLine,
+      detail: `Stripped text inside pre-existing open multi-line HTML comment (${hiddenPrefix.length} chars)`,
+    });
+    result = "\n".repeat(prefixNewlines) + result.slice(commentEnd);
+  }
 
   // 1. Strip HTML comments (single-line, multi-line, and unterminated to EOF/chunk end)
   if (result.includes("<!--")) {
@@ -672,8 +895,9 @@ function stripHiddenComments(text, sourcePath, baseLine, alerts, fullFileText = 
     result = out;
   }
 
-  // 2. Strip CommonMark §4.7 hidden Markdown link-reference definitions (1-line, 2-line, 3-line, <#>, or unused titled refs)
-  if (result.includes("]:")) {
+  // 2. Strip CommonMark §4.7 hidden Markdown link-reference definitions strictly on Markdown/PR-meta targets
+  // (never erase valid YAML/code lines like `  [0]: #` in non-Markdown source files!)
+  if (isMarkdownCommentTarget(sourcePath) && result.includes("]:")) {
     const referencedLabels = collectReferencedMdLabels(fullFileText ?? result);
     const lines = result.split("\n");
     const kept = [];
@@ -731,9 +955,9 @@ function stripHiddenComments(text, sourcePath, baseLine, alerts, fullFileText = 
   return result;
 }
 
-function sanitizeUntrustedText(text, sourcePath, baseLine, alerts, fullFileText = null) {
+function sanitizeUntrustedText(text, sourcePath, baseLine, alerts, fullFileText = null, commentLineStates = null) {
   const noUnicode = stripInvisibleUnicode(text, sourcePath, baseLine, alerts);
-  return stripHiddenComments(noUnicode, sourcePath, baseLine, alerts, fullFileText);
+  return stripHiddenComments(noUnicode, sourcePath, baseLine, alerts, fullFileText, commentLineStates);
 }
 
 function isPrivilegePath(relPath, policyPathSet = null) {
@@ -860,7 +1084,17 @@ function hasExecutableMdxContent(text) {
   if (/<[a-zA-Z][A-Za-z0-9_.:-]*\b[^<>]*?=\s*\{/.test(unescaped)) {
     return true;
   }
-  // 4. Multiline or single-line MDX `{ ... }` expressions outside code fences/inline code
+  // 4. Dangerous raw HTML tags or inline event handlers (`<script>`, `<iframe>`, `<img onerror="...">`, `javascript:`)
+  if (/<\s*(?:script|iframe|object|embed|svg|math|form|base|meta|link|style)\b/i.test(unescaped)) {
+    return true;
+  }
+  if (/<[a-z][a-z0-9_.:-]*\b[^<>]*?\s+on[a-z]+\s*=/i.test(unescaped)) {
+    return true;
+  }
+  if (/<[a-z][a-z0-9_.:-]*\b[^<>]*?(?:href|src|action|formaction|xlink:href)\s*=\s*["']?\s*javascript:/i.test(unescaped)) {
+    return true;
+  }
+  // 5. Multiline or single-line MDX `{ ... }` expressions outside code fences/inline code
   if (/\{[\s\S]*?\}/.test(unescaped)) {
     return true;
   }
@@ -900,12 +1134,116 @@ function computeFenceLineSet(text) {
   return fencedLines;
 }
 
-function parseAndSanitizeUnifiedDiff(rawPatch, alerts, fullFileTextProvider = null) {
+function unquoteGitPath(raw) {
+  if (typeof raw !== "string") return "";
+  if (!(raw.startsWith('"') && raw.endsWith('"') && raw.length >= 2)) {
+    return raw;
+  }
+  const inner = raw.slice(1, -1);
+  const bytes = [];
+  for (let i = 0; i < inner.length; i += 1) {
+    const ch = inner[i];
+    if (ch === "\\" && i + 1 < inner.length) {
+      const next = inner[i + 1];
+      if (next >= "0" && next <= "7" && i + 3 < inner.length && /^[0-7]{3}$/.test(inner.slice(i + 1, i + 4))) {
+        bytes.push(Number.parseInt(inner.slice(i + 1, i + 4), 8));
+        i += 3;
+        continue;
+      }
+      const escMap = {
+        "\\": 0x5c,
+        '"': 0x22,
+        a: 0x07,
+        b: 0x08,
+        f: 0x0c,
+        n: 0x0a,
+        r: 0x0d,
+        t: 0x09,
+        v: 0x0b,
+      };
+      if (next in escMap) {
+        bytes.push(escMap[next]);
+      } else {
+        for (const b of Buffer.from(next, "utf8")) bytes.push(b);
+      }
+      i += 1;
+      continue;
+    }
+    for (const b of Buffer.from(ch, "utf8")) bytes.push(b);
+  }
+  return Buffer.from(bytes).toString("utf8");
+}
+
+function readGitHeaderToken(str, startIdx) {
+  let i = startIdx;
+  if (i >= str.length) return { token: "", nextIdx: i };
+  if (str[i] === '"') {
+    i += 1;
+    while (i < str.length) {
+      if (str[i] === "\\" && i + 1 < str.length) {
+        i += 2;
+        continue;
+      }
+      if (str[i] === '"') {
+        return { token: str.slice(startIdx, i + 1), nextIdx: i + 1 };
+      }
+      i += 1;
+    }
+    return { token: str.slice(startIdx), nextIdx: str.length };
+  }
+  const sp = str.indexOf(" ", i);
+  if (sp === -1) return { token: str.slice(startIdx), nextIdx: str.length };
+  return { token: str.slice(startIdx, sp), nextIdx: sp };
+}
+
+function decodePatchHeaderPath(rawAfterPrefix, expectedPrefix) {
+  const raw = rawAfterPrefix.startsWith('"') ? rawAfterPrefix : rawAfterPrefix.replace(/\t$/, "");
+  const unquoted = unquoteGitPath(raw);
+  if (unquoted === "/dev/null") return "/dev/null";
+  if (expectedPrefix && unquoted.startsWith(expectedPrefix)) {
+    return toPosix(unquoted.slice(expectedPrefix.length));
+  }
+  return toPosix(unquoted);
+}
+
+function parseDiffGitHeaderFile(line, knownPairs) {
+  const rest = line.slice("diff --git ".length);
+  // 1. Exact authoritative match against NUL-delimited --name-status -z path pairs (immune to spaces & " b/"!)
+  if (Array.isArray(knownPairs)) {
+    for (const pair of knownPairs) {
+      const aPath = pair.oldPath ?? pair.newPath;
+      if (rest === `a/${aPath} b/${pair.newPath}`) {
+        return { oldFile: aPath, newFile: pair.newPath };
+      }
+    }
+  }
+  // 2. Quoted token parsing (when Git C-quotes paths containing ", \, \t, etc.)
+  if (rest.startsWith('"') || rest.endsWith('"')) {
+    const first = readGitHeaderToken(rest, 0);
+    const sepIdx = first.nextIdx;
+    if (sepIdx < rest.length && rest[sepIdx] === " ") {
+      const secondRaw = rest.slice(sepIdx + 1);
+      const aDecoded = decodePatchHeaderPath(first.token, "a/");
+      const bDecoded = decodePatchHeaderPath(secondRaw, "b/");
+      return { oldFile: aDecoded, newFile: bDecoded };
+    }
+  }
+  const m = /^a\/(.+?) b\/(.+)$/.exec(rest);
+  if (m) return { oldFile: toPosix(m[1]), newFile: toPosix(m[2]) };
+  return { oldFile: null, newFile: null };
+}
+
+function parseAndSanitizeUnifiedDiff(rawPatch, alerts, fullFileTextProvider = null, knownPairs = null) {
   const lines = rawPatch.replace(/\r\n/g, "\n").split("\n");
   const outLines = [];
   const fileHunks = new Map();
+  const commentStateCache = new Map();
+  const knownPathSet = new Set(
+    Array.isArray(knownPairs) ? knownPairs.map((p) => p.newPath).filter(Boolean) : [],
+  );
 
   let currentFile = null;
+  let currentOldFile = null;
   let oldLine = 0;
   let newLine = 0;
   let oldRemaining = 0;
@@ -913,6 +1251,7 @@ function parseAndSanitizeUnifiedDiff(rawPatch, alerts, fullFileTextProvider = nu
   let inHunk = false;
   let addedBuf = [];
   let addedStartLine = 1;
+  let unmappedHunkCount = 0;
 
   function ensureHunkEntry(filePath) {
     if (!filePath) return null;
@@ -927,16 +1266,26 @@ function parseAndSanitizeUnifiedDiff(rawPatch, alerts, fullFileTextProvider = nu
     return fileHunks.get(filePath);
   }
 
+  function getCommentStatesForFile(filePath, fullFileText) {
+    if (!filePath || !fullFileText) return null;
+    if (commentStateCache.has(filePath)) return commentStateCache.get(filePath);
+    const st = computeHtmlCommentLineStates(fullFileText, filePath);
+    commentStateCache.set(filePath, st);
+    return st;
+  }
+
   function flushAdded() {
     if (addedBuf.length === 0) return;
     const joined = addedBuf.join("\n");
     const fullFileText = currentFile && fullFileTextProvider ? fullFileTextProvider(currentFile) : null;
+    const commentStates = getCommentStatesForFile(currentFile, fullFileText);
     const sanitized = sanitizeUntrustedText(
       joined,
       currentFile ?? "<diff>",
       addedStartLine,
       alerts,
       fullFileText,
+      commentStates,
     );
     const sanitizedLines = sanitized.split("\n");
     const entry = currentFile ? fileHunks.get(currentFile) : null;
@@ -1013,8 +1362,9 @@ function parseAndSanitizeUnifiedDiff(rawPatch, alerts, fullFileTextProvider = nu
     // Outside active hunk (header state: oldRemaining === 0 && newRemaining === 0)
     if (line.startsWith("diff --git ")) {
       flushAdded();
-      const m = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
-      currentFile = m ? m[2] : null;
+      const parsedHeader = parseDiffGitHeaderFile(line, knownPairs);
+      currentOldFile = parsedHeader.oldFile;
+      currentFile = parsedHeader.newFile;
       ensureHunkEntry(currentFile);
       outLines.push(line);
       continue;
@@ -1022,28 +1372,44 @@ function parseAndSanitizeUnifiedDiff(rawPatch, alerts, fullFileTextProvider = nu
 
     if (line.startsWith("rename to ")) {
       flushAdded();
-      currentFile = line.slice(10);
+      currentFile = toPosix(unquoteGitPath(line.slice(10)));
       ensureHunkEntry(currentFile);
       outLines.push(line);
       continue;
     }
 
-    if (line.startsWith("rename from ") || line.startsWith("Binary files ") || line.startsWith("--- ")) {
+    if (line.startsWith("rename from ")) {
+      flushAdded();
+      currentOldFile = toPosix(unquoteGitPath(line.slice(12)));
+      outLines.push(line);
+      continue;
+    }
+
+    if (line.startsWith("Binary files ")) {
       flushAdded();
       outLines.push(line);
       continue;
     }
 
-    if (line.startsWith("+++ b/")) {
+    if (line.startsWith("--- ")) {
       flushAdded();
-      currentFile = line.slice(6);
+      const decodedOld = decodePatchHeaderPath(line.slice(4), "a/");
+      if (decodedOld !== "/dev/null") {
+        currentOldFile = decodedOld;
+      }
+      outLines.push(line);
+      continue;
+    }
+
+    if (line.startsWith("+++ ")) {
+      flushAdded();
+      const decodedNew = decodePatchHeaderPath(line.slice(4), "b/");
+      if (decodedNew === "/dev/null") {
+        currentFile = currentOldFile ?? currentFile;
+      } else {
+        currentFile = decodedNew;
+      }
       ensureHunkEntry(currentFile);
-      outLines.push(line);
-      continue;
-    }
-
-    if (line.startsWith("+++ /dev/null")) {
-      flushAdded();
       outLines.push(line);
       continue;
     }
@@ -1052,6 +1418,9 @@ function parseAndSanitizeUnifiedDiff(rawPatch, alerts, fullFileTextProvider = nu
       flushAdded();
       const hm = /^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@/.exec(line);
       if (hm) {
+        if (!currentFile || (knownPathSet.size > 0 && !knownPathSet.has(currentFile))) {
+          unmappedHunkCount += 1;
+        }
         oldLine = Number.parseInt(hm[1], 10);
         oldRemaining = hm[2] !== undefined ? Number.parseInt(hm[2], 10) : 1;
         newLine = Number.parseInt(hm[3], 10);
@@ -1067,7 +1436,7 @@ function parseAndSanitizeUnifiedDiff(rawPatch, alerts, fullFileTextProvider = nu
   }
   flushAdded();
 
-  return { sanitizedPatch: outLines.join("\n"), fileHunks };
+  return { sanitizedPatch: outLines.join("\n"), fileHunks, unmappedHunkCount };
 }
 
 function redactPrMetaRecursive(value, parentKey = "") {
@@ -1135,6 +1504,83 @@ function sanitizePrMetadata(rawMeta, redact, alerts) {
   };
 }
 
+function resolveCloneGitDirs(cloneReal, repoReal, tmpReal) {
+  const gitEntryPath = join(cloneReal, ".git");
+  let gitStat = null;
+  try {
+    gitStat = lstatSync(gitEntryPath);
+  } catch {
+    return { ok: false, error: `ERROR: Disposable clone is missing .git entry: ${cloneReal}`, dirs: [] };
+  }
+  if (gitStat.isSymbolicLink()) {
+    return { ok: false, error: `ERROR: Refusing to purge clone whose .git is a symlink: ${gitEntryPath}`, dirs: [] };
+  }
+
+  const dirs = [];
+  const seen = new Set();
+  function addSafeGitDir(candidatePath) {
+    let st;
+    try {
+      st = lstatSync(candidatePath);
+    } catch {
+      return `ERROR: Resolved gitdir does not exist: ${candidatePath}`;
+    }
+    if (st.isSymbolicLink() || !st.isDirectory()) {
+      return `ERROR: Resolved gitdir must be a real non-symlink directory: ${candidatePath}`;
+    }
+    const real = canonicalRealpath(candidatePath);
+    if (!isStrictlyInside(tmpReal, real)) {
+      return `ERROR: Refusing to purge gitdir outside OS temp root (${real} not inside ${tmpReal}).`;
+    }
+    if (isSameOrContains(real, repoReal) || isSameOrContains(repoReal, real)) {
+      return `ERROR: Refusing to purge gitdir overlapping primary repository (${real} vs ${repoReal}).`;
+    }
+    if (!seen.has(real)) {
+      seen.add(real);
+      dirs.push(real);
+    }
+    return null;
+  }
+
+  if (gitStat.isDirectory()) {
+    const err = addSafeGitDir(gitEntryPath);
+    if (err) return { ok: false, error: err, dirs: [] };
+    return { ok: true, error: null, dirs };
+  }
+
+  if (gitStat.isFile()) {
+    const content = readFileSync(gitEntryPath, "utf8");
+    const m = /^gitdir:\s*(.+)$/m.exec(content);
+    if (!m || !m[1].trim()) {
+      return { ok: false, error: `ERROR: Malformed .git gitdir file in disposable clone: ${gitEntryPath}`, dirs: [] };
+    }
+    const rawTarget = m[1].trim();
+    const resolvedGitDir = isAbsolute(rawTarget) ? rawTarget : resolve(cloneReal, rawTarget);
+    const err1 = addSafeGitDir(resolvedGitDir);
+    if (err1) return { ok: false, error: err1, dirs: [] };
+
+    // For git worktrees, also resolve commondir (where shared hooks/ and config live) within temp root!
+    const commonDirFile = join(dirs[0], "commondir");
+    let cdStat = null;
+    try {
+      cdStat = lstatSync(commonDirFile);
+    } catch {
+      cdStat = null;
+    }
+    if (cdStat && !cdStat.isSymbolicLink() && cdStat.isFile()) {
+      const rawCommon = readFileSync(commonDirFile, "utf8").trim();
+      if (rawCommon) {
+        const resolvedCommon = isAbsolute(rawCommon) ? rawCommon : resolve(dirs[0], rawCommon);
+        const err2 = addSafeGitDir(resolvedCommon);
+        if (err2) return { ok: false, error: err2, dirs: [] };
+      }
+    }
+    return { ok: true, error: null, dirs };
+  }
+
+  return { ok: false, error: `ERROR: Unsupported .git entry type in disposable clone: ${gitEntryPath}`, dirs: [] };
+}
+
 function validateDisposableCloneTarget(purgeTarget, repoReal, headSha) {
   let lstat;
   try {
@@ -1154,6 +1600,11 @@ function validateDisposableCloneTarget(purgeTarget, repoReal, headSha) {
   const tmpReal = canonicalRealpath(tmpdir());
   if (!isStrictlyInside(tmpReal, purgeReal)) {
     return `ERROR: Refusing to purge hooks outside OS temp root (${purgeReal} not strictly inside ${tmpReal}).`;
+  }
+
+  const gitDirsRes = resolveCloneGitDirs(purgeReal, repoReal, tmpReal);
+  if (!gitDirsRes.ok) {
+    return gitDirsRes.error;
   }
 
   const markerPath = join(purgeReal, DISPOSABLE_CLONE_MARKER);
@@ -1202,8 +1653,9 @@ function validateDisposableCloneTarget(purgeTarget, repoReal, headSha) {
   return null;
 }
 
-function purgeDisposableClone(cloneDir) {
+function purgeDisposableClone(cloneDir, repoReal) {
   const cloneReal = canonicalRealpath(cloneDir);
+  const tmpReal = canonicalRealpath(tmpdir());
   const removed = [];
 
   // 1. Recursively walk working tree (never following symlinks, skipping .git)
@@ -1252,15 +1704,11 @@ function purgeDisposableClone(cloneDir) {
     }
   }
 
-  // 2. Purge .git/hooks/* inside disposable clone (without following symlinks)
-  const gitDirPath = join(cloneReal, ".git");
-  let gitDirStat = null;
-  try {
-    gitDirStat = lstatSync(gitDirPath);
-  } catch {
-    gitDirStat = null;
-  }
-  if (gitDirStat && !gitDirStat.isSymbolicLink() && gitDirStat.isDirectory()) {
+  // 2. Purge hooks/* and dangerous config directives in .git (including worktree gitdir + commondir!)
+  const gitDirsRes = resolveCloneGitDirs(cloneReal, repoReal, tmpReal);
+  const gitDirs = gitDirsRes.ok ? gitDirsRes.dirs : [];
+
+  for (const gitDirPath of gitDirs) {
     const hooksDir = join(gitDirPath, "hooks");
     let hooksStat = null;
     try {
@@ -1268,11 +1716,16 @@ function purgeDisposableClone(cloneDir) {
     } catch {
       hooksStat = null;
     }
-    if (hooksStat && !hooksStat.isSymbolicLink() && hooksStat.isDirectory()) {
+    if (hooksStat?.isSymbolicLink()) {
+      // Unlink ONLY the symlink itself so attacker-controlled hooks outside the clone cannot execute
+      // and the external target is never traversed or mutated.
+      unlinkSync(hooksDir);
+      removed.push(".git/hooks");
+    } else if (hooksStat && hooksStat.isDirectory()) {
       for (const hookEntry of readdirSync(hooksDir, { withFileTypes: true })) {
         const hookPath = join(hooksDir, hookEntry.name);
         if (hookEntry.isSymbolicLink()) {
-          rmSync(hookPath, { force: true });
+          unlinkSync(hookPath);
         } else {
           rmSync(hookPath, { recursive: true, force: true });
         }
@@ -1280,7 +1733,7 @@ function purgeDisposableClone(cloneDir) {
       }
     }
 
-    // 3. Strip dangerous execution hooks/diff helpers from disposable clone .git/config
+    // 3. Strip ALL dangerous execution/filter/credential/include directives from config (using --no-includes!)
     const gitConfigPath = join(gitDirPath, "config");
     let cfgStat = null;
     try {
@@ -1288,17 +1741,22 @@ function purgeDisposableClone(cloneDir) {
     } catch {
       cfgStat = null;
     }
-    if (cfgStat && !cfgStat.isSymbolicLink() && cfgStat.isFile()) {
+    if (cfgStat?.isSymbolicLink()) {
+      // Unlink ONLY the symlink itself so symlinked .git/config cannot load external directives.
+      unlinkSync(gitConfigPath);
+      removed.push(".git/config");
+    } else if (cfgStat && cfgStat.isFile()) {
       const cfgKeysRes = runGit(
         cloneReal,
         [
           ...SAFE_CLONE_GIT_ARGS,
           "config",
+          "--no-includes",
           "--file",
           gitConfigPath,
           "--name-only",
           "--get-regexp",
-          "^(core\\.(hookspath|fsmonitor|sshcommand)|diff\\.external|diff\\..*\\.textconv)$",
+          DANGEROUS_GIT_CONFIG_RE,
         ],
         { allowFail: true },
       );
@@ -1314,7 +1772,7 @@ function purgeDisposableClone(cloneDir) {
         for (const key of uniqueKeys) {
           const unsetRes = runGit(
             cloneReal,
-            [...SAFE_CLONE_GIT_ARGS, "config", "--file", gitConfigPath, "--unset-all", key],
+            [...SAFE_CLONE_GIT_ARGS, "config", "--no-includes", "--file", gitConfigPath, "--unset-all", key],
             { allowFail: true },
           );
           if (unsetRes.ok) {
@@ -1325,7 +1783,43 @@ function purgeDisposableClone(cloneDir) {
     }
   }
 
-  return removed.sort();
+  return Array.from(new Set(removed)).sort();
+}
+
+function stripInlineCodeSpansContainingReleaseStatus(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let tickLen = 1;
+      while (i + tickLen < text.length && text[i + tickLen] === "`") tickLen += 1;
+      const delim = "`".repeat(tickLen);
+      let closeIdx = text.indexOf(delim, i + tickLen);
+      while (
+        closeIdx !== -1 &&
+        ((closeIdx > 0 && text[closeIdx - 1] === "`") || text[closeIdx + tickLen] === "`")
+      ) {
+        closeIdx = text.indexOf(delim, closeIdx + 1);
+      }
+      if (closeIdx !== -1 && !text.slice(i + tickLen, closeIdx).includes("\n\n")) {
+        const inner = text.slice(i + tickLen, closeIdx);
+        const span = text.slice(i, closeIdx + tickLen);
+        if (/release\s+status\s*[:—-]/i.test(inner)) {
+          out += span.replace(/[^\n]/g, " ");
+        } else {
+          out += span;
+        }
+        i = closeIdx + tickLen;
+        continue;
+      }
+      out += delim;
+      i += tickLen;
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
 }
 
 function detectReleaseStatusFromText(rawText) {
@@ -1359,8 +1853,9 @@ function detectReleaseStatusFromText(rawText) {
     hm = headingRe.exec(text);
   }
 
-  // 2. Inline declaration outside fenced code blocks ("Release status: pre-release" / "Release status — released")
-  for (const m of text.matchAll(
+  // 2. Inline declaration outside fenced code blocks & inline backtick examples
+  const inlineScanText = stripInlineCodeSpansContainingReleaseStatus(text);
+  for (const m of inlineScanText.matchAll(
     /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/gi,
   )) {
     declaredValues.add(m[1].toLowerCase());
@@ -1442,7 +1937,21 @@ function main() {
     process.exit(2);
   }
 
-  // Confine --out-dir inside repo to gitignored directories
+  const extraPolicyFiles = (opts["policy-files"] ?? [])
+    .flatMap((entry) => entry.split(","))
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .map((pf) => posix.normalize(pf.replaceAll("\\", "/")).replace(/^\.\//, ""));
+  const policyFiles = Array.from(new Set([...DEFAULT_POLICY_FILES, ...extraPolicyFiles]));
+  for (const pf of policyFiles) {
+    if (pf === "" || pf === "." || pf === ".." || pf.startsWith("../") || pf.includes("/../") || isAbsolute(pf)) {
+      process.stderr.write(`ERROR: Invalid policy file path "${pf}". Must be repo-relative.\n`);
+      process.exit(2);
+    }
+  }
+  const policyPathSet = new Set(policyFiles.map((pf) => pf.replace(/^\/+/, "").toLowerCase()));
+
+  // Confine --out-dir inside repo to gitignored directories and preflight tracked destinations (ER-04 / M-05)
   const outParentExisting = canonicalizeMaybeMissing(outDir);
   if (isSameOrContains(repoReal, outParentExisting)) {
     const relOut = toPosix(relative(repoReal, outParentExisting));
@@ -1450,27 +1959,32 @@ function main() {
       process.stderr.write("ERROR: --out-dir must not be the repository root itself.\n");
       process.exit(2);
     }
-    const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", relOut], { allowFail: true });
+    const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", "--", relOut], { allowFail: true });
     if (!ignRes.ok) {
       process.stderr.write(
         `ERROR: --out-dir inside repository must be gitignored (got "${relOut}").\n`,
       );
       process.exit(2);
     }
-  }
-
-  const extraPolicyFiles = (opts["policy-files"] ?? [])
-    .flatMap((entry) => entry.split(","))
-    .map((s) => s.trim())
-    .filter(Boolean);
-  const policyFiles = Array.from(new Set([...DEFAULT_POLICY_FILES, ...extraPolicyFiles]));
-  for (const pf of policyFiles) {
-    if (pf.includes("..") || isAbsolute(pf)) {
-      process.stderr.write(`ERROR: Invalid policy file path "${pf}". Must be repo-relative.\n`);
-      process.exit(2);
+    const candidateOutputs = [
+      "intake-route.json",
+      "sanitized-diff.patch",
+      "sanitized-pr-meta.json",
+      ...policyFiles.map((pf) => posix.join("pinned-base-policy", pf)),
+    ];
+    for (const relName of candidateOutputs) {
+      const relTarget = posix.join(relOut, relName);
+      const trackedRes = runGit(repoDir, ["ls-files", "--error-unmatch", "--", relTarget], {
+        allowFail: true,
+      });
+      if (trackedRes.ok) {
+        process.stderr.write(
+          `ERROR: Refusing to overwrite git-tracked artifact path "${relTarget}" inside --out-dir.\n`,
+        );
+        process.exit(2);
+      }
     }
   }
-  const policyPathSet = new Set(policyFiles.map((pf) => pf.replace(/^\/+/, "").toLowerCase()));
 
   // Resolve base, head, merge-base, and HEAD^{tree}
   const baseRes = runGit(repoDir, ["rev-parse", "--verify", `${opts.base}^{commit}`], { allowFail: true });
@@ -1501,7 +2015,19 @@ function main() {
     }
   }
 
-  // Compute cumulative diff stats and patch (unquoted UTF-8 paths, ext-diff & textconv disabled, canonical a/ b/ prefixes)
+  // Compute cumulative diff raw modes, stats, and patch (ext-diff & textconv disabled, canonical a/ b/ prefixes)
+  const rawDiffModeOutput = runGit(repoDir, [
+    ...SAFE_GIT_DIFF_PREFIX_ARGS,
+    "diff",
+    "--no-ext-diff",
+    "--no-textconv",
+    "--no-color",
+    "--raw",
+    "-z",
+    "-M",
+    mergeBaseSha,
+    headSha,
+  ]).stdout;
   const nameStatusRaw = runGit(repoDir, [
     ...SAFE_GIT_DIFF_PREFIX_ARGS,
     "diff",
@@ -1510,6 +2036,7 @@ function main() {
     "--no-color",
     "--name-status",
     "-z",
+    "-M",
     mergeBaseSha,
     headSha,
   ]).stdout;
@@ -1521,6 +2048,7 @@ function main() {
     "--no-color",
     "--numstat",
     "-z",
+    "-M",
     mergeBaseSha,
     headSha,
   ]).stdout;
@@ -1530,6 +2058,7 @@ function main() {
     "--no-ext-diff",
     "--no-textconv",
     "--no-color",
+    "-M",
     "--src-prefix=a/",
     "--dst-prefix=b/",
     "--unified=3",
@@ -1537,9 +2066,42 @@ function main() {
     headSha,
   ]).stdout;
 
+  // Parse `git diff --raw -z -M` tree modes (detects 120000 symlinks, 160000 submodules, 100755 executable changes)
+  const rawModeByPath = new Map();
+  const rawTokens = rawDiffModeOutput.split("\0");
+  for (let i = 0; i < rawTokens.length; ) {
+    const metaRec = rawTokens[i];
+    if (!metaRec) break;
+    if (!metaRec.startsWith(":")) {
+      i += 1;
+      continue;
+    }
+    const metaParts = metaRec.slice(1).trim().split(/\s+/);
+    if (metaParts.length < 5) {
+      i += 1;
+      continue;
+    }
+    const [oldMode, newMode, oldOid, newOid, status] = metaParts;
+    if (status.startsWith("R") || status.startsWith("C")) {
+      const oldPath = toPosix(rawTokens[i + 1] ?? "");
+      const newPath = toPosix(rawTokens[i + 2] ?? "");
+      if (newPath) {
+        rawModeByPath.set(newPath, { oldMode, newMode, oldOid, newOid, status, oldPath });
+      }
+      i += 3;
+    } else {
+      const relPath = toPosix(rawTokens[i + 1] ?? "");
+      if (relPath) {
+        rawModeByPath.set(relPath, { oldMode, newMode, oldOid, newOid, status, oldPath: null });
+      }
+      i += 2;
+    }
+  }
+
   const statusByPath = new Map();
   const renamedFromByPath = new Map();
   const renamedOldPaths = new Set();
+  const knownPairs = [];
   const nsTokens = nameStatusRaw.split("\0");
   for (let i = 0; i < nsTokens.length; ) {
     const status = nsTokens[i];
@@ -1549,6 +2111,7 @@ function main() {
       const newPath = toPosix(nsTokens[i + 2] ?? "");
       if (newPath) {
         statusByPath.set(newPath, status);
+        knownPairs.push({ oldPath: oldPath || newPath, newPath });
         if (oldPath) {
           renamedFromByPath.set(newPath, oldPath);
           renamedOldPaths.add(oldPath);
@@ -1559,6 +2122,7 @@ function main() {
       const relPath = toPosix(nsTokens[i + 1] ?? "");
       if (relPath) {
         statusByPath.set(relPath, status);
+        knownPairs.push({ oldPath: relPath, newPath: relPath });
       }
       i += 2;
     }
@@ -1600,7 +2164,17 @@ function main() {
     return txt;
   }
 
-  const { sanitizedPatch, fileHunks } = parseAndSanitizeUnifiedDiff(rawPatch, alerts, getHeadFileText);
+  const { sanitizedPatch, fileHunks, unmappedHunkCount } = parseAndSanitizeUnifiedDiff(
+    rawPatch,
+    alerts,
+    getHeadFileText,
+    knownPairs,
+  );
+
+  const lowerChangedPathSet = new Set([
+    ...Array.from(statusByPath.keys()).map((p) => p.toLowerCase()),
+    ...Array.from(renamedOldPaths).map((p) => p.toLowerCase()),
+  ]);
 
   // Pin trusted base policy files strictly from --base ref (origin/<base>), never PR HEAD
   const pinnedPolicyFiles = [];
@@ -1609,7 +2183,7 @@ function main() {
   let releaseStatusPath = null;
   for (const relPolicy of policyFiles) {
     const showRes = runGit(repoDir, ["show", `${baseSha}:${relPolicy}`], { allowFail: true });
-    const modifiedInPr = statusByPath.has(relPolicy) || renamedOldPaths.has(relPolicy);
+    const modifiedInPr = lowerChangedPathSet.has(relPolicy.toLowerCase());
     if (showRes.ok) {
       const dest = join(outDir, "pinned-base-policy", relPolicy);
       writeAtomic(dest, showRes.stdout);
@@ -1648,9 +2222,28 @@ function main() {
     }
   }
 
-  // Audit privilege/policy paths and package lifecycle script additions
+  // Audit privilege/policy paths, symlinks/submodules, and JSON-parsed package.json lifecycle scripts
+  const packageManifestRiskPaths = new Set();
   for (const [relPath, status] of statusByPath.entries()) {
     const oldPath = renamedFromByPath.get(relPath);
+    const modeInfo = rawModeByPath.get(relPath);
+    if (modeInfo && (modeInfo.oldMode === "120000" || modeInfo.newMode === "120000")) {
+      alerts.push({
+        kind: "symlink_change",
+        path: relPath,
+        line: null,
+        detail: `PR (${status}) adds or modifies tracked symlink (${modeInfo.oldMode} -> ${modeInfo.newMode}); T3 escalation forced`,
+      });
+    }
+    if (modeInfo && (modeInfo.oldMode === "160000" || modeInfo.newMode === "160000")) {
+      alerts.push({
+        kind: "submodule_change",
+        path: relPath,
+        line: null,
+        detail: `PR (${status}) adds or modifies gitlink submodule (${modeInfo.oldMode} -> ${modeInfo.newMode}); T3 escalation forced`,
+      });
+    }
+
     if (isPrivilegePath(relPath, policyPathSet) || (oldPath && isPrivilegePath(oldPath, policyPathSet))) {
       alerts.push({
         kind: "not_applied_policy_edit",
@@ -1658,15 +2251,64 @@ function main() {
         line: null,
         detail: `PR (${status}) modifies policy, harness, hook, or CI file; base policy pinned to --base ref and T3 escalation forced`,
       });
-    } else if (relPath === "package.json" || relPath.endsWith("/package.json")) {
-      const hunks = fileHunks.get(relPath);
-      if (hunks && PKG_LIFECYCLE_RE.test(hunks.addedText.join("\n"))) {
+    } else if (PACKAGE_JSON_PATH_RE.test(relPath) || (oldPath && PACKAGE_JSON_PATH_RE.test(oldPath))) {
+      const headRaw = status === "D" ? null : getHeadFileText(relPath);
+      const baseShow = runGit(repoDir, ["show", `${mergeBaseSha}:${oldPath ?? relPath}`], { allowFail: true });
+      const baseRaw = baseShow.ok ? baseShow.stdout : null;
+      let headPkg = null;
+      let basePkg = null;
+      let parseFailed = false;
+      if (headRaw !== null) {
+        try {
+          headPkg = JSON.parse(headRaw);
+        } catch {
+          parseFailed = true;
+        }
+      }
+      if (baseRaw !== null) {
+        try {
+          basePkg = JSON.parse(baseRaw);
+        } catch {
+          basePkg = null;
+        }
+      }
+      if (parseFailed) {
         alerts.push({
           kind: "not_applied_policy_edit",
           path: relPath,
-          line: hunks.addedLineNums[0] ?? null,
-          detail: "PR adds or edits package lifecycle script hook; T3 security escalation forced",
+          line: null,
+          detail: "PR modifies package.json with unparseable JSON; fail-closed T3 security escalation forced",
         });
+      } else if (headPkg && typeof headPkg === "object") {
+        const headScripts =
+          headPkg.scripts && typeof headPkg.scripts === "object" && !Array.isArray(headPkg.scripts)
+            ? headPkg.scripts
+            : {};
+        const baseScripts =
+          basePkg?.scripts && typeof basePkg.scripts === "object" && !Array.isArray(basePkg.scripts)
+            ? basePkg.scripts
+            : {};
+        const changedLifecycleKeys = [];
+        for (const [k, v] of Object.entries(headScripts)) {
+          if (LIFECYCLE_SCRIPT_KEYS.has(k) && baseScripts[k] !== v) {
+            changedLifecycleKeys.push(k);
+          }
+        }
+        if (changedLifecycleKeys.length > 0) {
+          const hunks = fileHunks.get(relPath);
+          alerts.push({
+            kind: "not_applied_policy_edit",
+            path: relPath,
+            line: hunks?.addedLineNums?.[0] ?? null,
+            detail: `PR adds or edits package.json lifecycle script hook(s) (${changedLifecycleKeys.sort().join(", ")}); T3 security escalation forced`,
+          });
+        }
+        const execFieldChanged = PKG_EXEC_TOP_KEYS.some(
+          (k) => JSON.stringify(headPkg[k] ?? null) !== JSON.stringify(basePkg?.[k] ?? null),
+        );
+        if (execFieldChanged) {
+          packageManifestRiskPaths.add(relPath);
+        }
       }
     }
   }
@@ -1734,7 +2376,16 @@ function main() {
     let baseTextForMd = null;
     let headFences = new Set();
     let baseFences = new Set();
-    if (ext === ".md" || ext === ".mdx" || ext === ".markdown" || oldExt === ".mdx" || ext === ".rst" || ext === ".adoc") {
+    if (
+      ext === ".md" ||
+      ext === ".mdx" ||
+      ext === ".markdown" ||
+      oldExt === ".mdx" ||
+      ext === ".rst" ||
+      ext === ".adoc" ||
+      oldExt === ".rst" ||
+      oldExt === ".adoc"
+    ) {
       headTextForMd = getHeadFileText(relPath);
       const baseShow = runGit(
         repoDir,
@@ -1753,12 +2404,15 @@ function main() {
           anyFencedCodeChanged = true;
         }
       }
-      if (ext === ".rst" || ext === ".adoc") {
+      if (ext === ".rst" || ext === ".adoc" || oldExt === ".rst" || oldExt === ".adoc") {
         const hunkCombined = [...hunks.addedText, ...hunks.deletedText].join("\n");
         activeMarkupDirective =
           hasActiveMarkupDirective(ext, headTextForMd) ||
           hasActiveMarkupDirective(ext, baseTextForMd) ||
-          hasActiveMarkupDirective(ext, hunkCombined);
+          hasActiveMarkupDirective(ext, hunkCombined) ||
+          hasActiveMarkupDirective(oldExt, headTextForMd) ||
+          hasActiveMarkupDirective(oldExt, baseTextForMd) ||
+          hasActiveMarkupDirective(oldExt, hunkCombined);
       }
     }
 
@@ -1770,13 +2424,30 @@ function main() {
         hasExecutableMdxContent(hunkCombined);
     }
 
+    const modeInfo = rawModeByPath.get(relPath);
+    const isSymlinkMode = Boolean(modeInfo && (modeInfo.oldMode === "120000" || modeInfo.newMode === "120000"));
+    const isSubmoduleMode = Boolean(modeInfo && (modeInfo.oldMode === "160000" || modeInfo.newMode === "160000"));
+    const isExecutableMode = Boolean(modeInfo && modeInfo.newMode === "100755");
+    const executableModeChanged = Boolean(
+      modeInfo &&
+        modeInfo.oldMode !== modeInfo.newMode &&
+        (modeInfo.oldMode === "100755" || modeInfo.newMode === "100755"),
+    );
+
     const newIsProse =
+      !isSymlinkMode &&
+      !isSubmoduleMode &&
+      !isExecutableMode &&
+      !executableModeChanged &&
       ((isPureProseDocPath(relPath, policyPathSet) && !activeMarkupDirective) ||
         (ext === ".mdx" && !isPrivilegePath(relPath, policyPathSet) && !executableMdx));
     const oldIsProse =
       !oldPathForRisk ||
-      (isPureProseDocPath(oldPathForRisk, policyPathSet) && !activeMarkupDirective) ||
-      (oldExt === ".mdx" && !isPrivilegePath(oldPathForRisk, policyPathSet) && !executableMdx);
+      (!isSymlinkMode &&
+        !isSubmoduleMode &&
+        !executableModeChanged &&
+        ((isPureProseDocPath(oldPathForRisk, policyPathSet) && !activeMarkupDirective) ||
+          (oldExt === ".mdx" && !isPrivilegePath(oldPathForRisk, policyPathSet) && !executableMdx)));
     const docsFile = newIsProse && oldIsProse;
     if (!docsFile) allDocsOnly = false;
 
@@ -1787,6 +2458,26 @@ function main() {
         ? 20
         : 40;
 
+    if (isSymlinkMode) {
+      riskScore = Math.max(riskScore, 100);
+      riskReasons.push("symlink_change");
+      globalTierReasons.add("symlink_change");
+    }
+    if (isSubmoduleMode) {
+      riskScore = Math.max(riskScore, 100);
+      riskReasons.push("submodule_change");
+      globalTierReasons.add("submodule_change");
+    }
+    if (executableModeChanged) {
+      riskScore = Math.max(riskScore, 88);
+      riskReasons.push("executable_mode_change");
+      globalTierReasons.add("executable_mode_change");
+    }
+    if (packageManifestRiskPaths.has(relPath)) {
+      riskScore = Math.max(riskScore, 88);
+      riskReasons.push("ci_config_iac");
+      globalTierReasons.add("ci_config_iac");
+    }
     if (executableMdx) {
       riskReasons.push("executable_mdx");
     }
@@ -1867,7 +2558,12 @@ function main() {
   } else {
     tier = "T2";
   }
-  const fastExitEligible = tier === "T0" && effectiveDocsOnly && !anyFencedCodeChanged && alerts.length === 0;
+  const fastExitEligible =
+    tier === "T0" &&
+    effectiveDocsOnly &&
+    !anyFencedCodeChanged &&
+    alerts.length === 0 &&
+    unmappedHunkCount === 0;
 
   const exitCode = alerts.length > 0 ? 10 : 0;
 
@@ -1878,7 +2574,7 @@ function main() {
   let purgeApplied = false;
   let purgedEntries = [];
   if (purgeTarget !== null) {
-    purgedEntries = purgeDisposableClone(purgeTarget);
+    purgedEntries = purgeDisposableClone(purgeTarget, repoReal);
     purgeApplied = true;
   }
 

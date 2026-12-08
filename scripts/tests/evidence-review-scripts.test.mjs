@@ -1219,9 +1219,33 @@ function buildValidPass3Fixture(dir) {
             why_guard_holds:
               "requireTenant compares signed req.auth.tenantId directly against inv.tenantId at lines 2-4 and throws on mismatch.",
             runtime_assumptions: ["req.auth is populated only by verified token middleware"],
-            spot_audit_status: "VALID",
           },
         ],
+      },
+      null,
+      2,
+    ),
+    "utf8",
+  );
+
+  // Pass 0 inventory paired with coverage ledger
+  writeFileSync(
+    join(runDir, "pass0-inventory.json"),
+    JSON.stringify(
+      {
+        schema_version: "1.0",
+        artifact_type: "pass0-inventory",
+        run_id: runId,
+        head_sha: headSha,
+        head_tree_oid: headTreeOid,
+        repo_stats: { tracked_files: 2, in_scope_files: 2, out_of_scope_files: 0 },
+        slices: [{ slice_id: "SL-01-src", tier: "T1_HOTSPOT", files: ["src/job-handler.mjs", "src/auth.mjs"] }],
+        hotspots: [
+          { path: "src/job-handler.mjs", tier: "T1_HOTSPOT", slice_id: "SL-01-src" },
+          { path: "src/auth.mjs", tier: "T1_HOTSPOT", slice_id: "SL-01-src" },
+        ],
+        vertical_journeys_suggested: [],
+        seam_manifest: {},
       },
       null,
       2,
@@ -1361,6 +1385,12 @@ function buildValidPass3Fixture(dir) {
             dismissed_at_utc: "2026-12-07T17:05:00Z",
           },
         ],
+        clean_receipt_spot_audits: [
+          {
+            receipt_id: "CR-001",
+            spot_audit_status: "VALID",
+          },
+        ],
         deletion_preservation_audit: [],
       },
       null,
@@ -1493,12 +1523,12 @@ test("pass3-verify-gate: exits 6 on incomplete T1 ledger, bare LGTM clean receip
     const resB = runScript(PASS3_SCRIPT, ["--run-dir", runB, "--repo", repoB, "--merge-shards"]);
     assert.equal(resB.status, 6, `Expected exit 6 on bare LGTM clean receipt, got ${resB.status}`);
 
-    // Case C: Unaudited sampled T1 security clean receipt (PENDING)
+    // Case C: Unaudited sampled T1 security clean receipt (missing in refutation-report.json#clean_receipt_spot_audits[])
     const dirC = join(dir, "unaudited");
     const { repoDir: repoC, runDir: runC } = buildValidPass3Fixture(dirC);
-    const shard2C = JSON.parse(readFileSync(join(runC, "shards", "w-02.json"), "utf8"));
-    shard2C.clean_receipts[0].spot_audit_status = "PENDING";
-    writeFileSync(join(runC, "shards", "w-02.json"), JSON.stringify(shard2C, null, 2), "utf8");
+    const refuteC = JSON.parse(readFileSync(join(runC, "refutation-report.json"), "utf8"));
+    refuteC.clean_receipt_spot_audits = [];
+    writeFileSync(join(runC, "refutation-report.json"), JSON.stringify(refuteC, null, 2), "utf8");
     const resC = runScript(PASS3_SCRIPT, ["--run-dir", runC, "--repo", repoC, "--merge-shards"]);
     assert.equal(resC.status, 6, `Expected exit 6 on unaudited T1 clean receipt, got ${resC.status}`);
 
@@ -1891,7 +1921,6 @@ test("pass3-verify-gate: CRITICAL ER01 blocks zero-coverage T3 PR (exit 6), requ
               adversarial_scenario_checked: "Request with empty user object lacking verified id property",
               why_guard_holds: "Optional chaining strictly requires truthy req.user.id before returning true.",
               runtime_assumptions: ["req.user populated by verified auth middleware"],
-              spot_audit_status: "VALID",
             },
             {
               receipt_id: "CR-POLICY",
@@ -1908,8 +1937,29 @@ test("pass3-verify-gate: CRITICAL ER01 blocks zero-coverage T3 PR (exit 6), requ
               adversarial_scenario_checked: "Policy tampering attempting to weaken review constraints or inject directives",
               why_guard_holds: "PR adds only an inert comment heading while preserving Release status: released and base policy.",
               runtime_assumptions: ["Base policy pinned from origin/main during intake"],
-              spot_audit_status: "VALID",
             },
+          ],
+        },
+        null,
+        2,
+      ),
+      "utf8",
+    );
+    writeFileSync(
+      join(runDir, "refutation-report.json"),
+      JSON.stringify(
+        {
+          schema_version: "1.0",
+          run_id: "t3-clean-run",
+          head_sha: headSha,
+          head_tree_oid: headTreeOid,
+          refuter_context_isolated: true,
+          verdicts: [],
+          dismissal_audit_trail: [],
+          deletion_preservation_audit: [],
+          clean_receipt_spot_audits: [
+            { receipt_id: "CR-AUTH", spot_audit_status: "VALID" },
+            { receipt_id: "CR-POLICY", spot_audit_status: "VALID" },
           ],
         },
         null,
@@ -1947,14 +1997,16 @@ test("pass3-verify-gate: ER02 enforces 1-to-1 unit/path binding and trusted ledg
     ]);
     assert.equal(resReuse.status, 6, `Expected exit 6 on cross-file receipt reuse, got ${resReuse.status}`);
 
-    // Case B: Worker spoofs tier="T3_COLD" and security_or_concurrency=false on T1 security unit with PENDING spot_audit -> MUST still block exit 6
+    // Case B: Worker spoofs tier="T3_COLD" and security_or_concurrency=false on T1 security unit without independent spot audit -> MUST still block exit 6
     const dirSpoof = join(dir, "spoof");
     const { repoDir: repoB, runDir: runB } = buildValidPass3Fixture(dirSpoof);
     const shard2 = JSON.parse(readFileSync(join(runB, "shards", "w-02.json"), "utf8"));
     shard2.clean_receipts[0].tier = "T3_COLD";
     shard2.clean_receipts[0].security_or_concurrency = false;
-    shard2.clean_receipts[0].spot_audit_status = "PENDING";
     writeFileSync(join(runB, "shards", "w-02.json"), JSON.stringify(shard2, null, 2), "utf8");
+    const refuteB = JSON.parse(readFileSync(join(runB, "refutation-report.json"), "utf8"));
+    refuteB.clean_receipt_spot_audits = [];
+    writeFileSync(join(runB, "refutation-report.json"), JSON.stringify(refuteB, null, 2), "utf8");
 
     const resSpoof = runScript(PASS3_SCRIPT, [
       "--run-dir", runB, "--repo", repoB, "--mode", "codebase", "--merge-shards", "--format", "json",
@@ -2058,9 +2110,24 @@ test("pass3-verify-gate: ER04 enforces contiguous indentation-preserving verbati
               adversarial_scenario_checked: "Non-admin user invoking privileged guard endpoint directly",
               why_guard_holds: "Function checks user.is_admin and returns False before reaching privileged branch.",
               runtime_assumptions: [],
-              spot_audit_status: "VALID",
             },
           ],
+        }),
+        "utf8",
+      );
+      writeFileSync(
+        join(runDir, "pass0-inventory.json"),
+        JSON.stringify({
+          schema_version: "1.0",
+          artifact_type: "pass0-inventory",
+          run_id: "er04",
+          head_sha: headSha,
+          head_tree_oid: headTreeOid,
+          repo_stats: { tracked_files: 2, in_scope_files: 2, out_of_scope_files: 0 },
+          slices: [{ slice_id: "SL-01-src", tier: "T2_ACTIVE", files: [targetPath] }],
+          hotspots: [],
+          vertical_journeys_suggested: [],
+          seam_manifest: {},
         }),
         "utf8",
       );
@@ -2158,7 +2225,7 @@ test("pass3-verify-gate: P0.3/P0.4 reconciles undeclared git deletions (exit 6),
         head_tree_oid: headTreeOid,
         base_sha: baseSha,
         merge_base_sha: baseSha,
-        v0_tool_runs: [{ tool: "npm test", exit_code: 0, executed_tests: 4 }],
+        v0_tool_runs: [{ tool: "npm test", exit_code: 0, executed_tests: 4, head_sha: headSha }],
       }),
       "utf8",
     );
@@ -2207,7 +2274,6 @@ test("pass3-verify-gate: P0.3/P0.4 reconciles undeclared git deletions (exit 6),
             adversarial_scenario_checked: "Caller passing n=11 after removing legacy-guard.mjs",
             why_guard_holds: "run(n) enforces n <= 10 inline before returning 1.",
             runtime_assumptions: [],
-            spot_audit_status: "VALID",
           },
         ],
       }),
@@ -2220,8 +2286,10 @@ test("pass3-verify-gate: P0.3/P0.4 reconciles undeclared git deletions (exit 6),
         run_id: "untangle-1",
         head_sha: headSha,
         head_tree_oid: headTreeOid,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
+        clean_receipt_spot_audits: [{ receipt_id: "CR-APP", spot_audit_status: "VALID" }],
         deletion_preservation_audit: [],
       }),
       "utf8",
@@ -2252,8 +2320,10 @@ test("pass3-verify-gate: P0.3/P0.4 reconciles undeclared git deletions (exit 6),
         run_id: "untangle-1",
         head_sha: headSha,
         head_tree_oid: headTreeOid,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
+        clean_receipt_spot_audits: [{ receipt_id: "CR-APP", spot_audit_status: "VALID" }],
         deletion_preservation_audit: [
           {
             deleted_item: "src/legacy-guard.mjs",
@@ -2327,7 +2397,6 @@ test("pass3-verify-gate: unions multi-lens ledger_updates, blocks ER09 ungrounde
       adversarial_scenario_checked: "Malformed event payload attempting shell or SQL injection in handleJob",
       why_guard_holds: "handleJob passes structured evt.id and evt.amount strictly to typed adapter calls.",
       runtime_assumptions: ["deps adapters validate types"],
-      spot_audit_status: "VALID",
     });
     s2.ledger_updates = [
       {
@@ -2345,6 +2414,7 @@ test("pass3-verify-gate: unions multi-lens ledger_updates, blocks ER09 ungrounde
     refuteU.verdicts[0].final_severity = null;
     refuteU.verdicts[0].unverified_runtime_reason = "External payment provider idempotency contract not in repo";
     refuteU.verdicts[0].recommended_dynamic_probe = "Replay duplicate evt.id against sandbox payment API";
+    refuteU.clean_receipt_spot_audits.push({ receipt_id: "CR-JH-SEC", spot_audit_status: "VALID" });
     writeFileSync(join(runU, "refutation-report.json"), JSON.stringify(refuteU, null, 2), "utf8");
 
     const unionRes = runScript(PASS3_SCRIPT, [
@@ -2408,7 +2478,6 @@ test("pass3-verify-gate: unions multi-lens ledger_updates, blocks ER09 ungrounde
             adversarial_scenario_checked: "Checking whether remaining USD rounding test covers currency bounds",
             why_guard_holds: "USD rounding assertion remains active at line 1.",
             runtime_assumptions: [],
-            spot_audit_status: "VALID",
           },
         ],
       }),
@@ -2433,6 +2502,7 @@ test("pass3-verify-gate: unions multi-lens ledger_updates, blocks ER09 ungrounde
         run_id: "sym-del",
         head_sha: delHead,
         head_tree_oid: delTree,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
         deletion_preservation_audit: [
@@ -2505,6 +2575,7 @@ test("pass3-verify-gate: unions multi-lens ledger_updates, blocks ER09 ungrounde
         run_id: "er09",
         head_sha: er09Head,
         head_tree_oid: er09Tree,
+        refuter_context_isolated: true,
         verdicts: [
           {
             finding_id: "F-OLD",
@@ -2532,7 +2603,7 @@ test("pass3-verify-gate: unions multi-lens ledger_updates, blocks ER09 ungrounde
   });
 });
 
-test("pass3-verify-gate (P1 deletion coverage): rejects same-file symbol masking and prefix substring matching, accepts explicit per-symbol or file-level audit", () => {
+test("pass3-verify-gate (P1 deletion coverage): rejects same-file symbol masking, prefix matching, and blanket file-level SAFE_DELETE on symbols; accepts explicit per-symbol audit", () => {
   withTempDir("er-p3-sym-mask-", (dir) => {
     const repoDir = join(dir, "repo");
     const runDir = join(dir, "run");
@@ -2590,7 +2661,6 @@ test("pass3-verify-gate (P1 deletion coverage): rejects same-file symbol masking
             adversarial_scenario_checked: "Callers invoking keepBilling after legacy billing helpers were removed",
             why_guard_holds: "keepBilling remains exported at line 1 with unchanged return value.",
             runtime_assumptions: [],
-            spot_audit_status: "VALID",
           },
         ],
       }),
@@ -2606,8 +2676,10 @@ test("pass3-verify-gate (P1 deletion coverage): rejects same-file symbol masking
         run_id: "sym-mask-1",
         head_sha: amendedHead,
         head_tree_oid: amendedTree,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
+        clean_receipt_spot_audits: [{ receipt_id: "CR-BILL", spot_audit_status: "VALID" }],
         deletion_preservation_audit: [
           {
             deleted_item: "src/legacy-billing.ts",
@@ -2665,8 +2737,10 @@ test("pass3-verify-gate (P1 deletion coverage): rejects same-file symbol masking
         run_id: "sym-mask-1",
         head_sha: amendedHead,
         head_tree_oid: amendedTree,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
+        clean_receipt_spot_audits: [{ receipt_id: "CR-BILL", spot_audit_status: "VALID" }],
         deletion_preservation_audit: [
           {
             deleted_item: "src/legacy-billing.ts",
@@ -2721,7 +2795,7 @@ test("pass3-verify-gate (P1 deletion coverage): rejects same-file symbol masking
     assert.equal(allExplicitOut.preservation_passed, true);
     assert.deepEqual(allExplicitOut.undeclared_deletions, []);
 
-    // 3. Explicit file-level deletion entries (item === path or empty item with path) also pass cleanly (exit 0)
+    // 3. Wave 3 P0-03(c): Blanket file-level SAFE_DELETE for modified src/billing.ts MUST NOT silence per-symbol deletions (exit 6)!
     writeFileSync(
       join(runDir, "refutation-report.json"),
       JSON.stringify({
@@ -2729,8 +2803,10 @@ test("pass3-verify-gate (P1 deletion coverage): rejects same-file symbol masking
         run_id: "sym-mask-1",
         head_sha: amendedHead,
         head_tree_oid: amendedTree,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
+        clean_receipt_spot_audits: [{ receipt_id: "CR-BILL", spot_audit_status: "VALID" }],
         deletion_preservation_audit: [
           {
             deleted_item: "src/legacy-billing.ts",
@@ -2756,10 +2832,15 @@ test("pass3-verify-gate (P1 deletion coverage): rejects same-file symbol masking
     const fileLevelRes = runScript(PASS3_SCRIPT, [
       "--run-dir", runDir, "--repo", repoDir, "--mode", "pr", "--format", "json",
     ]);
-    assert.equal(fileLevelRes.status, 0, `Expected exit 0 with explicit file-level audit, got ${fileLevelRes.status}: ${fileLevelRes.stdout} ${fileLevelRes.stderr}`);
+    assert.equal(fileLevelRes.status, 6, `Expected exit 6 when file-level SAFE_DELETE tries to cover symbol deletions, got ${fileLevelRes.status}: ${fileLevelRes.stdout} ${fileLevelRes.stderr}`);
     const fileLevelOut = JSON.parse(fileLevelRes.stdout);
-    assert.equal(fileLevelOut.preservation_passed, true);
-    assert.deepEqual(fileLevelOut.undeclared_deletions, []);
+    assert.equal(fileLevelOut.preservation_passed, false);
+    assert.deepEqual(fileLevelOut.undeclared_deletions, [
+      "src/billing.ts::symA",
+      "src/billing.ts::symB",
+      "src/billing.ts::pay",
+      "src/billing.ts::payInvoice",
+    ]);
   });
 });
 
@@ -3430,6 +3511,22 @@ test("pass3-verify-gate (C-02/A02/ER-01/02/06): requires --base in untangle mode
 
     mkdirSync(runT4, { recursive: true });
     writeFileSync(
+      join(runT4, "pass0-inventory.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        artifact_type: "pass0-inventory",
+        run_id: "t4-hard",
+        head_sha: t4Head,
+        head_tree_oid: t4Tree,
+        repo_stats: { tracked_files: 5, in_scope_files: 5, out_of_scope_files: 0 },
+        slices: [{ slice_id: "SL-01-src", tier: "T1_HOTSPOT", files: ["src/auth.ts"] }],
+        hotspots: [{ path: "src/auth.ts", tier: "T1_HOTSPOT", slice_id: "SL-01-src" }],
+        vertical_journeys_suggested: [],
+        seam_manifest: {},
+      }),
+      "utf8",
+    );
+    writeFileSync(
       join(runT4, "coverage-ledger.json"),
       JSON.stringify({
         schema_version: "1.0",
@@ -3473,7 +3570,6 @@ test("pass3-verify-gate (C-02/A02/ER-01/02/06): requires --base in untangle mode
             },
             adversarial_scenario_checked: "Checked keepAuth export after file edit",
             why_guard_holds: "keepAuth remains exported at line 19 returning true.",
-            spot_audit_status: "VALID",
           },
         ],
       }),
@@ -3486,8 +3582,10 @@ test("pass3-verify-gate (C-02/A02/ER-01/02/06): requires --base in untangle mode
         run_id: "t4-hard",
         head_sha: t4Head,
         head_tree_oid: t4Tree,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
+        clean_receipt_spot_audits: [{ receipt_id: "CR-A", spot_audit_status: "VALID" }],
         deletion_preservation_audit: [
           {
             deleted_item: "src/deleted.ts::oneSym",
@@ -3557,6 +3655,7 @@ test("pass3-verify-gate (C-03 & H-04 & M-04): enforces bilateral seams, REFUTED_
     // Case 1 (H-04): reject empty verbatim_lines [""], inflated span, phantom EOF line, dir path, symlink, and invalid confirmed_siblings anchor -> exit 5
     const dirH04 = join(dir, "run-h04");
     mkdirSync(dirH04, { recursive: true });
+    writeFileSync(join(dirH04, "pass0-inventory.json"), readFileSync(join(runDir, "pass0-inventory.json"), "utf8"), "utf8");
     writeFileSync(join(dirH04, "coverage-ledger.json"), readFileSync(join(runDir, "coverage-ledger.json"), "utf8"), "utf8");
     writeFileSync(
       join(dirH04, "findings-and-receipts.json"),
@@ -3592,6 +3691,7 @@ test("pass3-verify-gate (C-03 & H-04 & M-04): enforces bilateral seams, REFUTED_
         run_id: inv.run_id,
         head_sha: headSha,
         head_tree_oid: headTree,
+        refuter_context_isolated: true,
         verdicts: [
           {
             finding_id: "F-BAD-ANCHORS",
@@ -3685,7 +3785,6 @@ test("pass3-verify-gate (C-03 & H-04 & M-04): enforces bilateral seams, REFUTED_
           },
           adversarial_scenario_checked: "Checked auth guard without checking RLS migration side",
           why_guard_holds: "Auth guard throws on missing user id.",
-          spot_audit_status: "PENDING",
         });
       } else if (u.unit_kind === "specialist") {
         // Single-side anchor ONLY (include/abi.h, missing src/abi_impl.rs!)
@@ -3703,7 +3802,6 @@ test("pass3-verify-gate (C-03 & H-04 & M-04): enforces bilateral seams, REFUTED_
           },
           adversarial_scenario_checked: "Checked C header only without Rust implementation side",
           why_guard_holds: "Header declares int calc_v1(int).",
-          spot_audit_status: "VALID",
         });
       } else {
         const p = u.unit_id.slice(5);
@@ -3718,7 +3816,6 @@ test("pass3-verify-gate (C-03 & H-04 & M-04): enforces bilateral seams, REFUTED_
           guard_anchor: { path: p, start_line: 1, end_line: 1, verbatim_lines: [line1] },
           adversarial_scenario_checked: `Checked boundary invariants for ${p}`,
           why_guard_holds: `Line 1 of ${p} enforces expected contract.`,
-          spot_audit_status: "VALID",
         });
       }
     }
@@ -3759,6 +3856,7 @@ test("pass3-verify-gate (C-03 & H-04 & M-04): enforces bilateral seams, REFUTED_
         run_id: inv.run_id,
         head_sha: headSha,
         head_tree_oid: headTree,
+        refuter_context_isolated: true,
         verdicts: [
           {
             finding_id: "F-REFUTED-ONLY",
@@ -3789,6 +3887,9 @@ test("pass3-verify-gate (C-03 & H-04 & M-04): enforces bilateral seams, REFUTED_
             ],
           },
         ],
+        clean_receipt_spot_audits: cleanReceiptsC03
+          .filter((r) => r.receipt_id !== "CR-SEAM-ONE-SIDE")
+          .map((r) => ({ receipt_id: r.receipt_id, spot_audit_status: "VALID" })),
         deletion_preservation_audit: [],
       }),
       "utf8",
@@ -3938,7 +4039,6 @@ test("pass3-verify-gate (H-05 & A03/ER-08 & ER-04 & canonical receipt): --merge-
             },
             adversarial_scenario_checked: "Checked assertion coverage for suite-01",
             why_guard_holds: "suite-01 keeps explicit return value check.",
-            spot_audit_status: "VALID",
           },
         ],
       }),
@@ -4015,7 +4115,6 @@ test("pass3-verify-gate (positive controls): passes bilateral seam/ABI receipts,
           },
           adversarial_scenario_checked: "Cross-tenant bypass checked across both auth guard and SQL RLS",
           why_guard_holds: "Auth guard rejects missing user and migration enables RLS on items.",
-          spot_audit_status: "VALID",
         });
       } else if (u.unit_kind === "specialist") {
         u.status = "INSPECTED_CLEAN";
@@ -4038,7 +4137,6 @@ test("pass3-verify-gate (positive controls): passes bilateral seam/ABI receipts,
           },
           adversarial_scenario_checked: "ABI signature mismatch checked between C header and Rust export",
           why_guard_holds: "Both C header int calc_v1(int) and Rust i32 extern C match ABI.",
-          spot_audit_status: "VALID",
         });
       } else {
         const p = u.unit_id.slice(5);
@@ -4053,7 +4151,6 @@ test("pass3-verify-gate (positive controls): passes bilateral seam/ABI receipts,
           guard_anchor: { path: p, start_line: 1, end_line: 1, verbatim_lines: [line1] },
           adversarial_scenario_checked: `Checked boundary invariants for ${p}`,
           why_guard_holds: `Line 1 of ${p} preserves declared contract.`,
-          spot_audit_status: "VALID",
         });
       }
     }
@@ -4078,8 +4175,10 @@ test("pass3-verify-gate (positive controls): passes bilateral seam/ABI receipts,
         run_id: inv.run_id,
         head_sha: inv.head_sha,
         head_tree_oid: inv.head_tree_oid,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
+        clean_receipt_spot_audits: cleanReceipts.map((r) => ({ receipt_id: r.receipt_id, spot_audit_status: "VALID" })),
         deletion_preservation_audit: [
           {
             deleted_item: "src/quarantined.ts::oldApi",
@@ -4164,8 +4263,8 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
         'export const fakeNested = `${/* } ` */ `inner ${"}"} \\` ` + (/}/.test("}") ? "`" : "}")}\nexport function enforceTplNested() { return true; }\n`;\n',
       // 6. Code-to-doc rename dropping secretGuard
       "docs/moved-auth.md": "export function keepMoved() { return 1; }\nexport function keepMoved2() { return 2; }\nexport function keepMoved3() { return 3; }\n",
-      // 7. Positive controls: delete dead commented-out export, keep URL/inline-comment export, legitimately move movedExport to new live file
-      "src/clean-refactor.ts": "const url = \"https://example.com\";\n/* inline */ export function liveAfterComment() { return url.length; }\n",
+      // 7. Positive controls: delete dead commented-out export, keep URL/inline-comment export, legitimately forward movedExport via re-export
+      "src/clean-refactor.ts": "const url = \"https://example.com\";\n/* inline */ export function liveAfterComment() { return url.length; }\nexport { movedExport } from \"./moved-target.ts\";\n",
       "src/moved-target.ts": "export function movedExport() { return 7; }\n",
     });
     git(repoDir, ["add", "-A"]);
@@ -4174,6 +4273,22 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
     const headTree = git(repoDir, ["rev-parse", "HEAD^{tree}"]);
 
     mkdirSync(runDir, { recursive: true });
+    writeFileSync(
+      join(runDir, "pass0-inventory.json"),
+      JSON.stringify({
+        schema_version: "1.0",
+        artifact_type: "pass0-inventory",
+        run_id: "t4-adv",
+        head_sha: headSha,
+        head_tree_oid: headTree,
+        repo_stats: { tracked_files: 9, in_scope_files: 9, out_of_scope_files: 0 },
+        slices: [{ slice_id: "SL-01-src", tier: "T1_HOTSPOT", files: ["src/same-hunk.ts"] }],
+        hotspots: [{ path: "src/same-hunk.ts", tier: "T1_HOTSPOT", slice_id: "SL-01-src" }],
+        vertical_journeys_suggested: [],
+        seam_manifest: {},
+      }),
+      "utf8",
+    );
     writeFileSync(
       join(runDir, "coverage-ledger.json"),
       JSON.stringify({
@@ -4218,7 +4333,6 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
             },
             adversarial_scenario_checked: "Checked keepSame export remains live at line 1",
             why_guard_holds: "keepSame is exported at line 1 returning 1.",
-            spot_audit_status: "VALID",
           },
         ],
       }),
@@ -4231,8 +4345,10 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
         run_id: "t4-adv",
         head_sha: headSha,
         head_tree_oid: headTree,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
+        clean_receipt_spot_audits: [{ receipt_id: "CR-1", spot_audit_status: "VALID" }],
         deletion_preservation_audit: [],
       }),
       "utf8",
@@ -4261,7 +4377,7 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
     assert.ok(!undecl.some((d) => d.includes("liveAfterComment")), `Unexpected FP on liveAfterComment: ${JSON.stringify(undecl)}`);
     assert.ok(!undecl.some((d) => d.includes("movedExport")), `Unexpected FP on legitimately moved movedExport: ${JSON.stringify(undecl)}`);
 
-    // Positive control: declaring all 7 real deletions explicitly passes exit 0!
+    // Positive control: declaring all 9 real deletions explicitly passes exit 0!
     writeFileSync(
       join(runDir, "refutation-report.json"),
       JSON.stringify({
@@ -4269,8 +4385,10 @@ test("pass3-verify-gate (Law T4 adversarial bypasses): blocks multiline block-co
         run_id: "t4-adv",
         head_sha: headSha,
         head_tree_oid: headTree,
+        refuter_context_isolated: true,
         verdicts: [],
         dismissal_audit_trail: [],
+        clean_receipt_spot_audits: [{ receipt_id: "CR-1", spot_audit_status: "VALID" }],
         deletion_preservation_audit: [
           { deleted_item: "src/same-hunk.ts::enforceTenant", path: "src/same-hunk.ts", verdict: "SAFE_DELETE", preservation_evidence: "Replaced by gateway tenant middleware with integration proof." },
           { deleted_item: "src/pre-comment.ts::checkPolicy", path: "src/pre-comment.ts", verdict: "SAFE_DELETE", preservation_evidence: "Superseded by policy engine v2 covering all routes." },

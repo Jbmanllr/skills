@@ -23,6 +23,7 @@ coverage-ledger.json.
 Options:
   --repo <dir>                   Git repository root (default: cwd)
   --base <ref>                   Optional base git ref (e.g. origin/main)
+  --intake <file>                Optional intake-route.json (auto-loaded from --out-dir if present)
   --head-sha <ref>               Optional pinned commit ref/SHA (default: HEAD)
   --out-dir <dir>                Required output directory for artifacts
   --release-status <status>      Override release status: pre-release | released
@@ -45,7 +46,29 @@ Exit codes:
   4  Dirty working tree when --require-clean is set
 `;
 
-const GIT_ENV_LEAKS = ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR"];
+const GIT_ENV_EXACT_LEAKS = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_COMMON_DIR",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_NO_REPLACE_OBJECTS",
+  "GIT_CONFIG",
+  "GIT_CONFIG_PARAMETERS",
+  "GIT_CONFIG_COUNT",
+  "GIT_CONFIG_GLOBAL",
+  "GIT_CONFIG_SYSTEM",
+  "GIT_CONFIG_NOSYSTEM",
+  "GIT_EXTERNAL_DIFF",
+  "GIT_DIFF_OPTS",
+  "GIT_PAGER",
+  "GIT_SSH",
+  "GIT_SSH_COMMAND",
+  "GIT_ASKPASS",
+  "GIT_EXEC_PATH",
+  "GIT_TEMPLATE_DIR",
+]);
 
 const SAFE_GIT_DIFF_ARGS = [
   "-c",
@@ -103,8 +126,19 @@ const BINARY_EXTS = new Set([
 const TRUST_BOUNDARY_RE =
   /(?:^|\/)(?:auth|authz|authn|rbac|acl|tenant|rls|middleware|routes?|controllers?|handlers?|api|billing|invoice|payment|charge|ledger|migrations?|crypto|secrets?|webhooks?|outbox|queue|workers?|jobs?|serializers?|contracts?|schemas?|\.github\/workflows)(?:\/|\.|$)/i;
 
-const ABI_FFI_PATH_RE =
-  /(?:\.(?:h|hpp|hh|hxx|c|cc|cpp|cxx|def)$|(?:^|\/)(?:abi|ffi|bindgen|native|include)(?:\/|\.|$))/i;
+const ABI_FFI_NATIVE_EXTS = new Set([
+  ".h",
+  ".hpp",
+  ".hh",
+  ".hxx",
+  ".c",
+  ".cc",
+  ".cpp",
+  ".cxx",
+  ".def",
+]);
+
+const ABI_FFI_PATH_HINT_RE = /(?:^|\/)(?:abi|ffi|bindgen|native|include)(?:\/|\.|$)/i;
 
 const ABI_FFI_SOURCE_EXTS = new Set([
   ".rs",
@@ -117,6 +151,7 @@ const ABI_FFI_SOURCE_EXTS = new Set([
   ".hpp",
   ".hh",
   ".hxx",
+  ".def",
   ".py",
   ".zig",
   ".swift",
@@ -128,7 +163,7 @@ const ABI_FFI_SOURCE_EXTS = new Set([
 ]);
 
 const ABI_FFI_CONTENT_RE =
-  /\bextern\s+"C"|#\[\s*(?:no_mangle|repr\s*\(\s*C\s*\))\s*\]|__declspec\s*\(\s*dllexport\s*\)|__attribute__\s*\(\s*\(\s*visibility\b|\bcgo\b/;
+  /\bextern\s+"(?:C|C-unwind|system|system-unwind|stdcall|cdecl|fastcall|win64|sysv64)"|#\[\s*(?:unsafe\s*\(\s*)?(?:no_mangle|export_name\b|link_section\b)|#\[\s*repr\s*\(\s*C\b|__declspec\s*\(\s*dllexport\s*\)|__attribute__\s*\(\s*\(\s*visibility\b|\bimport\s+"C"|\bimport\s*\([^)]*"C"|^\/\/\s*#cgo\b|\bcgo\b|\b(?:import\s+(?:ctypes|cffi)|from\s+(?:ctypes|cffi)\b|ctypes\.|cffi\.)/m;
 
 const ENTRYPOINT_RE =
   /(?:^|\/)(?:routes?|controllers?|handlers?|pages|app|cli|server|main|index)\b/i;
@@ -140,17 +175,24 @@ const CAT_FILE_BATCH_MAX_ITEMS = 500;
 
 function cleanEnv() {
   const env = { ...process.env };
-  for (const key of GIT_ENV_LEAKS) {
-    delete env[key];
+  for (const key of Object.keys(env)) {
+    if (
+      GIT_ENV_EXACT_LEAKS.has(key) ||
+      key.startsWith("GIT_CONFIG_KEY_") ||
+      key.startsWith("GIT_CONFIG_VALUE_")
+    ) {
+      delete env[key];
+    }
   }
   return env;
 }
 
 function runGit(repoDir, args, { allowFail = false } = {}) {
+  const fullArgs = ["-c", "core.fsmonitor=false", ...args];
   try {
     return {
       ok: true,
-      stdout: execFileSync("git", args, {
+      stdout: execFileSync("git", fullArgs, {
         cwd: repoDir,
         env: cleanEnv(),
         encoding: "utf8",
@@ -172,7 +214,7 @@ function runGit(repoDir, args, { allowFail = false } = {}) {
 }
 
 function runGitBuffer(repoDir, args, { input = undefined } = {}) {
-  return execFileSync("git", args, {
+  return execFileSync("git", ["-c", "core.fsmonitor=false", ...args], {
     cwd: repoDir,
     env: cleanEnv(),
     input,
@@ -273,7 +315,7 @@ function assertConfinedOutDir(repoDir, outDir, outputFilenames) {
     process.stderr.write("ERROR: --out-dir must not be the repository root itself.\n");
     process.exit(2);
   }
-  const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", relOut], { allowFail: true });
+  const ignRes = runGit(repoDir, ["check-ignore", "-q", "--no-index", "--", relOut], { allowFail: true });
   if (!ignRes.ok) {
     process.stderr.write(
       `ERROR: --out-dir inside repository must be gitignored (got "${relOut}").\n`,
@@ -337,6 +379,42 @@ function globToRegex(glob) {
   return new RegExp(`^${escaped}$`);
 }
 
+function stripInlineCodeSpansContainingReleaseStatus(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let tickLen = 1;
+      while (i + tickLen < text.length && text[i + tickLen] === "`") tickLen += 1;
+      const delim = "`".repeat(tickLen);
+      let closeIdx = text.indexOf(delim, i + tickLen);
+      while (
+        closeIdx !== -1 &&
+        ((closeIdx > 0 && text[closeIdx - 1] === "`") || text[closeIdx + tickLen] === "`")
+      ) {
+        closeIdx = text.indexOf(delim, closeIdx + 1);
+      }
+      if (closeIdx !== -1 && !text.slice(i + tickLen, closeIdx).includes("\n\n")) {
+        const inner = text.slice(i + tickLen, closeIdx);
+        const span = text.slice(i, closeIdx + tickLen);
+        if (/release\s+status\s*[:—-]/i.test(inner)) {
+          out += span.replace(/[^\n]/g, " ");
+        } else {
+          out += span;
+        }
+        i = closeIdx + tickLen;
+        continue;
+      }
+      out += delim;
+      i += tickLen;
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+
 function detectReleaseStatus(repoDir, refForPolicy) {
   const res = runGit(repoDir, ["show", `${refForPolicy}:AGENTS.md`], { allowFail: true });
   if (!res.ok) {
@@ -372,8 +450,9 @@ function detectReleaseStatus(repoDir, refForPolicy) {
     hm = headingRe.exec(text);
   }
 
-  // 2. Inline declaration outside fenced code blocks ("Release status: pre-release" / "Release status — released")
-  for (const m of text.matchAll(
+  // 2. Inline declaration outside fenced code blocks & inline backtick examples
+  const inlineScanText = stripInlineCodeSpansContainingReleaseStatus(text);
+  for (const m of inlineScanText.matchAll(
     /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/gi,
   )) {
     declaredValues.add(m[1].toLowerCase());
@@ -875,8 +954,9 @@ function parseGitHistory(repoDir, headSha, sinceEpoch, ignoredShas, inScopeSet) 
       "--no-color",
       "--no-renames",
       `--since=@${sinceEpoch}`,
-      "--pretty=format:COMMIT\t%H\t%ae",
+      "--pretty=tformat:COMMIT\t%H\t%ae",
       "--numstat",
+      "-z",
       headSha,
     ],
     { allowFail: true },
@@ -885,8 +965,16 @@ function parseGitHistory(repoDir, headSha, sinceEpoch, ignoredShas, inScopeSet) 
   const fileChurn = new Map();
   const pairCounts = new Map();
   let windowCommitCount = 0;
-  if (!logRes.ok || !logRes.stdout) {
-    return { fileChurn, pairCounts, windowCommitCount };
+  if (!logRes.ok) {
+    return {
+      fileChurn,
+      pairCounts,
+      windowCommitCount,
+      historyReadError: logRes.stderr.trim() || "git log --numstat failed",
+    };
+  }
+  if (!logRes.stdout) {
+    return { fileChurn, pairCounts, windowCommitCount, historyReadError: null };
   }
 
   let currentSha = null;
@@ -909,25 +997,14 @@ function parseGitHistory(repoDir, headSha, sinceEpoch, ignoredShas, inScopeSet) 
     }
   }
 
-  for (const line of logRes.stdout.split("\n")) {
-    if (line.startsWith("COMMIT\t")) {
-      flushCommit();
-      const parts = line.split("\t");
-      currentSha = (parts[1] ?? "").toLowerCase();
-      currentAuthor = (parts[2] ?? "").toLowerCase();
-      skipCommit =
-        ignoredShas.has(currentSha) ||
-        Array.from(ignoredShas).some((prefix) => currentSha.startsWith(prefix));
-      commitFiles = [];
-      continue;
-    }
-    if (skipCommit || !line.trim()) continue;
-    const parts = line.split("\t");
-    if (parts.length < 3) continue;
+  function recordNumstat(rec) {
+    if (skipCommit || !rec) return;
+    const parts = rec.split("\t");
+    if (parts.length < 3) return;
     const added = parts[0] === "-" ? 0 : Number.parseInt(parts[0], 10) || 0;
     const deleted = parts[1] === "-" ? 0 : Number.parseInt(parts[1], 10) || 0;
-    const filePath = parts.slice(2).join("\t");
-    if (!inScopeSet.has(filePath)) continue;
+    const filePath = toPosix(parts.slice(2).join("\t"));
+    if (!inScopeSet.has(filePath)) return;
 
     commitFiles.push(filePath);
     let entry = fileChurn.get(filePath);
@@ -940,9 +1017,34 @@ function parseGitHistory(repoDir, headSha, sinceEpoch, ignoredShas, inScopeSet) 
     entry.deleted += deleted;
     entry.authors.set(currentAuthor, (entry.authors.get(currentAuthor) ?? 0) + 1);
   }
+
+  // With `git log --pretty=tformat:COMMIT\t%H\t%ae --numstat -z`:
+  // NUL separates each commit+numstat entry; a commit header is followed by `\n` before its first numstat entry.
+  for (const rawTok of logRes.stdout.split("\0")) {
+    const tok = rawTok.replace(/^\n+/, "");
+    if (!tok) continue;
+    if (tok.startsWith("COMMIT\t")) {
+      const nlIdx = tok.indexOf("\n");
+      const headerLine = nlIdx === -1 ? tok : tok.slice(0, nlIdx);
+      const tail = nlIdx === -1 ? "" : tok.slice(nlIdx + 1).replace(/^\n+/, "");
+      flushCommit();
+      const parts = headerLine.split("\t");
+      currentSha = (parts[1] ?? "").toLowerCase();
+      currentAuthor = (parts[2] ?? "").toLowerCase();
+      skipCommit =
+        ignoredShas.has(currentSha) ||
+        Array.from(ignoredShas).some((prefix) => currentSha.startsWith(prefix));
+      commitFiles = [];
+      if (tail) {
+        recordNumstat(tail);
+      }
+      continue;
+    }
+    recordNumstat(tok);
+  }
   flushCommit();
 
-  return { fileChurn, pairCounts, windowCommitCount };
+  return { fileChurn, pairCounts, windowCommitCount, historyReadError: null };
 }
 
 function computePinnedDiffStats(repoDir, mergeBaseSha, headSha) {
@@ -1010,46 +1112,69 @@ function slugify(text) {
 }
 
 function packBilateralSeams(prefix, sideAAll, sideBAll, maxSliceTokens) {
-  const sideBFiltered = sideBAll.filter((b) => !sideAAll.some((a) => a.path === b.path));
-  if (sideAAll.length === 0 || sideBFiltered.length === 0) return [];
+  // C05 / H-06: Partition overlapping files cleanly without starving either side!
+  const setA = new Set(sideAAll.map((f) => f.path));
+  const setB = new Set(sideBAll.map((f) => f.path));
+  const onlyA = sideAAll.filter((f) => !setB.has(f.path));
+  const onlyB = sideBAll.filter((f) => !setA.has(f.path));
+  const both = sideAAll.filter((f) => setB.has(f.path));
+
+  let effA;
+  let effB;
+  if (onlyA.length > 0 && onlyB.length > 0) {
+    effA = onlyA;
+    effB = [...onlyB, ...both];
+  } else if (onlyA.length > 0 && both.length > 0) {
+    effA = onlyA;
+    effB = both;
+  } else if (onlyB.length > 0 && both.length > 0) {
+    effA = both;
+    effB = onlyB;
+  } else if (both.length >= 2) {
+    const mid = Math.ceil(both.length / 2);
+    effA = both.slice(0, mid);
+    effB = both.slice(mid);
+  } else {
+    return [];
+  }
 
   const seams = [];
   let idxA = 0;
   let idxB = 0;
   let partNum = 0;
 
-  while (idxA < sideAAll.length || idxB < sideBFiltered.length) {
+  while (idxA < effA.length || idxB < effB.length) {
     partNum += 1;
     const chunkA = [];
     const chunkB = [];
     let tokens = 0;
 
     // Seed with at least 1 file from each side (wrapping if one side is shorter)
-    const firstA = sideAAll[idxA < sideAAll.length ? idxA : sideAAll.length - 1];
-    const firstB = sideBFiltered[idxB < sideBFiltered.length ? idxB : sideBFiltered.length - 1];
+    const firstA = effA[idxA < effA.length ? idxA : effA.length - 1];
+    const firstB = effB[idxB < effB.length ? idxB : effB.length - 1];
     chunkA.push(firstA);
     chunkB.push(firstB);
     tokens = firstA.estTokens + firstB.estTokens;
-    if (idxA < sideAAll.length) idxA += 1;
-    if (idxB < sideBFiltered.length) idxB += 1;
+    if (idxA < effA.length) idxA += 1;
+    if (idxB < effB.length) idxB += 1;
 
     const oversized = tokens > maxSliceTokens;
     if (!oversized) {
       while (chunkA.length < 6 || chunkB.length < 6) {
         let added = false;
-        if (idxA < sideAAll.length && chunkA.length < 6 && tokens + sideAAll[idxA].estTokens <= maxSliceTokens) {
-          chunkA.push(sideAAll[idxA]);
-          tokens += sideAAll[idxA].estTokens;
+        if (idxA < effA.length && chunkA.length < 6 && tokens + effA[idxA].estTokens <= maxSliceTokens) {
+          chunkA.push(effA[idxA]);
+          tokens += effA[idxA].estTokens;
           idxA += 1;
           added = true;
         }
         if (
-          idxB < sideBFiltered.length &&
+          idxB < effB.length &&
           chunkB.length < 6 &&
-          tokens + sideBFiltered[idxB].estTokens <= maxSliceTokens
+          tokens + effB[idxB].estTokens <= maxSliceTokens
         ) {
-          chunkB.push(sideBFiltered[idxB]);
-          tokens += sideBFiltered[idxB].estTokens;
+          chunkB.push(effB[idxB]);
+          tokens += effB[idxB].estTokens;
           idxB += 1;
           added = true;
         }
@@ -1065,7 +1190,7 @@ function packBilateralSeams(prefix, sideAAll, sideBAll, maxSliceTokens) {
       oversized_subslice_required: oversized,
     });
 
-    if (idxA >= sideAAll.length && idxB >= sideBFiltered.length) break;
+    if (idxA >= effA.length && idxB >= effB.length) break;
     if (partNum >= 20) break;
   }
 
@@ -1088,8 +1213,12 @@ function buildSeamManifest(fileInfos, s7Pairs, maxSliceTokens) {
   const apiFiles = fileInfos.filter((f) => /(?:^|\/)(?:api|routes?|contracts?|schemas?|serializers?)\//i.test(f.path));
   manifest.S1_client_api = packBilateralSeams("SEAM-S1", clientFiles, apiFiles, maxSliceTokens);
 
-  const authFiles = fileInfos.filter((f) => /(?:auth|rbac|acl|tenant|permission|middleware)/i.test(f.path));
   const rlsFiles = fileInfos.filter((f) => /(?:rls|policy|migrations?|\.sql$)/i.test(f.path));
+  const authFiles = fileInfos.filter(
+    (f) =>
+      /(?:auth|rbac|acl|tenant|permission|middleware)/i.test(f.path) &&
+      !/(?:\.sql$|(?:^|\/)migrations?\/)/i.test(f.path),
+  );
   if (authFiles.length > 0) {
     const sideB = rlsFiles.length > 0 ? rlsFiles : fileInfos.filter((f) => /(?:service|handler|route)/i.test(f.path));
     manifest.S2_auth_tenant_rls = packBilateralSeams("SEAM-S2", authFiles, sideB, maxSliceTokens);
@@ -1170,6 +1299,7 @@ function main() {
       options: {
         repo: { type: "string" },
         base: { type: "string" },
+        intake: { type: "string" },
         "head-sha": { type: "string" },
         head: { type: "string" },
         "out-dir": { type: "string" },
@@ -1280,6 +1410,37 @@ function main() {
   }
   const headTreeOid = treeRes.stdout.trim();
 
+  // Propagate intake-route.json policy_source & baseline provenance BEFORE policy resolution (ER-01 / C05)
+  const intakePath = opts.intake ? resolve(opts.intake) : join(outDir, "intake-route.json");
+  let intakeDoc = null;
+  if (opts.intake && !existsSync(intakePath)) {
+    process.stderr.write(`ERROR: --intake file does not exist: ${intakePath}\n`);
+    process.exit(2);
+  }
+  if (existsSync(intakePath)) {
+    try {
+      const parsedIntake = JSON.parse(readFileSync(intakePath, "utf8"));
+      if (
+        parsedIntake &&
+        typeof parsedIntake === "object" &&
+        parsedIntake.head_sha === headSha &&
+        (!parsedIntake.head_tree_oid || parsedIntake.head_tree_oid === headTreeOid)
+      ) {
+        intakeDoc = parsedIntake;
+      } else if (opts.intake) {
+        process.stderr.write(
+          `ERROR: --intake head_sha/tree (${parsedIntake?.head_sha ?? "missing"}) does not match pinned HEAD (${headSha}).\n`,
+        );
+        process.exit(2);
+      }
+    } catch (err) {
+      if (opts.intake) {
+        process.stderr.write(`ERROR: Malformed JSON in --intake (${intakePath}): ${err.message}\n`);
+        process.exit(2);
+      }
+    }
+  }
+
   let baseRef = opts.base ?? null;
   let baseSha = null;
   let mergeBaseSha = null;
@@ -1299,41 +1460,86 @@ function main() {
       process.exit(2);
     }
     mergeBaseSha = mbRes.stdout.trim();
+    if (intakeDoc && intakeDoc.base_sha && intakeDoc.base_sha !== baseSha) {
+      process.stderr.write(
+        `ERROR: --base "${baseRef}" (${baseSha}) conflicts with intake-route.json base_sha (${intakeDoc.base_sha}).\n`,
+      );
+      process.exit(2);
+    }
+    if (intakeDoc && intakeDoc.merge_base_sha && intakeDoc.merge_base_sha !== mergeBaseSha) {
+      process.stderr.write(
+        `ERROR: merge-base (${mergeBaseSha}) conflicts with intake-route.json merge_base_sha (${intakeDoc.merge_base_sha}).\n`,
+      );
+      process.exit(2);
+    }
     diffStats = computePinnedDiffStats(repoDir, mergeBaseSha, headSha);
+  } else if (intakeDoc && typeof intakeDoc.base_sha === "string" && intakeDoc.base_sha.trim()) {
+    baseRef = typeof intakeDoc.base_ref === "string" && intakeDoc.base_ref.trim() ? intakeDoc.base_ref : intakeDoc.base_sha;
+    baseSha = intakeDoc.base_sha.trim();
+    mergeBaseSha =
+      typeof intakeDoc.merge_base_sha === "string" && intakeDoc.merge_base_sha.trim()
+        ? intakeDoc.merge_base_sha.trim()
+        : null;
+    if (!mergeBaseSha) {
+      const mbRes = runGit(repoDir, ["merge-base", baseSha, headSha], { allowFail: true });
+      if (mbRes.ok && mbRes.stdout.trim()) mergeBaseSha = mbRes.stdout.trim();
+    }
+    if (mergeBaseSha) {
+      diffStats = computePinnedDiffStats(repoDir, mergeBaseSha, headSha);
+    }
   }
 
   let releaseStatus;
   let policySource;
-  const policyRefSha = baseSha ?? headSha;
-  const detected = detectReleaseStatus(repoDir, policyRefSha);
-  if (opts["release-status"]) {
-    releaseStatus = opts["release-status"];
-    policySource = {
-      basis: "cli_override",
-      ref: baseRef ?? requestedHeadRef,
-      sha: policyRefSha,
-      merge_base_sha: mergeBaseSha,
-      path: detected.found ? "AGENTS.md" : null,
-      declared_status: detected.declared ? detected.status : null,
-      override_differs_from_declared: detected.declared && detected.status !== releaseStatus,
-      defaulted_released: false,
-    };
-  } else {
-    if (detected.contradictory) {
+  if (
+    intakeDoc &&
+    (intakeDoc.release_status === "pre-release" || intakeDoc.release_status === "released") &&
+    intakeDoc.policy_source &&
+    typeof intakeDoc.policy_source === "object"
+  ) {
+    if (opts["release-status"] && opts["release-status"] !== intakeDoc.release_status) {
       process.stderr.write(
-        `ERROR: Contradictory release_status declarations in AGENTS.md at ${policyRefSha}.\n`,
+        `ERROR: --release-status "${opts["release-status"]}" conflicts with base-pinned intake-route.json release_status "${intakeDoc.release_status}".\n`,
       );
       process.exit(2);
     }
-    releaseStatus = detected.status;
+    releaseStatus = intakeDoc.release_status;
     policySource = {
-      basis: baseSha ? "base_ref" : "head_standalone",
-      ref: baseRef ?? requestedHeadRef,
-      sha: policyRefSha,
-      merge_base_sha: mergeBaseSha,
-      path: detected.found ? "AGENTS.md" : null,
-      defaulted_released: !detected.declared,
+      ...intakeDoc.policy_source,
+      propagated_from_intake: true,
     };
+  } else {
+    const policyRefSha = baseSha ?? headSha;
+    const detected = detectReleaseStatus(repoDir, policyRefSha);
+    if (opts["release-status"]) {
+      releaseStatus = opts["release-status"];
+      policySource = {
+        basis: "cli_override",
+        ref: baseRef ?? requestedHeadRef,
+        sha: policyRefSha,
+        merge_base_sha: mergeBaseSha,
+        path: detected.found ? "AGENTS.md" : null,
+        declared_status: detected.declared ? detected.status : null,
+        override_differs_from_declared: detected.declared && detected.status !== releaseStatus,
+        defaulted_released: false,
+      };
+    } else {
+      if (detected.contradictory) {
+        process.stderr.write(
+          `ERROR: Contradictory release_status declarations in AGENTS.md at ${policyRefSha}.\n`,
+        );
+        process.exit(2);
+      }
+      releaseStatus = detected.status;
+      policySource = {
+        basis: baseSha ? "base_ref" : "head_standalone",
+        ref: baseRef ?? requestedHeadRef,
+        sha: policyRefSha,
+        merge_base_sha: mergeBaseSha,
+        path: detected.found ? "AGENTS.md" : null,
+        defaulted_released: !detected.declared,
+      };
+    }
   }
 
   const repoCommitCountRaw = runGit(repoDir, ["rev-list", "--count", headSha]).stdout.trim();
@@ -1408,8 +1614,9 @@ function main() {
     const trustBoundary = TRUST_BOUNDARY_RE.test(entry.path);
     const entryExt = extname(entry.path).toLowerCase();
     const isAbiFfi =
-      ABI_FFI_PATH_RE.test(entry.path) ||
-      (ABI_FFI_SOURCE_EXTS.has(entryExt) && ABI_FFI_CONTENT_RE.test(text));
+      ABI_FFI_NATIVE_EXTS.has(entryExt) ||
+      (ABI_FFI_SOURCE_EXTS.has(entryExt) &&
+        (ABI_FFI_PATH_HINT_RE.test(entry.path) || ABI_FFI_CONTENT_RE.test(text)));
     inScopeFiles.push({
       path: entry.path,
       text,
@@ -1445,7 +1652,7 @@ function main() {
 
   // History churn + invisible co-change mining bounded to pinned headSha
   const ignoredShas = parseIgnoreRevs(repoDir, headSha, opts["ignore-revs"]);
-  const { fileChurn, pairCounts, windowCommitCount } = parseGitHistory(
+  const { fileChurn, pairCounts, windowCommitCount, historyReadError } = parseGitHistory(
     repoDir,
     headSha,
     sinceEpoch,
@@ -1688,23 +1895,16 @@ function main() {
 
   const seamManifest = buildSeamManifest(scoredFiles, s7Pairs, maxSliceTokens);
 
-  // Merge untrusted_diff_alerts from intake-route.json if present for same head_sha
-  let untrustedDiffAlerts = [];
-  const existingIntakePath = join(outDir, "intake-route.json");
-  if (existsSync(existingIntakePath)) {
-    try {
-      const intake = JSON.parse(readFileSync(existingIntakePath, "utf8"));
-      if (intake?.head_sha === headSha && Array.isArray(intake.untrusted_diff_alerts)) {
-        untrustedDiffAlerts = intake.untrusted_diff_alerts;
-      }
-    } catch {
-      // Ignore unrelated/corrupt intake file
-    }
-  }
+  // Merge untrusted_diff_alerts from intakeDoc if present for same head_sha
+  const untrustedDiffAlerts =
+    intakeDoc && Array.isArray(intakeDoc.untrusted_diff_alerts) ? intakeDoc.untrusted_diff_alerts : [];
 
   const now = new Date();
   const stamp = now.toISOString().replace(/[-:T]/g, "").slice(0, 14);
-  const runId = `${stamp}-${headSha.slice(0, 8)}`;
+  const runId =
+    typeof intakeDoc?.run_id === "string" && intakeDoc.run_id.trim() !== ""
+      ? intakeDoc.run_id.trim()
+      : `${stamp}-${headSha.slice(0, 8)}`;
 
   const inventory = {
     schema_version: "1.0",
@@ -1728,6 +1928,7 @@ function main() {
       commit_count_analyzed: commitCount,
       total_repo_commits: repoCommitCount,
       cold_start_mode: coldStartMode,
+      ...(historyReadError ? { history_read_error: historyReadError } : {}),
       scale_profile: scaleProfile,
       t1_selection_ratio: t1SelectionRatio,
       import_graph_coverage: hasExternalImportGraph ? "external_graph" : "builtin_js_ts_py_rs",

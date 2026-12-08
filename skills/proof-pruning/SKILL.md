@@ -63,7 +63,7 @@ Prune redundant, tautological, or coupled tests and leaked prod seams without lo
 - **Preservation Review (`Law T4`):** `evidence-review`'s `references/pass3-refutation-and-preservation.md` if installed; *fallback:* clean-reset read-only audit (Invariant 5).
 - **Stronger oracles:** `spec-tdd`'s `references/pack-a-oracles-and-doubles.md` and its `scripts/weak-assert-scan.mjs` if installed; *fallback:* derive expected values from specs.
 - **Test-floor, coverage & lock ratchets:** `harness-gating`'s `references/flakiness-and-ratchets.md`, its `scripts/floor-guard.mjs` (`Quality-change(<ids>):`), and its `scripts/harness-gate.mjs` (`--freshbrew` / `--max-drop-pp 2.5`, `--lock-tests-from <sha> --lock-test-paths <csv>`) if installed; *fallback:* log removals; never loosen floors unilaterally.
-- **Stack `V0` static & `V1` runtime/mutation packs (`<= 1` stack pack per slice):** From `stack-typescript`, `stack-python`, `stack-go`, `stack-rust`, or `stack-c-cpp` if installed, load that pack's `references/v0-toolchain.md` (`V0` deterministic dead-export/static checks) or its `references/testing-and-perf.md` (`V1` env-/runtime-sensitive mutation/test harnesses). *Fallback (UI, Swift, edge/mobile/CLI):* inspect manifests, runner configs, and repo packs.
+- **Stack `V0` & `V1`/mutation packs (`<= 1` pack/slice, if installed):** Load `stack-web-ui`'s `references/testing-and-perf.md` (UI mutation/dead-export seam), or from `stack-typescript`, `stack-python`, `stack-go`, `stack-rust`, `stack-c-cpp` load that pack's `references/v0-toolchain.md` (`V0` dead-export/static) or its `references/testing-and-perf.md` (`V1` mutation/test). *Fallback (Swift, edge/mobile/CLI):* inspect manifests, configs, and repo packs.
 
 ## Done When
 

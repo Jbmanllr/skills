@@ -11,19 +11,19 @@ Every failing observation tests a bundle: `(H ∧ A ∧ M) => P`, where `H` is t
    - Verify **monotonicity** first (clean good base, failing bad head, non-flaky predicate) and pass **`--first-parent`** on merge-heavy histories so non-green intermediate topic commits do not poison the search.
    - Return exit **`125`** to skip unbuildable or untriable commits — and explicitly **map exit `126` (not executable) and `127` (command not found) -> `125`** (otherwise `git bisect run` treats `126`/`127` as normal `bad` commits and pinpoints the wrong commit).
    - Guard unexpected **`exit > 127`** codes (which abort `git bisect run` immediately); reserve **`exit 255`** intentionally only for fatal harness/environment faults that must halt bisection.
-3. **List at least two rival hypotheses (`H1`, `H2`, ...):** Competing-hypothesis framing prevents confirmation bias and leaf-patching (patching symptoms at one call site while the shared root cause remains broken).
+3. **List at least two rival hypotheses (`Hyp-1`, `Hyp-2`, ...):** Competing-hypothesis framing prevents confirmation bias and leaf-patching (patching symptoms at one call site while the shared root cause remains broken).
 
 ## 2. Hypothesis -> Falsifier Loop
 
-For each active hypothesis `H_i`, state **before running any experiment**:
+For each active hypothesis `Hyp-i`, state **before running any experiment**:
 
-- **Prediction (`P`):** What specific, observable measurement MUST appear if `H_i` is true.
-- **Falsifier (`not P`):** What observation immediately refutes `H_i` and eliminates it from contention.
-- **Cheapest discriminating probe:** Choose the smallest read-only inspection, targeted log/assertion, or isolated replay that separates `H1` from `H2` in one step.
+- **Prediction (`P`):** What specific, observable measurement MUST appear if `Hyp-i` is true.
+- **Falsifier (`not P`):** What observation immediately refutes `Hyp-i` and eliminates it from contention.
+- **Cheapest discriminating probe:** Choose the smallest read-only inspection, targeted log/assertion, or isolated replay that separates `Hyp-1` from `Hyp-2` in one step.
 
-- **Positive control on the measurement path (`M`) before eliminating `H_i`:** Per Duhem–Quine (`(H ∧ A ∧ M) => P`), a silent or miswired probe (`M` broken) produces a false `not P` and eliminates the true root cause. Before pruning `H_i` on a negative observation, verify the measurement path with a **positive control** (confirming the logger, breakpoint, assertion, or metric actually fires on a known-triggered case or deliberate perturbation).
+- **Positive control on the measurement path (`M`) before eliminating `Hyp-i`:** Per Duhem–Quine (`(H ∧ A ∧ M) => P`), a silent or miswired probe (`M` broken) produces a false `not P` and eliminates the true root cause. Before pruning `Hyp-i` on a negative observation, verify the measurement path with a **positive control** (confirming the logger, breakpoint, assertion, or metric actually fires on a known-triggered case or deliberate perturbation).
 
-Stop guessing when a verified probe refutes `H_i`: record the refuting evidence, prune `H_i`, and refine the remaining hypotheses. Keep temporary diagnostic probes cleanly tagged (or outside committed files) and remove them before finalizing the fix.
+Stop guessing when a verified probe refutes `Hyp-i`: record the refuting evidence, prune `Hyp-i`, and refine the remaining hypotheses. Keep temporary diagnostic probes cleanly tagged (or outside committed files) and remove them before finalizing the fix.
 
 ## 3. Delta Debugging (`ddmin` / `HDD*`) to Minimal Reproducer
 

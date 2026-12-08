@@ -15,33 +15,39 @@ cargo test --workspace --locked --doc
 - **DOCTEST BLIND SPOT (Library Targets Only):** `cargo-nextest` does **NOT** execute Rust doctests. Pair it with `cargo test --doc` for packages with eligible library targets (do not fail binary-only crates or docs-only diffs for zero doctests).
 - **`compile_fail` & `trybuild` Isolation:** Plain `` ```compile_fail `` passes on any syntax error; error-code pinning in doctests is nightly-only, so on stable Rust use **`trybuild`** committed `.stderr` snapshots isolated in `[test-groups.compile-fail] max-threads = 1` (paired with a profile override) to avoid Cargo lock contention.
 - **Cost-Tier Groups & Process-Local Thread Reservations:** Partition heavy integration tests into `.config/nextest.toml` groups with profile overrides. Note `threads-required = "num-test-threads"` reserves slots strictly within that single `nextest` invocation, not across concurrent processes.
-- **Stage 1 Post-Fix Resume (`-R latest` User-Config Rule & Exit `5` vs. `96`):**
+- **Stage 1 Post-Fix Resume (JUnit `-E` Default, `-R latest` User-Config Rule & Exit `5` / `95` / `96`):**
+  - **Stage 1 default (matching `harness-gating`):** Default Stage 1 failed-first resume to exact JUnit-extracted filters (`cargo nextest run -E 'binary_id(=<bin>) & test(=<name>)' --fail-fast`), reserving `-R latest` for opt-in/Stage 2 because `-R latest` also reruns cancelled, unrun, and newly added tests!
   - **CRITICAL USER-CONFIG RULE:** `[experimental] record = true` (enabling the feature) and `[record] enabled = true` (enabling recording) belong **strictly in user config (`~/.config/nextest/config.toml` or CI `--user-config-file <path>`) — NEVER in repository `.config/nextest.toml`, which immediately aborts `cargo nextest` with exit code `96` (`unknown experimental features defined: record`)!** Never pass untrusted PR portable recordings to `-R` without isolation (`GHSA-vc25-qg58-w57c`).
-  - **Exit `5` vs. `96` semantics (`0.9.152`):** Exit code **`5`** (`RERUN_TESTS_OUTSTANDING`) means selected rerun tests passed **while previously failing/unrun tests remain outstanding** — never treat exit `5` as "no rerun record"; continue running remaining outstanding tests for that run ID. Inspect exit `96` diagnostics carefully to separate **config setup errors** from a **missing/unresolvable run ID**; only on a confirmed missing prior run (or mismatched build scope) fall back to trusted JUnit-extracted exact filters (`cargo nextest run -E 'binary_id(=...) & test(=...)' --fail-fast`) followed by the full affected suite.
+  - **Exit `5` vs. `95` vs. `96` semantics (`0.9.152`):** Exit **`5`** (`RERUN_TESTS_OUTSTANDING`) means selected rerun tests passed while previously failing/unrun tests remain outstanding (continue running remaining tests); exit **`95`** (`EXPERIMENTAL_FEATURE_NOT_ENABLED`) means `-R` ran without user-config `[experimental] record = true`; inspect exit **`96`** (`SETUP_ERROR`) to separate config errors from a missing/unresolvable run ID before falling back to JUnit `-E` filters and the full affected suite.
   - Delegate adaptive execution policy to `harness-gating`'s `references/adaptive-execution-and-resume.md` if installed; otherwise rerun failed test IDs from the trusted prior JUnit XML before completing the full affected suite.
 - **Verify Targeted Tests Actually Executed (Not Ignored or Unrelated):** `--no-tests=fail` catches 0-matched filters, NOT `#[ignore]`d target tests or unrelated crate passes. Inspect structured output (JUnit/nextest events) confirming `>= 1` **affected named test** executed non-skipped (`harness-gating`'s `scripts/harness-gate.mjs` if installed; else verify directly).
 - **Disk Floor, Shared Test Binaries & Assertions:** Share cached external binaries in `TMPDIR`, prune stale targets, and enforce a free-disk floor (`ENOSPC` during linking surfaces as `ld` `SIGBUS`). Compile hot test deps with `[profile.test.package.<dep>] opt-level = 3` where measured beneficial; consolidate `tests/*.rs` into `tests/integration/main.rs`. Ban bare `#[should_panic]` without `expected = "..."`. Use `insta` (`cargo insta test --check`), `expect-test`, `assert_cmd`/`snapbox`/`trycmd`, `#[sqlx::test]`, and `cargo-llvm-cov`. Annotate subprocess helpers explicitly (`#[ignore = "run as a child by <parent_test>"]`) and audit `#[ignore]`/`#[cfg_attr(miri, ignore)]` additions AND swaps via `harness-gating`'s `scripts/floor-guard.mjs` if installed (else diff manually).
 
 ## 2. Property-Based Testing & Unified Fuzzing (`proptest`, `bolero`, `cargo-fuzz`)
 
-- **`proptest` (`v1.12+`, `MIT OR Apache-2.0`; dev-dep MSRV `1.88`):** Prefer `proptest` over `quickcheck` for `Strategy` composition, integrated/rose-tree shrinking (note shrinking degrades across monadic `prop_flat_map`), and `proptest-state-machine`. Check dev-dep MSRV on `1.85--1.87` lanes. Commit `proptest-regressions/*.txt` to git so discovered failures replay deterministically as `V0` regressions; prefer constructive strategies over heavy `.prop_filter()`.
+- **`proptest` (`v1.12+`, `MIT OR Apache-2.0`; dev-dep MSRV `1.88`):** Prefer `proptest` over `quickcheck` for `Strategy` composition, integrated/rose-tree shrinking (note shrinking degrades across monadic `prop_flat_map`), and `proptest-state-machine`. Check dev-dep MSRV on `1.85--1.87` lanes. Commit `proptest-regressions/*.txt` to git so discovered failures replay deterministically — noting normal `proptest` invocations still generate 256 random cases beyond persisted regressions (pin seed/case count or run materialized unit regressions for strictly deterministic `V0` lanes); prefer constructive strategies over heavy `.prop_filter()`.
 - **`bolero` (`v0.13.7+`, `MIT`) -- Deterministic Replay vs. Randomized Exploration:** Write one `bolero::check!().with_type::<Input>().for_each(|input| ...)` harness across:
   1. **Deterministic `V0` PR replay (`BOLERO_RANDOM_ITERATIONS=0` REQUIRED):** In Bolero `0.13.7`, fixing `BOLERO_RANDOM_SEED` with a positive iteration count (or committing corpus files alone) STILL appends fresh OS-seeded random cases on every run! For deterministic `V0` replay, set **`BOLERO_RANDOM_ITERATIONS=0`**, supply at least one pinned seed or checked-in corpus case, and verify a known case executed (pin generator and control app nondeterminism too). Keep positive random iterations in a separate `V1`/scheduled exploration run and capture failing seeds.
   2. Coverage-guided fuzzing (`libFuzzer` / `AFL++`) in scheduled CI, and
   3. Bounded formal verification via `bolero-kani` on critical parsers, codecs, or state machines.
-- **`cargo-fuzz` (`v0.13+`, Nightly `-Z sanitizer=address`):** Run with bounded `-max_total_time` in scheduled CI; minimize crashes (`cargo fuzz tmin`) and commit as permanent unit tests.
+- **`cargo-fuzz` (`v0.13+`, Nightly `-Z sanitizer=address`):** Run `cargo fuzz run <target> -- -max_total_time=<secs>` (note the `--` separator before libFuzzer args!) in scheduled CI; minimize crashes (`cargo fuzz tmin`) and commit as permanent unit tests.
 
 ## 3. Diff-Scoped Mutation Testing (`cargo-mutants` `v27.1+`, `MIT`)
 
 ```bash
-# Write patch to a disposable temp file outside the repo root (never pollute repo root with pr.diff!):
-diff_file=$(mktemp "${TMPDIR:-/tmp}/pr-mutants.XXXXXX.diff")
-trap 'rm -f -- "$diff_file"' EXIT
-base_sha=$(git merge-base "origin/${BASE_BRANCH:-main}" HEAD)
+set -euo pipefail
+# Write patch & mutants.out strictly outside the repo root (trailing XXXXXX for BSD/macOS mktemp compatibility!):
+base_tmp=$(cd "${TMPDIR:-/tmp}" && pwd -P)
+diff_file=$(mktemp "${base_tmp}/pr-mutants.XXXXXX")
+out_dir=$(mktemp -d "${base_tmp}/pr-mutants-out.XXXXXX")
+trap 'rm -rf -- "$diff_file" "$out_dir"' EXIT
+: "${BASE_BRANCH:?Set BASE_BRANCH to the verified target branch}"
+base_sha=$(git merge-base "origin/${BASE_BRANCH}" HEAD)
+# Use `git diff "${base_sha}..HEAD"` for committed PRs or `git diff "${base_sha}"` for local uncommitted edits:
 git diff "${base_sha}..HEAD" > "$diff_file"
-cargo mutants --in-diff "$diff_file" --test-tool=nextest
+cargo mutants --in-diff "$diff_file" -o "$out_dir" --test-tool=nextest
 ```
-- Scopes AST-level Rust mutations strictly to lines changed since the PR's merge-base (never hardcode `origin/main` on release branches; supports `--shard k/n`). Separate `unviable` (normal) from `caught`, `missed`, and `timeout` (`5x` baseline, `20 s` floor).
+- **Fail-closed baseline & empty-diff check:** `set -euo pipefail` prevents a failed `git merge-base` from feeding `..HEAD` (empty diff) into `cargo-mutants` (which exits `0` on zero eligible mutants!). Confirm eligible mutant count (`> 0` on mutable Rust edits; mark docs-only diffs `inapplicable`, missing baseline `unavailable`). Never hardcode `origin/main` on release branches; note `--shard k/n` is **0-indexed** (`0 <= k < n`). Separate `unviable` (normal) from `caught`, `missed`, and `timeout` (`5x` baseline, `20 s` floor).
 - `--exclude` filters which files are *mutated*, NOT copied into mutant build dirs — configure gitignore copy policy for large ignorable fixtures.
 - **Test pruning rule:** Compare kills over the **same eligible mutant set** before and after deletion (classifying equivalent mutants) via `proof-pruning`'s `references/diff-mutation-audit.md` if installed; otherwise record the before/after killed-mutant diff directly.
 

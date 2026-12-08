@@ -20,7 +20,7 @@ node <skill-dir>/scripts/gate-probe.mjs --repo <target-repo> --probe --workers-f
 
 ### Portable Host & Container Probes
 
-- **macOS (`darwin`):** Read `sysctl -n hw.ncpu`, `sysctl -n hw.memsize`, `sysctl -n kern.memorystatus_vm_pressure_level` (`1` normal, `2` warn, `4` critical), and `LC_ALL=C vm_stat` reclaimable headroom `(free + speculative + purgeable + File-backed) * page_size` plus `Swapouts` delta (never raw `swap used`, which lingers long after pressure clears). When `--sample-sec 1`, wrap `vm_stat` around one shared `1 s` `iostat -n0 -c 2 -w 1` window and read the line-2 idle column (`idle% * C_eff / 100`).
+- **macOS (`darwin`):** Read `sysctl -n hw.ncpu`, `sysctl -n hw.memsize`, `sysctl -n kern.memorystatus_vm_pressure_level` (`1` normal, `2` warn, `4` critical), and `LC_ALL=C vm_stat` reclaimable headroom `(free + purgeable + File-backed) * page_size` (do **not** add `speculative` on top of `File-backed`, since XNU `File-backed` already includes speculative pages; or use queue-based `(free + inactive + purgeable) * page_size`) plus `Swapouts` delta (never raw `swap used`, which lingers long after pressure clears). When `--sample-sec 1`, wrap `vm_stat` around one shared `1 s` `iostat -n0 -c 2 -w 1` window and read the line-2 idle column (`idle% * C_eff / 100`).
 - **Linux (`linux`):** Walk `/proc/self/cgroup` (`0::`) through every ancestor directory under `/sys/fs/cgroup` and feature-detect cgroup v2 via `cgroup.controllers` (falling back to `/proc/meminfo` and `nproc` when absent). Compute:
   - `C_eff = min(nproc, count(cpuset.cpus.effective), ancestor_min(floor(cpu.max quota/period)))`
   - `M_eff = min(MemTotal, ancestor_min(memory.max, memory.high))`

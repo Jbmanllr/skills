@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { spawnSync } from "node:child_process";
-import { existsSync, readdirSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -30,6 +30,9 @@ if (files.length === 0) {
   process.stderr.write("ERROR: No test files discovered.\n");
   process.exit(1);
 }
+
+// Schedule largest test files first (LPT) so multi-minute git-repo suites start at t=0 on multi-core CI runners.
+files.sort((a, b) => statSync(b).size - statSync(a).size || a.localeCompare(b));
 
 const extraArgs = process.argv.slice(2);
 const res = spawnSync(process.execPath, ["--test", ...extraArgs, ...files], {

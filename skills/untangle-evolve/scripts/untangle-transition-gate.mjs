@@ -1,6 +1,6 @@
 #!/usr/bin/env node
 import { execFileSync } from "node:child_process";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, posix, relative, resolve } from "node:path";
 import { parseArgs } from "node:util";
 
@@ -18,14 +18,15 @@ Options:
   --repo <dir>                     Git repository root (default: cwd)
   --candidate-sha <sha>            Expected candidate commit SHA to merge (default: live HEAD)
   --allow-historical-sha           Explicitly permit auditing a historical commit != live HEAD
-  --pass3-receipt <path>           Optional pass3-verify-gate.mjs JSON output to verify & import
+  --pass3-receipt <path>           Pass 3 pass3-verify-gate.mjs JSON receipt (required on edit batches unless supplied inline)
   --check-legacy-pattern <pat>     Retired symbol substring or /regex/flags (repeatable;
                                    allowed flags: d, g, i, m, s, u, y; v flag, inline
                                    modifiers (?i:...), and ReDoS patterns are rejected)
   --include-docs                   Include historical changelogs/release-notes/ADRs in legacy scan
   --fail-on-truncated              Fail (exit 14) if regex scanning truncates lines > 16,384 chars
-  --quarantine-allowlist <json>    JSON array of quarantined repo-relative paths
-                                   (or { "paths": [...] }) excluded from legacy scan
+  --quarantine-allowlist <json>    JSON array of quarantined repo-relative paths,
+                                   "path::symbol" strings, or { path, symbol } objects
+                                   (or { "paths": [...] } / { "entries": [...] })
   --now-utc <iso>                  Override current UTC/offset ISO-8601 clock for age check
                                    (YYYY-MM-DDTHH:MM:SS[.fffffffff](Z|±HH:MM), seconds 00..59)
   --format <json|text>             Output format on stdout for gate reports (default: json);
@@ -67,6 +68,8 @@ const VALID_STAGES = new Set([
   "expand",
   "backfill",
   "switch",
+  "relax_legacy_constraints",
+  "stop_legacy_writes",
   "contract",
 ]);
 const VALID_MODES = new Set(["edit", "diagnostic_noop"]);
@@ -238,7 +241,7 @@ function stripSqlCommentsAndLiterals(sql) {
       out += " ";
       continue;
     }
-    if ((ch === "E" || ch === "e") && next === "'") {
+    if ((ch === "E" || ch === "e") && next === "'" && (i === 0 || !/[A-Za-z0-9_$]/.test(sql[i - 1]))) {
       i += 2;
       while (i < sql.length) {
         if (sql[i] === "\\") {
@@ -256,6 +259,27 @@ function stripSqlCommentsAndLiterals(sql) {
         i += 1;
       }
       out += " '' ";
+      continue;
+    }
+    if (ch === '"' || ch === "`") {
+      const quote = ch;
+      i += 1;
+      let ident = "";
+      while (i < sql.length) {
+        if (sql[i] === quote && sql[i + 1] === quote) {
+          ident += "_";
+          i += 2;
+          continue;
+        }
+        if (sql[i] === quote) {
+          i += 1;
+          break;
+        }
+        const ic = sql[i];
+        ident += /[;(),'\r\n]/.test(ic) ? "_" : ic;
+        i += 1;
+      }
+      out += `${quote}${ident}${quote}`;
       continue;
     }
     if (ch === "'") {
@@ -298,6 +322,179 @@ function readCommittedText(repoDir, sha, relPath) {
   if (!sha) return null;
   const res = runGit(repoDir, ["show", `${sha}:${relPath}`], { allowFail: true });
   return res.ok ? res.stdout : null;
+}
+
+function computeMarkdownFenceLineSet(text) {
+  const fencedLines = new Set();
+  if (!text) return fencedLines;
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  let openChar = null;
+  let openLen = 0;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const lineNo = i + 1;
+    const raw = lines[i];
+    const openMatch = /^[ ]{0,3}(`{3,}|~{3,})/.exec(raw);
+    if (openChar === null) {
+      if (openMatch) {
+        const marker = openMatch[1];
+        const ch = marker[0];
+        const rest = raw.slice(openMatch[0].length);
+        if (ch === "`" && rest.includes("`")) continue;
+        openChar = ch;
+        openLen = marker.length;
+        fencedLines.add(lineNo);
+      }
+    } else {
+      fencedLines.add(lineNo);
+      const closeRe = new RegExp(`^[ ]{0,3}${openChar}{${openLen},}[ \\t]*$`);
+      if (closeRe.test(raw)) {
+        openChar = null;
+        openLen = 0;
+      }
+    }
+  }
+  return fencedLines;
+}
+
+function stripInlineCodeSpansContainingReleaseStatus(text) {
+  let out = "";
+  let i = 0;
+  while (i < text.length) {
+    if (text[i] === "`") {
+      let tickLen = 1;
+      while (i + tickLen < text.length && text[i + tickLen] === "`") tickLen += 1;
+      const delim = "`".repeat(tickLen);
+      let closeIdx = text.indexOf(delim, i + tickLen);
+      while (
+        closeIdx !== -1 &&
+        ((closeIdx > 0 && text[closeIdx - 1] === "`") || text[closeIdx + tickLen] === "`")
+      ) {
+        closeIdx = text.indexOf(delim, closeIdx + 1);
+      }
+      if (closeIdx !== -1 && !text.slice(i + tickLen, closeIdx).includes("\n\n")) {
+        const inner = text.slice(i + tickLen, closeIdx);
+        const span = text.slice(i, closeIdx + tickLen);
+        if (/release\s+status\s*[:—-]/i.test(inner)) {
+          out += span.replace(/[^\n]/g, " ");
+        } else {
+          out += span;
+        }
+        i = closeIdx + tickLen;
+        continue;
+      }
+      out += delim;
+      i += tickLen;
+      continue;
+    }
+    out += text[i];
+    i += 1;
+  }
+  return out;
+}
+
+function detectReleaseStatusFromRef(repoDir, refForPolicy) {
+  if (!isNonEmptyString(refForPolicy)) {
+    return { status: "released", found: false, declared: false, contradictory: false };
+  }
+  const res = runGit(repoDir, ["show", `${refForPolicy}:AGENTS.md`], { allowFail: true });
+  if (!res.ok) {
+    return { status: "released", found: false, declared: false, contradictory: false };
+  }
+  const normalized = res.stdout.replace(/\r\n/g, "\n");
+  const fencedLines = computeMarkdownFenceLineSet(normalized);
+  const text = normalized
+    .split("\n")
+    .map((line, idx) => (fencedLines.has(idx + 1) ? "" : line))
+    .join("\n");
+
+  const declaredValues = new Set();
+  const headingRe = /^#{1,6}\s+release\s+status\b[^\n]*$/gim;
+  let hm = headingRe.exec(text);
+  while (hm !== null) {
+    const after = text.slice(hm.index + hm[0].length);
+    const lines = after.split("\n");
+    for (const rawLine of lines) {
+      const trimmed = rawLine.trim();
+      if (!trimmed) continue;
+      if (/^#{1,6}\s/.test(trimmed)) break;
+      const strippedTrimmed = stripInlineCodeSpansContainingReleaseStatus(trimmed);
+      const valMatch =
+        /^(?:[-*+]\s*)?[*_`]*\b(pre-release|released)\b[*_`]*\s*(?:[—:.-]|$)/i.exec(trimmed) ??
+        /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/i.exec(strippedTrimmed);
+      if (valMatch) {
+        declaredValues.add(valMatch[1].toLowerCase());
+      }
+      break;
+    }
+    hm = headingRe.exec(text);
+  }
+  const inlineScanText = stripInlineCodeSpansContainingReleaseStatus(text);
+  for (const m of inlineScanText.matchAll(
+    /release\s+status\s*[:—-]\s*[*_`]*\b(pre-release|released)\b[*_`]*(?![a-z0-9-])/gi,
+  )) {
+    declaredValues.add(m[1].toLowerCase());
+  }
+  if (declaredValues.size > 1) {
+    return { status: "released", found: true, declared: true, contradictory: true };
+  }
+  if (declaredValues.size === 1) {
+    const [only] = declaredValues;
+    return { status: only, found: true, declared: true, contradictory: false };
+  }
+  return { status: "released", found: true, declared: false, contradictory: false };
+}
+
+function resolveCanonicalReleasePolicy(repoDir, baseBranch, baseBranchTipOid) {
+  let basis = "unresolved_default_released";
+  let ref = null;
+  let sha = null;
+  if (isNonEmptyString(baseBranch)) {
+    const trimmed = baseBranch.trim();
+    const isRemoteRef =
+      trimmed.startsWith("refs/remotes/") ||
+      trimmed.startsWith("origin/");
+    if (isRemoteRef) {
+      const remoteOid = resolveCommitOid(repoDir, trimmed);
+      if (remoteOid) {
+        basis = "origin_base_ref";
+        ref = trimmed;
+        sha = remoteOid;
+      }
+    } else {
+      const strippedBranch = trimmed.startsWith("refs/heads/")
+        ? trimmed.slice("refs/heads/".length)
+        : trimmed;
+      const originRef = `refs/remotes/origin/${strippedBranch}`;
+      const originOid = resolveCommitOid(repoDir, originRef);
+      if (originOid) {
+        basis = "origin_base_ref";
+        ref = `origin/${strippedBranch}`;
+        sha = originOid;
+      } else if (baseBranchTipOid) {
+        basis = "local_base_ref";
+        ref = trimmed;
+        sha = baseBranchTipOid;
+      }
+    }
+  }
+  if (!sha && baseBranchTipOid) {
+    basis = "local_base_ref";
+    ref = isNonEmptyString(baseBranch) ? baseBranch.trim() : null;
+    sha = baseBranchTipOid;
+  }
+  const detected = detectReleaseStatusFromRef(repoDir, sha);
+  return {
+    status: detected.contradictory ? "released" : detected.status,
+    basis,
+    ref,
+    sha,
+    path: detected.found ? "AGENTS.md" : null,
+    found: detected.found,
+    declared: detected.declared,
+    contradictory: detected.contradictory,
+    defaulted_released: !detected.declared || detected.contradictory,
+  };
 }
 
 function splitSqlStatements(cleanedSql) {
@@ -345,14 +542,65 @@ function sqlDiffContainsDdl(repoDir, baseSha, headSha, relPath) {
   return false;
 }
 
+const SQL_IDENT_PART = '(?:"[^"]+"|`[^`]+`|\\[[^\\]]+\\]|[A-Za-z0-9_$]+)';
+const SQL_QUALIFIED_IDENT = `${SQL_IDENT_PART}(?:\\.${SQL_IDENT_PART})*`;
+const CREATE_TABLE_HEADER_RE = new RegExp(
+  `^CREATE\\s+(?:OR\\s+REPLACE\\s+)?(?:TEMPORARY\\s+|TEMP\\s+|UNLOGGED\\s+)?TABLE\\s+(?:IF\\s+NOT\\s+EXISTS\\s+)?(${SQL_QUALIFIED_IDENT})\\s*\\(`,
+  "i",
+);
+const ALTER_TABLE_HEADER_RE = new RegExp(
+  `^ALTER\\s+TABLE\\s+(?:IF\\s+EXISTS\\s+)?(?:ONLY\\s+)?(?:${SQL_QUALIFIED_IDENT}(?:\\s*\\*)?)\\s+(.+)$`,
+  "i",
+);
+const ALTER_COL_RELAX_RE = new RegExp(
+  `^ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT_PART}\\s+(?:DROP\\s+NOT\\s+NULL|DROP\\s+DEFAULT)\\b`,
+  "i",
+);
+const ALTER_COL_DESTRUCTIVE_RE = new RegExp(
+  `^ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT_PART}\\s+(?:(?:SET\\s+DATA\\s+)?TYPE\\b|SET\\s+NOT\\s+NULL\\b|DROP\\s+IDENTITY\\b|DROP\\s+EXPRESSION\\b)`,
+  "i",
+);
+const ADD_CONSTRAINT_DESTRUCTIVE_RE = new RegExp(
+  `^ADD\\s+(?:CONSTRAINT\\s+${SQL_IDENT_PART}\\s+)?(?:CHECK|FOREIGN\\s+KEY|UNIQUE|PRIMARY\\s+KEY|EXCLUDE)\\b`,
+  "i",
+);
+const ADD_CONSTRAINT_NOT_VALID_RE = new RegExp(
+  `^ADD\\s+(?:CONSTRAINT\\s+${SQL_IDENT_PART}\\s+)?(?:CHECK|FOREIGN\\s+KEY)\\b`,
+  "i",
+);
+const ADD_COL_STRIP_RE = new RegExp(
+  `^ADD\\s+(?:COLUMN\\s+)?(?:IF\\s+NOT\\s+EXISTS\\s+)?${SQL_IDENT_PART}\\s*`,
+  "i",
+);
+const ALTER_COL_SET_DEFAULT_RE = new RegExp(
+  `^ALTER\\s+(?:COLUMN\\s+)?${SQL_IDENT_PART}\\s+SET\\s+DEFAULT\\b`,
+  "i",
+);
+
 function extractCreateTableColumns(stmt) {
-  const m =
-    /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+)?TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?([A-Za-z0-9_."`[\]]+)\s*\((.*)\)$/i.exec(
-      stmt,
-    );
-  if (!m) return null;
-  const tableName = m[1].toLowerCase().replaceAll('"', "").replaceAll("`", "");
-  const body = m[2];
+  const headerMatch = CREATE_TABLE_HEADER_RE.exec(stmt);
+  if (!headerMatch) return null;
+  const openIdx = headerMatch[0].length - 1;
+  let parenDepth = 0;
+  let closeIdx = -1;
+  for (let i = openIdx; i < stmt.length; i += 1) {
+    if (stmt[i] === "(") parenDepth += 1;
+    else if (stmt[i] === ")") {
+      parenDepth -= 1;
+      if (parenDepth === 0) {
+        closeIdx = i;
+        break;
+      }
+    }
+  }
+  if (closeIdx === -1) return null;
+  const tableName = headerMatch[1]
+    .toLowerCase()
+    .replaceAll('"', "")
+    .replaceAll("`", "")
+    .replaceAll("[", "")
+    .replaceAll("]", "");
+  const body = stmt.slice(openIdx + 1, closeIdx);
   const cols = new Set();
   let depth = 0;
   let start = 0;
@@ -368,11 +616,16 @@ function extractCreateTableColumns(stmt) {
   parts.push(body.slice(start).trim());
   for (const part of parts) {
     if (!part) continue;
-    if (/^(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|EXCLUDE|LIKE)\b/i.test(part)) {
+    if (
+      /^(?:CONSTRAINT|PRIMARY\s+KEY|UNIQUE|CHECK|FOREIGN\s+KEY|EXCLUDE|LIKE|INDEX|KEY|FULLTEXT|SPATIAL)\b/i.test(
+        part,
+      )
+    ) {
       continue;
     }
-    const colMatch = /^"?([A-Za-z_][A-Za-z0-9_$]*)"?\s+/.exec(part);
-    if (colMatch) cols.add(colMatch[1].toLowerCase());
+    const colMatch = /^(?:"([^"]+)"|`([^`]+)`|\[([^\]]+)\]|([A-Za-z_][A-Za-z0-9_$]*))\s+/.exec(part);
+    const colName = colMatch ? (colMatch[1] ?? colMatch[2] ?? colMatch[3] ?? colMatch[4]) : null;
+    if (colName) cols.add(colName.toLowerCase());
   }
   return { tableName, cols };
 }
@@ -395,32 +648,29 @@ function splitTopLevelCommas(str) {
   return parts;
 }
 
-function classifyAlterTableAction(action) {
+function classifyAlterTableAction(action, { allowConstraintRelaxation = false } = {}) {
+  // Constraint relaxation (DROP CONSTRAINT / DROP NOT NULL / DROP DEFAULT): permitted ONLY in relax_legacy_constraints
+  if (/^DROP\s+CONSTRAINT\b/i.test(action)) {
+    return allowConstraintRelaxation ? "safe_additive" : "destructive";
+  }
+  if (ALTER_COL_RELAX_RE.test(action)) {
+    return allowConstraintRelaxation ? "safe_additive" : "destructive";
+  }
   // Destructive or narrowing actions (evaluated strictly per action clause)
   if (/^DROP\b/i.test(action)) return "destructive";
   if (/^RENAME\b/i.test(action)) return "destructive";
   if (/^(?:MODIFY|CHANGE)\b/i.test(action)) return "destructive";
-  if (
-    /^ALTER\s+(?:COLUMN\s+)?\S+\s+(?:(?:SET\s+DATA\s+)?TYPE\b|SET\s+NOT\s+NULL\b|DROP\s+IDENTITY\b|DROP\s+EXPRESSION\b)/i.test(
-      action,
-    )
-  ) {
+  if (ALTER_COL_DESTRUCTIVE_RE.test(action)) {
     return "destructive";
   }
-  if (/^ADD\s+(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|FOREIGN\s+KEY|UNIQUE|PRIMARY\s+KEY|EXCLUDE)\b/i.test(action)) {
-    if (
-      /^ADD\s+(?:CONSTRAINT\s+\S+\s+)?(?:CHECK|FOREIGN\s+KEY)\b/i.test(action) &&
-      /\bNOT\s+VALID\b/i.test(action)
-    ) {
+  if (ADD_CONSTRAINT_DESTRUCTIVE_RE.test(action)) {
+    if (ADD_CONSTRAINT_NOT_VALID_RE.test(action) && /\bNOT\s+VALID\b/i.test(action)) {
       return "safe_additive";
     }
     return "destructive";
   }
   if (/^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?!CONSTRAINT\b)/i.test(action)) {
-    const colRest = action.replace(
-      /^ADD\s+(?:COLUMN\s+)?(?:IF\s+NOT\s+EXISTS\s+)?(?:"[^"]*"|`[^`]*`|\[[^\]]*\]|\S+)\s*/i,
-      "",
-    );
+    const colRest = action.replace(ADD_COL_STRIP_RE, "");
     if (/\bNOT\s+NULL\b/i.test(colRest) && !/\bDEFAULT\b/i.test(colRest)) {
       return "destructive";
     }
@@ -433,33 +683,28 @@ function classifyAlterTableAction(action) {
     return "safe_additive";
   }
 
-  // Safe additive or constraint-relaxing actions
+  // Safe additive actions
   if (/^VALIDATE\s+CONSTRAINT\b/i.test(action)) return "safe_additive";
-  if (
-    /^ALTER\s+(?:COLUMN\s+)?\S+\s+(?:DROP\s+NOT\s+NULL|SET\s+DEFAULT|DROP\s+DEFAULT)\b/i.test(action)
-  ) {
+  if (ALTER_COL_SET_DEFAULT_RE.test(action)) {
     return "safe_additive";
   }
-  if (/^ENABLE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(action)) return "safe_additive";
+  if (/^ENABLE\s+ROW\s+LEVEL\s+SECURITY\b/i.test(action)) return "unclassifiable";
 
   return "unclassifiable";
 }
 
-function classifySqlStatementForExpand(stmt) {
+function classifySqlStatementForExpand(stmt, { allowConstraintRelaxation = false } = {}) {
   if (/^DROP\b/i.test(stmt)) return "destructive";
   if (/^TRUNCATE\s+(?:TABLE\s+)?[A-Za-z_"`[]/i.test(stmt)) return "destructive";
   if (/^RENAME\b/i.test(stmt)) return "destructive";
 
-  const alterTableMatch =
-    /^ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?(?:ONLY\s+)?(?:[A-Za-z0-9_."`[\]]+(?:\s*\*)?)\s+(.+)$/i.exec(
-      stmt,
-    );
+  const alterTableMatch = ALTER_TABLE_HEADER_RE.exec(stmt);
   if (alterTableMatch) {
     const actions = splitTopLevelCommas(alterTableMatch[1]);
     if (actions.length === 0) return "unclassifiable";
     let sawUnclassifiable = false;
     for (const action of actions) {
-      const cls = classifyAlterTableAction(action);
+      const cls = classifyAlterTableAction(action, { allowConstraintRelaxation });
       if (cls === "destructive") return "destructive";
       if (cls === "unclassifiable") sawUnclassifiable = true;
     }
@@ -471,18 +716,28 @@ function classifySqlStatementForExpand(stmt) {
   }
   if (/^ALTER\b.*\bRENAME\b/i.test(stmt)) return "destructive";
 
+  if (/^DELETE\b/i.test(stmt)) return "destructive";
   if (SQL_DYNAMIC_OR_PROCEDURAL_RE.test(stmt)) {
     return "unclassifiable";
   }
   if (
-    /^(?:SELECT|INSERT|UPDATE|DELETE|WITH|BEGIN|COMMIT|START\s+TRANSACTION|SET\s+(?:LOCAL\s+)?(?:lock_timeout|statement_timeout|search_path|idle_in_transaction_session_timeout)|ANALYZE|VACUUM|COMMENT\s+ON|GRANT)\b/i.test(
+    /^(?:SELECT|INSERT|UPDATE|WITH|BEGIN|COMMIT|START\s+TRANSACTION|SET\s+(?:LOCAL\s+)?(?:lock_timeout|statement_timeout|search_path|idle_in_transaction_session_timeout)|ANALYZE|VACUUM|COMMENT\s+ON|GRANT)\b/i.test(
       stmt,
     )
   ) {
     return "safe_additive";
   }
+  if (/^CREATE\s+(?:UNIQUE\s+)?INDEX\b/i.test(stmt)) {
+    if (/^CREATE\s+INDEX\s+CONCURRENTLY\b/i.test(stmt)) {
+      return "safe_additive";
+    }
+    if (/^CREATE\s+UNIQUE\s+INDEX\s+CONCURRENTLY\b/i.test(stmt)) {
+      return "unclassifiable";
+    }
+    return "destructive";
+  }
   if (
-    /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+|MATERIALIZED\s+|UNIQUE\s+)?(?:TABLE|VIEW|INDEX|SCHEMA|TYPE|ENUM|DOMAIN|SEQUENCE|FUNCTION|PROCEDURE|TRIGGER|POLICY|EXTENSION)\b/i.test(
+    /^CREATE\s+(?:OR\s+REPLACE\s+)?(?:TEMPORARY\s+|TEMP\s+|UNLOGGED\s+|MATERIALIZED\s+)?(?:TABLE|VIEW|SCHEMA|TYPE|ENUM|DOMAIN|SEQUENCE|FUNCTION|PROCEDURE|TRIGGER|POLICY|EXTENSION)\b/i.test(
       stmt,
     )
   ) {
@@ -492,6 +747,125 @@ function classifySqlStatementForExpand(stmt) {
     return "safe_additive";
   }
   return "unclassifiable";
+}
+
+function exportTargetCoversUnconditional(val) {
+  if (typeof val === "string") return val.trim().length > 0;
+  if (Array.isArray(val)) return val.some((item) => exportTargetCoversUnconditional(item));
+  if (isPlainObject(val)) {
+    if ("default" in val && exportTargetCoversUnconditional(val.default)) {
+      return true;
+    }
+    if (
+      "import" in val &&
+      "require" in val &&
+      exportTargetCoversUnconditional(val.import) &&
+      exportTargetCoversUnconditional(val.require)
+    ) {
+      return true;
+    }
+    return false;
+  }
+  return false;
+}
+
+function diffPackageExports(beforeVal, afterVal, pathLabel, removals) {
+  if (beforeVal === undefined || beforeVal === null) return;
+  if (afterVal === undefined || afterVal === null) {
+    removals.push(`${pathLabel} removed`);
+    return;
+  }
+  if (isPlainObject(beforeVal) && isPlainObject(afterVal)) {
+    for (const key of Object.keys(beforeVal)) {
+      if (!(key in afterVal) || afterVal[key] === null || afterVal[key] === undefined) {
+        removals.push(`${pathLabel}[${JSON.stringify(key)}] removed`);
+      } else {
+        diffPackageExports(beforeVal[key], afterVal[key], `${pathLabel}[${JSON.stringify(key)}]`, removals);
+      }
+    }
+    return;
+  }
+  if (isPlainObject(beforeVal) && typeof afterVal === "string") {
+    const beforeKeys = Object.keys(beforeVal);
+    if (pathLabel === "exports") {
+      for (const subpath of beforeKeys) {
+        if (subpath !== ".") {
+          removals.push(`exports[${JSON.stringify(subpath)}] removed`);
+        } else if (isPlainObject(beforeVal["."])) {
+          const condKeys = Object.keys(beforeVal["."]);
+          if (condKeys.length > 1 || condKeys.some((k) => k !== "default")) {
+            removals.push(`exports["."] conditional targets collapsed to string (removed conditions: ${condKeys.join(", ")})`);
+          }
+        }
+      }
+    } else if (beforeKeys.length > 1 || beforeKeys.some((k) => k !== "default")) {
+      removals.push(`${pathLabel} conditional targets collapsed to string (removed conditions: ${beforeKeys.join(", ")})`);
+    }
+    return;
+  }
+  if (typeof beforeVal === "string" && isPlainObject(afterVal)) {
+    const afterKeys = Object.keys(afterVal);
+    const looksLikeSubpathMap = afterKeys.some((k) => k.startsWith("."));
+    if (pathLabel === "exports" && looksLikeSubpathMap) {
+      if (!("." in afterVal) || afterVal["."] === null || afterVal["."] === undefined) {
+        removals.push('exports["."] removed');
+      } else if (isPlainObject(afterVal["."]) || Array.isArray(afterVal["."]) || typeof afterVal["."] === "string") {
+        diffPackageExports(beforeVal, afterVal["."], 'exports["."]', removals);
+      }
+    } else if (!exportTargetCoversUnconditional(afterVal)) {
+      removals.push(`${pathLabel} narrowed from unconditional string to partial or null conditions (${afterKeys.join(", ")})`);
+    }
+    return;
+  }
+  if (typeof beforeVal === "string" && typeof afterVal === "string") {
+    if (beforeVal.trim().length > 0 && afterVal.trim().length === 0) {
+      removals.push(`${pathLabel} cleared to empty string`);
+    }
+    return;
+  }
+  if (typeof beforeVal === "string" && Array.isArray(afterVal)) {
+    if (!exportTargetCoversUnconditional(afterVal)) {
+      removals.push(`${pathLabel} narrowed from string to empty/null fallback array`);
+    }
+    return;
+  }
+  if (Array.isArray(beforeVal)) {
+    if (!Array.isArray(afterVal)) {
+      if (beforeVal.length > 1) {
+        removals.push(`${pathLabel} fallback array collapsed`);
+      }
+      return;
+    }
+    if (afterVal.length < beforeVal.length) {
+      removals.push(`${pathLabel} fallback array narrowed (${beforeVal.length} -> ${afterVal.length})`);
+    }
+  }
+}
+
+function diffPackageSideEffects(beforeVal, afterVal, removals) {
+  const bEffective = beforeVal === undefined ? true : beforeVal;
+  const aEffective = afterVal === undefined ? true : afterVal;
+  if (bEffective === true && (aEffective === false || Array.isArray(aEffective))) {
+    removals.push(
+      `sideEffects narrowed from ${beforeVal === undefined ? "default(true)" : "true"} to ${JSON.stringify(aEffective)}`,
+    );
+    return;
+  }
+  if (Array.isArray(bEffective)) {
+    if (aEffective === false) {
+      removals.push("sideEffects narrowed from array to false");
+      return;
+    }
+    if (Array.isArray(aEffective)) {
+      const afterSet = new Set(aEffective);
+      const dropped = bEffective.filter((entry) => !afterSet.has(entry));
+      if (dropped.length > 0) {
+        removals.push(
+          `sideEffects entries removed: ${dropped.map((d) => JSON.stringify(d)).join(", ")}`,
+        );
+      }
+    }
+  }
 }
 
 function inspectPackageJsonContractDiff(repoDir, baseSha, headSha, relPath) {
@@ -526,20 +900,9 @@ function inspectPackageJsonContractDiff(repoDir, baseSha, headSha, relPath) {
       removals.push(`${key} removed`);
     }
   }
-  if (b.exports !== undefined && a.exports === undefined) {
-    removals.push("exports removed");
-  } else if (isPlainObject(b.exports) && isPlainObject(a.exports)) {
-    for (const subpath of Object.keys(b.exports)) {
-      if (!(subpath in a.exports)) {
-        removals.push(`exports[${JSON.stringify(subpath)}] removed`);
-      }
-    }
-  } else if (isPlainObject(b.exports) && typeof a.exports === "string") {
-    for (const subpath of Object.keys(b.exports)) {
-      if (subpath !== ".") {
-        removals.push(`exports[${JSON.stringify(subpath)}] removed`);
-      }
-    }
+  diffPackageExports(b.exports, a.exports, "exports", removals);
+  if (beforePkg !== null) {
+    diffPackageSideEffects(b.sideEffects, a.sideEffects, removals);
   }
   if (isPlainObject(b.bin)) {
     const afterBin = isPlainObject(a.bin) ? a.bin : {};
@@ -601,23 +964,1688 @@ function inspectPrismaRemovals(beforeText, afterText) {
 }
 
 const DESTRUCTIVE_CODE_MIGRATION_RE =
-  /\b(?:op\.drop_table|op\.drop_column|op\.drop_constraint|op\.drop_index|drop_table|remove_column|rename_column|rename_table|dropTable|dropColumn|renameColumn|renameTable)\b/;
+  /\b(?:op\.drop_table|op\.drop_column|op\.drop_index|drop_table|remove_columns?|rename_column|rename_table|dropTable|dropColumn|renameColumn|renameTable|DeleteModel|RemoveField|RenameModel|RenameField|RemoveIndex)\b/;
+const CONSTRAINT_RELAX_CODE_MIGRATION_RE =
+  /\b(?:op\.drop_constraint|dropConstraint|removeConstraint|RemoveConstraint|remove_foreign_key|remove_check_constraint)\b/;
 
-function inspectCodeMigrationDestructiveOps(repoDir, baseSha, headSha, relPath) {
+function collectAddedLineNumbersFromDiff(diffStdout) {
+  const added = new Set();
+  let newLine = 0;
+  for (const line of diffStdout.split(/\r?\n/)) {
+    const hunk = /^@@ -\d+(?:,\d+)? \+(\d+)(?:,\d+)? @@/.exec(line);
+    if (hunk) {
+      newLine = Number.parseInt(hunk[1], 10);
+      continue;
+    }
+    if (line.startsWith("+++") || line.startsWith("---")) continue;
+    if (line.startsWith("+")) {
+      added.add(newLine);
+      newLine += 1;
+    } else if (line.startsWith(" ")) {
+      newLine += 1;
+    }
+  }
+  return added;
+}
+
+function scanPythonLineStringsAndParens(raw, tripleQuote) {
+  let i = 0;
+  let inSingle = null;
+  let tq = tripleQuote;
+  let parenDelta = 0;
+
+  while (i < raw.length) {
+    const ch = raw[i];
+    if (!inSingle && !tq && ch === "#") break;
+    if (inSingle) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (ch === inSingle) inSingle = null;
+      i += 1;
+      continue;
+    }
+    if (tq) {
+      if (ch === "\\") {
+        i += 2;
+        continue;
+      }
+      if (raw.startsWith(tq, i)) {
+        tq = null;
+        i += 3;
+        continue;
+      }
+      i += 1;
+      continue;
+    }
+    if (raw.startsWith('"""', i) || raw.startsWith("'''", i)) {
+      tq = raw.slice(i, i + 3);
+      i += 3;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      inSingle = ch;
+      i += 1;
+      continue;
+    }
+    if (ch === "(") parenDelta += 1;
+    else if (ch === ")") parenDelta -= 1;
+    i += 1;
+  }
+  return { tripleQuote: tq, parenDelta };
+}
+
+function maskPythonDowngradeSpans(lines) {
+  const forwardLines = [];
+  const scopes = [];
+  let downIndent = null;
+  let downHeaderParenDepth = 0;
+  let tripleQuote = null;
+
+  for (let idx = 0; idx < lines.length; idx += 1) {
+    const raw = lines[idx];
+    const trimmed = raw.trim();
+
+    if (tripleQuote) {
+      forwardLines.push(downIndent !== null ? "" : raw);
+      const scanned = scanPythonLineStringsAndParens(raw, tripleQuote);
+      tripleQuote = scanned.tripleQuote;
+      if (downHeaderParenDepth > 0) {
+        downHeaderParenDepth = Math.max(0, downHeaderParenDepth + scanned.parenDelta);
+      }
+      continue;
+    }
+
+    if (downHeaderParenDepth > 0) {
+      forwardLines.push("");
+      const scanned = scanPythonLineStringsAndParens(raw, null);
+      tripleQuote = scanned.tripleQuote;
+      downHeaderParenDepth = Math.max(0, downHeaderParenDepth + scanned.parenDelta);
+      continue;
+    }
+
+    const indent = raw.length - raw.trimStart().length;
+    if (trimmed && !trimmed.startsWith("#")) {
+      while (scopes.length > 0 && indent <= scopes[scopes.length - 1].indent) {
+        scopes.pop();
+      }
+      if (downIndent !== null && indent <= downIndent) {
+        downIndent = null;
+      }
+
+      const classMatch = /^(\s*)class\s+[A-Za-z_][A-Za-z0-9_]*\b/.exec(raw);
+      if (classMatch) {
+        scopes.push({ kind: "class", indent: classMatch[1].length });
+      } else {
+        const defMatch = /^(\s*)(?:async\s+)?def\s+([A-Za-z_][A-Za-z0-9_]*)\s*\(/.exec(raw);
+        if (defMatch) {
+          const defIndent = defMatch[1].length;
+          const fnName = defMatch[2];
+          const insideAnyDef = scopes.some((s) => s.kind === "def");
+          scopes.push({ kind: "def", indent: defIndent });
+          if (downIndent === null && (fnName === "downgrade" || fnName === "down") && !insideAnyDef) {
+            downIndent = defIndent;
+            const scanned = scanPythonLineStringsAndParens(raw, null);
+            tripleQuote = scanned.tripleQuote;
+            downHeaderParenDepth = Math.max(0, scanned.parenDelta);
+            forwardLines.push("");
+            continue;
+          }
+        }
+      }
+    }
+
+    forwardLines.push(downIndent !== null ? "" : raw);
+    const scanned = scanPythonLineStringsAndParens(raw, null);
+    tripleQuote = scanned.tripleQuote;
+  }
+  return forwardLines;
+}
+
+function skipJsWsAndComments(src, pos) {
+  let i = pos;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+      if (i < src.length) i += 2;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function skipJsString(src, pos) {
+  const quote = src[pos];
+  let i = pos + 1;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === quote) return i + 1;
+    if (ch === "\n") return i;
+    i += 1;
+  }
+  return src.length;
+}
+
+function skipJsTemplate(src, pos) {
+  let i = pos + 1;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "`") return i + 1;
+    if (ch === "$" && src[i + 1] === "{") {
+      i = skipJsBalanced(src, i + 1, "{", "}");
+      continue;
+    }
+    i += 1;
+  }
+  return src.length;
+}
+
+function skipJsRegexLiteral(src, pos) {
+  let i = pos + 1;
+  let inClass = false;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === "\\") {
+      i += 2;
+      continue;
+    }
+    if (ch === "\n") return pos + 1;
+    if (inClass) {
+      if (ch === "]") inClass = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "[") {
+      inClass = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/") {
+      i += 1;
+      while (i < src.length && /[a-z]/i.test(src[i])) i += 1;
+      return i;
+    }
+    i += 1;
+  }
+  return pos + 1;
+}
+
+const JS_REGEX_PREFIX_KEYWORDS = new Set([
+  "return",
+  "throw",
+  "case",
+  "in",
+  "of",
+  "typeof",
+  "void",
+  "delete",
+  "await",
+  "yield",
+  "else",
+  "do",
+]);
+
+function skipJsBalanced(src, pos, openChar, closeChar) {
+  if (src[pos] !== openChar) return pos;
+  let depth = 0;
+  let canStartRegex = true;
+  let i = pos;
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+      if (i < src.length) i += 2;
+      continue;
+    }
+    if (ch === "/" && canStartRegex) {
+      i = skipJsRegexLiteral(src, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      i = skipJsString(src, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "`") {
+      i = skipJsTemplate(src, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === openChar) {
+      depth += 1;
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (ch === closeChar) {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+      canStartRegex = closeChar === "}";
+      i += 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < src.length && /[A-Za-z0-9_$]/.test(src[i])) i += 1;
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(src.slice(start, i));
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      while (i < src.length && /[0-9._a-fA-FxXoObBn]/.test(src[i])) i += 1;
+      canStartRegex = false;
+      continue;
+    }
+    canStartRegex = ch !== ")" && ch !== "]";
+    i += 1;
+  }
+  return src.length;
+}
+
+function skipOptionalTsTypeAnnotation(src, pos, stopAtEquals) {
+  let p = skipJsWsAndComments(src, pos);
+  if (src[p] !== ":") return p;
+  p += 1;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let angleDepth = 0;
+  let braceDepth = 0;
+  while (p < src.length) {
+    const ch = src[p];
+    if (ch === "/" && src[p + 1] === "/") {
+      p += 2;
+      while (p < src.length && src[p] !== "\n") p += 1;
+      continue;
+    }
+    if (ch === "/" && src[p + 1] === "*") {
+      p += 2;
+      while (p < src.length && !(src[p] === "*" && src[p + 1] === "/")) p += 1;
+      if (p < src.length) p += 2;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      p = skipJsString(src, p);
+      continue;
+    }
+    if (ch === "`") {
+      p = skipJsTemplate(src, p);
+      continue;
+    }
+    if (parenDepth === 0 && bracketDepth === 0 && angleDepth === 0 && braceDepth === 0) {
+      if (stopAtEquals) {
+        if (ch === "=" && src[p + 1] !== ">" && src[p + 1] !== "=") return p;
+        if (ch === ";" || ch === "\n") return p;
+      } else {
+        if (ch === "{" || (ch === "=" && src[p + 1] === ">")) return p;
+        if (ch === ";") return p;
+      }
+    }
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === "<") angleDepth += 1;
+    else if (ch === ">" && !(p > 0 && src[p - 1] === "=")) angleDepth = Math.max(0, angleDepth - 1);
+    else if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    p += 1;
+  }
+  return p;
+}
+
+function findJsArrowExprEnd(src, startPos) {
+  let p = startPos;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let lastToken = "";
+  let canStartRegex = true;
+
+  const CONTINUATION_END_TOKENS = new Set([
+    "=>",
+    ".",
+    "?.",
+    "+",
+    "-",
+    "*",
+    "/",
+    "%",
+    "?",
+    ":",
+    "&&",
+    "||",
+    "??",
+    ",",
+    "=",
+  ]);
+
+  while (p < src.length) {
+    const ch = src[p];
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      p += 1;
+      continue;
+    }
+    if (ch === "/" && src[p + 1] === "/") {
+      p += 2;
+      while (p < src.length && src[p] !== "\n") p += 1;
+      continue;
+    }
+    if (ch === "/" && src[p + 1] === "*") {
+      p += 2;
+      while (p < src.length && !(src[p] === "*" && src[p + 1] === "/")) p += 1;
+      if (p < src.length) p += 2;
+      continue;
+    }
+    if (ch === "/" && canStartRegex) {
+      p = skipJsRegexLiteral(src, p);
+      lastToken = "lit";
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      p = skipJsString(src, p);
+      lastToken = "lit";
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "`") {
+      p = skipJsTemplate(src, p);
+      lastToken = "lit";
+      canStartRegex = false;
+      continue;
+    }
+    if (parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      if (ch === ";") return p + 1;
+      if (ch === "," || ch === "}") return p;
+      if (ch === "\n") {
+        if (!CONTINUATION_END_TOKENS.has(lastToken)) {
+          const nextPos = skipJsWsAndComments(src, p + 1);
+          const nextRest = src.slice(nextPos, nextPos + 3);
+          const startsContinuation =
+            nextRest.startsWith(".") ||
+            nextRest.startsWith("?.") ||
+            nextRest.startsWith("?") ||
+            nextRest.startsWith(":") ||
+            nextRest.startsWith("&&") ||
+            nextRest.startsWith("||") ||
+            nextRest.startsWith("??");
+          if (!startsContinuation) {
+            return p;
+          }
+        }
+        p += 1;
+        continue;
+      }
+    }
+    if (ch === "(") {
+      parenDepth += 1;
+      lastToken = "(";
+      canStartRegex = true;
+      p += 1;
+      continue;
+    }
+    if (ch === ")") {
+      parenDepth = Math.max(0, parenDepth - 1);
+      lastToken = ")";
+      canStartRegex = false;
+      p += 1;
+      continue;
+    }
+    if (ch === "[") {
+      bracketDepth += 1;
+      lastToken = "[";
+      canStartRegex = true;
+      p += 1;
+      continue;
+    }
+    if (ch === "]") {
+      bracketDepth = Math.max(0, bracketDepth - 1);
+      lastToken = "]";
+      canStartRegex = false;
+      p += 1;
+      continue;
+    }
+    if (ch === "{") {
+      braceDepth += 1;
+      lastToken = "{";
+      canStartRegex = true;
+      p += 1;
+      continue;
+    }
+    if (ch === "}") {
+      braceDepth = Math.max(0, braceDepth - 1);
+      lastToken = "}";
+      canStartRegex = true;
+      p += 1;
+      continue;
+    }
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = p;
+      while (p < src.length && /[A-Za-z0-9_$]/.test(src[p])) p += 1;
+      const ident = src.slice(start, p);
+      lastToken = ident;
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(ident);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      while (p < src.length && /[0-9._a-fA-FxXoObBn]/.test(src[p])) p += 1;
+      lastToken = "num";
+      canStartRegex = false;
+      continue;
+    }
+    const two = src.slice(p, p + 2);
+    if (two === "=>" || two === "?." || two === "&&" || two === "||" || two === "??") {
+      lastToken = two;
+      canStartRegex = true;
+      p += 2;
+      continue;
+    }
+    lastToken = ch;
+    canStartRegex = true;
+    p += 1;
+  }
+  return src.length;
+}
+
+function findJsDownDeclSpan(src, pos, scopeKind) {
+  const rest = src.slice(pos);
+  let bodyStartMode = null; // "paren" or "expr_rhs"
+  let p = pos;
+
+  if (scopeKind === "top") {
+    let m = /^(?:export\s+(?:default\s+)?)?(?:async\s+)?function\s*\*?\s*down\b/.exec(rest);
+    if (m) {
+      p = skipJsWsAndComments(src, pos + m[0].length);
+      if (src[p] !== "(") return null;
+      bodyStartMode = "paren";
+    } else {
+      m = /^(?:export\s+)?(?:const|let|var)\s+down\b/.exec(rest);
+      if (m) {
+        p = skipOptionalTsTypeAnnotation(src, pos + m[0].length, true);
+        p = skipJsWsAndComments(src, p);
+        if (src[p] !== "=" || src[p + 1] === "=" || src[p + 1] === ">") return null;
+        p += 1;
+        bodyStartMode = "expr_rhs";
+      } else {
+        m = /^(?:(?:exports|module\.exports)\.)down\s*=(?![=>])/.exec(rest);
+        if (m) {
+          p = pos + m[0].length;
+          bodyStartMode = "expr_rhs";
+        }
+      }
+    }
+  } else if (scopeKind === "class") {
+    let m = /^(?:public\s+|private\s+|protected\s+)?(?:static\s+)?(?:async\s+)?down\b/.exec(rest);
+    if (m) {
+      const afterName = skipJsWsAndComments(src, pos + m[0].length);
+      if (src[afterName] === "(") {
+        p = afterName;
+        bodyStartMode = "paren";
+      } else {
+        let eqPos = skipOptionalTsTypeAnnotation(src, pos + m[0].length, true);
+        eqPos = skipJsWsAndComments(src, eqPos);
+        if (src[eqPos] === "=" && src[eqPos + 1] !== "=" && src[eqPos + 1] !== ">") {
+          p = eqPos + 1;
+          bodyStartMode = "expr_rhs";
+        }
+      }
+    }
+  } else if (scopeKind === "export_obj") {
+    let m = /^(?:async\s+)?down\b/.exec(rest);
+    if (m) {
+      const afterName = skipJsWsAndComments(src, pos + m[0].length);
+      if (src[afterName] === "(") {
+        p = afterName;
+        bodyStartMode = "paren";
+      } else if (src[afterName] === ":") {
+        p = afterName + 1;
+        bodyStartMode = "expr_rhs";
+      }
+    }
+  }
+
+  if (!bodyStartMode) return null;
+
+  if (bodyStartMode === "paren") {
+    p = skipJsBalanced(src, p, "(", ")");
+    p = skipOptionalTsTypeAnnotation(src, p, false);
+    p = skipJsWsAndComments(src, p);
+    if (src[p] !== "{") return null;
+    return { endPos: skipJsBalanced(src, p, "{", "}") };
+  }
+
+  // bodyStartMode === "expr_rhs"
+  p = skipJsWsAndComments(src, p);
+  const asyncMatch = /^async\b/.exec(src.slice(p));
+  if (asyncMatch) {
+    p = skipJsWsAndComments(src, p + asyncMatch[0].length);
+  }
+  const fnMatch = /^function\b(?:\s*\*)?(?:\s+[A-Za-z_$][A-Za-z0-9_$]*)?/.exec(src.slice(p));
+  if (fnMatch) {
+    p = skipJsWsAndComments(src, p + fnMatch[0].length);
+    if (src[p] !== "(") return null;
+    p = skipJsBalanced(src, p, "(", ")");
+    p = skipOptionalTsTypeAnnotation(src, p, false);
+    p = skipJsWsAndComments(src, p);
+    if (src[p] !== "{") return null;
+    return { endPos: skipJsBalanced(src, p, "{", "}") };
+  }
+
+  // Arrow function: (...) [: Ret] => ... OR ident => ...
+  if (src[p] === "(") {
+    p = skipJsBalanced(src, p, "(", ")");
+    p = skipOptionalTsTypeAnnotation(src, p, false);
+    p = skipJsWsAndComments(src, p);
+  } else {
+    const singleParam = /^[A-Za-z_$][A-Za-z0-9_$]*/.exec(src.slice(p));
+    if (!singleParam) return null;
+    p = skipJsWsAndComments(src, p + singleParam[0].length);
+  }
+  if (!src.startsWith("=>", p)) return null;
+  p = skipJsWsAndComments(src, p + 2);
+  if (src[p] === "{") {
+    return { endPos: skipJsBalanced(src, p, "{", "}") };
+  }
+  return { endPos: findJsArrowExprEnd(src, p) };
+}
+
+function maskRangePreservingNewlines(chars, start, end) {
+  for (let i = start; i < end && i < chars.length; i += 1) {
+    if (chars[i] !== "\n") chars[i] = " ";
+  }
+}
+
+function maskJsTsDowngradeSpans(lines) {
+  const src = lines.join("\n");
+  const chars = Array.from(src);
+  const braceStack = [];
+  let pendingBraceKind = "other";
+  let atBoundary = true;
+  let canStartRegex = true;
+  let i = 0;
+
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      i += 1;
+      continue;
+    }
+    if (ch === "\n") {
+      atBoundary = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "/") {
+      i += 2;
+      while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && src[i + 1] === "*") {
+      i += 2;
+      while (i < src.length && !(src[i] === "*" && src[i + 1] === "/")) i += 1;
+      if (i < src.length) i += 2;
+      continue;
+    }
+    if (ch === "/" && canStartRegex) {
+      i = skipJsRegexLiteral(src, i);
+      atBoundary = false;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      i = skipJsString(src, i);
+      atBoundary = false;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "`") {
+      i = skipJsTemplate(src, i);
+      atBoundary = false;
+      canStartRegex = false;
+      continue;
+    }
+
+    if (atBoundary) {
+      let scopeKind = null;
+      if (braceStack.length === 0) {
+        scopeKind = "top";
+      } else if (braceStack.length === 1 && (braceStack[0] === "class" || braceStack[0] === "export_obj")) {
+        scopeKind = braceStack[0];
+      }
+      if (scopeKind !== null) {
+        const span = findJsDownDeclSpan(src, i, scopeKind);
+        if (span) {
+          maskRangePreservingNewlines(chars, i, span.endPos);
+          i = span.endPos;
+          atBoundary = true;
+          canStartRegex = true;
+          if (braceStack.length === 0) pendingBraceKind = "other";
+          continue;
+        }
+      }
+    }
+
+    if (braceStack.length === 0) {
+      if (atBoundary) {
+        const exportObjMatch = /^(?:export\s+default|(?:module\.exports|exports)\s*=)(?=\s*\{)/.exec(
+          src.slice(i),
+        );
+        if (exportObjMatch) {
+          pendingBraceKind = "export_obj";
+          i += exportObjMatch[0].length;
+          atBoundary = false;
+          canStartRegex = true;
+          continue;
+        }
+      }
+      if (/^class\b/.test(src.slice(i)) && (i === 0 || !/[A-Za-z0-9_$.]/.test(src[i - 1]))) {
+        pendingBraceKind = "class";
+        i += 5;
+        atBoundary = false;
+        canStartRegex = false;
+        continue;
+      }
+    }
+
+    if (ch === "{") {
+      braceStack.push(braceStack.length === 0 ? pendingBraceKind : "other");
+      pendingBraceKind = "other";
+      atBoundary = true;
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      if (braceStack.length > 0) braceStack.pop();
+      if (braceStack.length === 0) pendingBraceKind = "other";
+      atBoundary = true;
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ";" || ch === ",") {
+      if (braceStack.length === 0) pendingBraceKind = "other";
+      atBoundary = true;
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+
+    if (/[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < src.length && /[A-Za-z0-9_$]/.test(src[i])) i += 1;
+      const ident = src.slice(start, i);
+      atBoundary = false;
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(ident);
+      continue;
+    }
+    if (/[0-9]/.test(ch)) {
+      while (i < src.length && /[0-9._a-fA-FxXoObBn]/.test(src[i])) i += 1;
+      atBoundary = false;
+      canStartRegex = false;
+      continue;
+    }
+    atBoundary = false;
+    canStartRegex = ch !== ")" && ch !== "]";
+    i += 1;
+  }
+
+  return chars.join("").split("\n");
+}
+
+function maskRubyDowngradeSpans(lines) {
+  const src = lines.join("\n");
+  const chars = Array.from(src);
+  const stack = [];
+  const pendingHeredocs = [];
+  let atStmtStart = true;
+  let canStartRegex = true;
+  let i = 0;
+  const RUBY_REGEX_PREFIX_KEYWORDS = new Set([
+    "return",
+    "when",
+    "if",
+    "unless",
+    "while",
+    "until",
+    "and",
+    "or",
+    "not",
+    "in",
+    "then",
+    "else",
+    "elsif",
+    "do",
+    "begin",
+    "rescue",
+    "ensure",
+  ]);
+
+  const isPrevDotOrColon = (idx) => {
+    let k = idx - 1;
+    while (k >= 0 && (src[k] === " " || src[k] === "\t")) k -= 1;
+    return k >= 0 && (src[k] === "." || src[k] === ":");
+  };
+
+  const skipRubyWs = (pos) => {
+    let k = pos;
+    while (k < src.length && (src[k] === " " || src[k] === "\t")) k += 1;
+    return k;
+  };
+
+  const popMatchingBlock = (isBrace) => {
+    for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
+      if (stack[idx].isBrace === isBrace) {
+        return stack.splice(idx, 1)[0];
+      }
+    }
+    return null;
+  };
+
+  const findActiveReversibleParam = () => {
+    for (let idx = stack.length - 1; idx >= 0; idx -= 1) {
+      if (stack[idx].kind === "reversible") return stack[idx].dirParam;
+    }
+    return null;
+  };
+
+  while (i < src.length) {
+    const ch = src[i];
+    if (ch === " " || ch === "\t" || ch === "\r") {
+      i += 1;
+      continue;
+    }
+    if (ch === "\n") {
+      atStmtStart = true;
+      canStartRegex = true;
+      i += 1;
+      if (pendingHeredocs.length > 0) {
+        const queue = pendingHeredocs.splice(0, pendingHeredocs.length);
+        for (const hd of queue) {
+          while (i < src.length) {
+            let nl = src.indexOf("\n", i);
+            if (nl === -1) nl = src.length;
+            const rawLine = src.slice(i, nl).replace(/\r$/, "");
+            const candidate = hd.allowIndent ? rawLine.trim() : rawLine;
+            i = nl < src.length ? nl + 1 : src.length;
+            if (candidate === hd.term) break;
+          }
+        }
+      }
+      continue;
+    }
+    if (ch === ";") {
+      atStmtStart = true;
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "<" && src[i + 1] === "<" && (i === 0 || !/[A-Za-z0-9_)\]]/.test(src[i - 1]))) {
+      const hdMatch = /^<<([-~])?(['"]?)([A-Za-z_][A-Za-z0-9_]*)\2/.exec(src.slice(i));
+      if (hdMatch) {
+        pendingHeredocs.push({ term: hdMatch[3], allowIndent: Boolean(hdMatch[1]) });
+        i += hdMatch[0].length;
+        atStmtStart = false;
+        canStartRegex = false;
+        continue;
+      }
+    }
+    if (ch === "#") {
+      while (i < src.length && src[i] !== "\n") i += 1;
+      continue;
+    }
+    if (ch === "/" && canStartRegex) {
+      i = skipJsRegexLiteral(src, i);
+      atStmtStart = false;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1;
+      while (i < src.length) {
+        if (src[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (src[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      atStmtStart = false;
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "{") {
+      stack.push({ kind: "other", isBrace: true, maskStart: null, dirParam: null });
+      atStmtStart = true;
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (ch === "}") {
+      const popped = popMatchingBlock(true);
+      if (popped && popped.maskStart !== null) {
+        maskRangePreservingNewlines(chars, popped.maskStart, i + 1);
+      }
+      atStmtStart = false;
+      canStartRegex = false;
+      i += 1;
+      continue;
+    }
+    if (ch === "(" || ch === "=" || ch === "|") {
+      atStmtStart = true;
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+
+    if (/[A-Za-z_]/.test(ch)) {
+      const wordStart = i;
+      while (i < src.length && /[A-Za-z0-9_?!]/.test(src[i])) i += 1;
+      const word = src.slice(wordStart, i);
+      const precededByDotOrColon = isPrevDotOrColon(wordStart);
+
+      if (!precededByDotOrColon) {
+        if (word === "def") {
+          const namePos = skipRubyWs(i);
+          const nameMatch = /^(?:(self)\s*\.\s*)?([A-Za-z_][A-Za-z0-9_?!]*)/.exec(src.slice(namePos));
+          const rawMethodName = nameMatch ? nameMatch[2] : "";
+          const nameEnd = nameMatch ? namePos + nameMatch[0].length : i;
+          // Setter method `def down=(val)` has `=` immediately attached to method name (no space)
+          const isSetter = nameMatch !== null && src[nameEnd] === "=" && src[nameEnd + 1] !== "=" && src[nameEnd + 1] !== ">" && src[nameEnd + 1] !== "~";
+          const methodName = isSetter ? `${rawMethodName}=` : rawMethodName;
+          let sigPos = isSetter ? nameEnd + 1 : nameEnd;
+          const afterNameWs = skipRubyWs(sigPos);
+          let hadParens = false;
+          if (src[afterNameWs] === "(") {
+            hadParens = true;
+            let pDepth = 0;
+            let k = afterNameWs;
+            while (k < src.length) {
+              const c = src[k];
+              if (c === "'" || c === '"') {
+                const q = c;
+                k += 1;
+                while (k < src.length) {
+                  if (src[k] === "\\") {
+                    k += 2;
+                    continue;
+                  }
+                  if (src[k] === q) {
+                    k += 1;
+                    break;
+                  }
+                  k += 1;
+                }
+                continue;
+              }
+              if (c === "(") pDepth += 1;
+              else if (c === ")") {
+                pDepth -= 1;
+                if (pDepth === 0) {
+                  sigPos = k + 1;
+                  break;
+                }
+              }
+              k += 1;
+            }
+          }
+          const eqPos = skipRubyWs(sigPos);
+          const isEndless =
+            !isSetter &&
+            (hadParens || eqPos > nameEnd) &&
+            src[eqPos] === "=" &&
+            src[eqPos + 1] !== "=" &&
+            src[eqPos + 1] !== ">" &&
+            src[eqPos + 1] !== "~";
+
+          const insideForwardDef = stack.some((s) => s.kind === "forward_def");
+          if (isEndless) {
+            let p = skipRubyWs(eqPos + 1);
+            let pDepth = 0;
+            let bDepth = 0;
+            let brDepth = 0;
+            let kwDepth = 0;
+            let endlessStmtStart = true;
+            let endlessCanStartRegex = true;
+            let lastTok = "";
+            const RUBY_CONT_TOKENS = new Set(["\\", ",", ".", "+", "-", "*", "/", "&&", "||", "="]);
+            while (p < src.length) {
+              const c = src[p];
+              if (c === " " || c === "\t" || c === "\r") {
+                p += 1;
+                continue;
+              }
+              if (c === "#") {
+                while (p < src.length && src[p] !== "\n") p += 1;
+                continue;
+              }
+              if (c === "/" && endlessCanStartRegex) {
+                p = skipJsRegexLiteral(src, p);
+                lastTok = "lit";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                continue;
+              }
+              if (c === "'" || c === '"') {
+                const q = c;
+                p += 1;
+                while (p < src.length) {
+                  if (src[p] === "\\") {
+                    p += 2;
+                    continue;
+                  }
+                  if (src[p] === q) {
+                    p += 1;
+                    break;
+                  }
+                  p += 1;
+                }
+                lastTok = "lit";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                continue;
+              }
+              if (pDepth === 0 && bDepth === 0 && brDepth === 0 && kwDepth === 0) {
+                if (c === ";") break;
+                if (c === "\n") {
+                  if (!RUBY_CONT_TOKENS.has(lastTok)) break;
+                  p += 1;
+                  continue;
+                }
+              }
+              if (c === "(") {
+                pDepth += 1;
+                lastTok = "(";
+                endlessStmtStart = true;
+                endlessCanStartRegex = true;
+                p += 1;
+                continue;
+              }
+              if (c === ")") {
+                pDepth = Math.max(0, pDepth - 1);
+                lastTok = ")";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                p += 1;
+                continue;
+              }
+              if (c === "[") {
+                bDepth += 1;
+                lastTok = "[";
+                endlessStmtStart = true;
+                endlessCanStartRegex = true;
+                p += 1;
+                continue;
+              }
+              if (c === "]") {
+                bDepth = Math.max(0, bDepth - 1);
+                lastTok = "]";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                p += 1;
+                continue;
+              }
+              if (c === "{") {
+                brDepth += 1;
+                lastTok = "{";
+                endlessStmtStart = true;
+                endlessCanStartRegex = true;
+                p += 1;
+                continue;
+              }
+              if (c === "}") {
+                brDepth = Math.max(0, brDepth - 1);
+                lastTok = "}";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                p += 1;
+                continue;
+              }
+              if (/[A-Za-z_]/.test(c)) {
+                const ws = p;
+                while (p < src.length && /[A-Za-z0-9_?!]/.test(src[p])) p += 1;
+                const w = src.slice(ws, p);
+                if (!isPrevDotOrColon(ws)) {
+                  if (w === "begin" || w === "case" || w === "for" || w === "do" || w === "class" || w === "module") {
+                    kwDepth += 1;
+                  } else if ((w === "if" || w === "unless" || w === "while" || w === "until") && endlessStmtStart) {
+                    kwDepth += 1;
+                  } else if (w === "end" && kwDepth > 0) {
+                    kwDepth -= 1;
+                  }
+                }
+                lastTok = w;
+                endlessStmtStart = w === "then" || w === "else" || w === "do";
+                endlessCanStartRegex = RUBY_REGEX_PREFIX_KEYWORDS.has(w);
+                continue;
+              }
+              if (/[0-9]/.test(c)) {
+                while (p < src.length && /[0-9._a-fA-FxXoObB]/.test(src[p])) p += 1;
+                lastTok = "num";
+                endlessStmtStart = false;
+                endlessCanStartRegex = false;
+                continue;
+              }
+              const two = src.slice(p, p + 2);
+              if (two === "&&" || two === "||") {
+                lastTok = two;
+                endlessStmtStart = true;
+                endlessCanStartRegex = true;
+                p += 2;
+                continue;
+              }
+              lastTok = c;
+              endlessStmtStart = c === ";" || c === "=" || c === "|";
+              endlessCanStartRegex = true;
+              p += 1;
+            }
+            if (methodName === "down" && !insideForwardDef) {
+              maskRangePreservingNewlines(chars, wordStart, p);
+            }
+            i = p;
+            atStmtStart = false;
+            canStartRegex = false;
+            continue;
+          }
+
+          if (methodName === "down" && !insideForwardDef) {
+            stack.push({ kind: "down_def", isBrace: false, maskStart: wordStart, dirParam: null });
+          } else {
+            stack.push({ kind: "forward_def", isBrace: false, maskStart: null, dirParam: null });
+          }
+          i = isSetter ? nameEnd + 1 : nameEnd;
+          atStmtStart = false;
+          continue;
+        }
+
+        if (word === "reversible") {
+          const nextPos = skipRubyWs(i);
+          const doMatch = /^do\b(?:\s*\|\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|)?/.exec(src.slice(nextPos));
+          if (doMatch) {
+            stack.push({
+              kind: "reversible",
+              isBrace: false,
+              maskStart: null,
+              dirParam: doMatch[1] ?? "dir",
+            });
+            i = nextPos + doMatch[0].length;
+            atStmtStart = true;
+            continue;
+          }
+          const braceMatch = /^\{\s*(?:\|\s*([A-Za-z_][A-Za-z0-9_]*)\s*\|)?/.exec(src.slice(nextPos));
+          if (braceMatch) {
+            stack.push({
+              kind: "reversible",
+              isBrace: true,
+              maskStart: null,
+              dirParam: braceMatch[1] ?? "dir",
+            });
+            i = nextPos + braceMatch[0].length;
+            atStmtStart = true;
+            continue;
+          }
+        }
+
+        const activeRevParam = findActiveReversibleParam();
+        if (activeRevParam && (word === activeRevParam || word === "dir")) {
+          const dirDownMatch = /^\s*\.\s*down\b\s*(do\b(?:\s*\|[^|]*\|)?|\{)/.exec(src.slice(i));
+          if (dirDownMatch) {
+            const isBrace = dirDownMatch[1] === "{";
+            stack.push({
+              kind: "dir_down",
+              isBrace,
+              maskStart: wordStart,
+              dirParam: null,
+            });
+            i += dirDownMatch[0].length;
+            atStmtStart = true;
+            continue;
+          }
+        }
+
+        if (word === "class" || word === "module" || word === "case" || word === "for" || word === "begin") {
+          stack.push({ kind: word, isBrace: false, maskStart: null, dirParam: null });
+          atStmtStart = false;
+          continue;
+        }
+
+        if (word === "do") {
+          stack.push({ kind: "other_do", isBrace: false, maskStart: null, dirParam: null });
+          atStmtStart = true;
+          continue;
+        }
+
+        if ((word === "if" || word === "unless" || word === "while" || word === "until") && atStmtStart) {
+          stack.push({ kind: "other_kw", isBrace: false, maskStart: null, dirParam: null });
+          atStmtStart = false;
+          continue;
+        }
+
+        if (word === "end") {
+          const popped = popMatchingBlock(false);
+          if (popped && popped.maskStart !== null) {
+            maskRangePreservingNewlines(chars, popped.maskStart, i);
+          }
+          atStmtStart = false;
+          continue;
+        }
+
+        if (word === "then" || word === "else") {
+          atStmtStart = true;
+          canStartRegex = true;
+          continue;
+        }
+      }
+
+      atStmtStart = false;
+      canStartRegex = !precededByDotOrColon && RUBY_REGEX_PREFIX_KEYWORDS.has(word);
+      continue;
+    }
+
+    if (/[0-9]/.test(ch)) {
+      while (i < src.length && /[0-9._a-fA-FxXoObB]/.test(src[i])) i += 1;
+      atStmtStart = false;
+      canStartRegex = false;
+      continue;
+    }
+
+    atStmtStart = false;
+    canStartRegex = ch !== ")" && ch !== "]";
+    i += 1;
+  }
+
+  return chars.join("").split("\n");
+}
+
+function buildLineStartOffsets(lines) {
+  const offsets = new Array(lines.length);
+  let pos = 0;
+  for (let i = 0; i < lines.length; i += 1) {
+    offsets[i] = pos;
+    pos += lines[i].length + 1;
+  }
+  return offsets;
+}
+
+function charOffsetToLineNo(lineOffsets, offset) {
+  let lo = 0;
+  let hi = lineOffsets.length - 1;
+  while (lo <= hi) {
+    const mid = (lo + hi) >> 1;
+    if (lineOffsets[mid] <= offset) lo = mid + 1;
+    else hi = mid - 1;
+  }
+  return Math.max(1, hi + 1);
+}
+
+function rangeHasAddedLine(startLine, endLine, addedLineNos) {
+  for (let ln = startLine; ln <= endLine; ln += 1) {
+    if (addedLineNos.has(ln)) return true;
+  }
+  return false;
+}
+
+function isOffsetInsideLineComment(text, offset, lang) {
+  const lineStart = text.lastIndexOf("\n", offset - 1) + 1;
+  const prefix = text.slice(lineStart, offset);
+  let inStr = null;
+  for (let i = 0; i < prefix.length; i += 1) {
+    const ch = prefix[i];
+    if (inStr) {
+      if (ch === "\\") {
+        i += 1;
+        continue;
+      }
+      if (ch === inStr) inStr = null;
+      continue;
+    }
+    if ((lang === "py" || lang === "rb") && ch === "#") return true;
+    if (lang === "js" && ch === "/" && prefix[i + 1] === "/") return true;
+    if (ch === "'" || ch === '"' || (lang === "js" && ch === "`")) {
+      inStr = ch;
+    }
+  }
+  return false;
+}
+
+function findMatchingCallCloseParen(text, openParenIdx, lang) {
+  const limit = Math.min(text.length, openParenIdx + 32768);
+  let depth = 0;
+  let canStartRegex = true;
+  let i = openParenIdx;
+  while (i < limit) {
+    const ch = text[i];
+    if (ch === " " || ch === "\t" || ch === "\r" || ch === "\n") {
+      i += 1;
+      continue;
+    }
+    if ((lang === "py" || lang === "rb") && ch === "#") {
+      while (i < limit && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (lang === "js" && ch === "/" && text[i + 1] === "/") {
+      while (i < limit && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (lang === "js" && ch === "/" && text[i + 1] === "*") {
+      i += 2;
+      while (i < limit && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      if (i < limit) i += 2;
+      continue;
+    }
+    if (lang === "js" && ch === "/" && canStartRegex) {
+      i = skipJsRegexLiteral(text, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (lang === "py" && (text.startsWith('"""', i) || text.startsWith("'''", i))) {
+      const tq = text.slice(i, i + 3);
+      i += 3;
+      while (i < limit) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text.startsWith(tq, i)) {
+          i += 3;
+          break;
+        }
+        i += 1;
+      }
+      canStartRegex = false;
+      continue;
+    }
+    if (lang === "js" && ch === "`") {
+      i = skipJsTemplate(text, i);
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1;
+      while (i < limit) {
+        if (text[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (text[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      canStartRegex = false;
+      continue;
+    }
+    if (ch === "(") {
+      depth += 1;
+      canStartRegex = true;
+      i += 1;
+      continue;
+    }
+    if (ch === ")") {
+      depth -= 1;
+      if (depth === 0) return i;
+      canStartRegex = false;
+      i += 1;
+      continue;
+    }
+    if (lang === "js" && /[A-Za-z_$]/.test(ch)) {
+      const start = i;
+      while (i < limit && /[A-Za-z0-9_$]/.test(text[i])) i += 1;
+      canStartRegex = JS_REGEX_PREFIX_KEYWORDS.has(text.slice(start, i));
+      continue;
+    }
+    if (lang === "js" && /[0-9]/.test(ch)) {
+      while (i < limit && /[0-9._a-fA-FxXoObBn]/.test(text[i])) i += 1;
+      canStartRegex = false;
+      continue;
+    }
+    canStartRegex = ch !== ")" && ch !== "]";
+    i += 1;
+  }
+  return -1;
+}
+
+function extractSqlStringsFromCallArgs(argsText, lang, isRunSql) {
+  const args = [];
+  let start = 0;
+  let parenDepth = 0;
+  let bracketDepth = 0;
+  let braceDepth = 0;
+  let i = 0;
+  while (i < argsText.length) {
+    const ch = argsText[i];
+    if ((lang === "py" || lang === "rb") && ch === "#") {
+      while (i < argsText.length && argsText[i] !== "\n") i += 1;
+      continue;
+    }
+    if (lang === "js" && ch === "/" && argsText[i + 1] === "/") {
+      while (i < argsText.length && argsText[i] !== "\n") i += 1;
+      continue;
+    }
+    if (lang === "js" && ch === "/" && argsText[i + 1] === "*") {
+      i += 2;
+      while (i < argsText.length && !(argsText[i] === "*" && argsText[i + 1] === "/")) i += 1;
+      if (i < argsText.length) i += 2;
+      continue;
+    }
+    if (lang === "py" && (argsText.startsWith('"""', i) || argsText.startsWith("'''", i))) {
+      const tq = argsText.slice(i, i + 3);
+      i += 3;
+      while (i < argsText.length) {
+        if (argsText[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (argsText.startsWith(tq, i)) {
+          i += 3;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (lang === "js" && ch === "`") {
+      i = skipJsTemplate(argsText, i);
+      continue;
+    }
+    if (ch === "'" || ch === '"') {
+      const quote = ch;
+      i += 1;
+      while (i < argsText.length) {
+        if (argsText[i] === "\\") {
+          i += 2;
+          continue;
+        }
+        if (argsText[i] === quote) {
+          i += 1;
+          break;
+        }
+        i += 1;
+      }
+      continue;
+    }
+    if (ch === "(") parenDepth += 1;
+    else if (ch === ")") parenDepth = Math.max(0, parenDepth - 1);
+    else if (ch === "[") bracketDepth += 1;
+    else if (ch === "]") bracketDepth = Math.max(0, bracketDepth - 1);
+    else if (ch === "{") braceDepth += 1;
+    else if (ch === "}") braceDepth = Math.max(0, braceDepth - 1);
+    else if (ch === "," && parenDepth === 0 && bracketDepth === 0 && braceDepth === 0) {
+      args.push(argsText.slice(start, i));
+      start = i + 1;
+    }
+    i += 1;
+  }
+  args.push(argsText.slice(start));
+
+  const sqlTexts = [];
+  let positionalIdx = 0;
+  for (const rawArg of args) {
+    const trimmedArg = rawArg.trim();
+    if (!trimmedArg) continue;
+    if (isRunSql) {
+      const kwMatch = /^([A-Za-z_][A-Za-z0-9_]*)\s*=(?!=)/.exec(trimmedArg);
+      if (kwMatch) {
+        if (kwMatch[1] === "reverse_sql") continue;
+      } else {
+        const thisPos = positionalIdx;
+        positionalIdx += 1;
+        if (thisPos === 1) continue;
+      }
+    }
+    const pieces = [];
+    let p = 0;
+    while (p < rawArg.length) {
+      const ch = rawArg[p];
+      if ((lang === "py" || lang === "rb") && ch === "#") {
+        while (p < rawArg.length && rawArg[p] !== "\n") p += 1;
+        continue;
+      }
+      if (lang === "js" && ch === "/" && rawArg[p + 1] === "/") {
+        while (p < rawArg.length && rawArg[p] !== "\n") p += 1;
+        continue;
+      }
+      if (lang === "js" && ch === "/" && rawArg[p + 1] === "*") {
+        p += 2;
+        while (p < rawArg.length && !(rawArg[p] === "*" && rawArg[p + 1] === "/")) p += 1;
+        if (p < rawArg.length) p += 2;
+        continue;
+      }
+      if (lang === "py" && (rawArg.startsWith('"""', p) || rawArg.startsWith("'''", p))) {
+        const tq = rawArg.slice(p, p + 3);
+        p += 3;
+        let val = "";
+        while (p < rawArg.length) {
+          if (rawArg[p] === "\\" && p + 1 < rawArg.length) {
+            val += rawArg[p + 1] === "n" ? "\n" : rawArg[p + 1];
+            p += 2;
+            continue;
+          }
+          if (rawArg.startsWith(tq, p)) {
+            p += 3;
+            break;
+          }
+          val += rawArg[p];
+          p += 1;
+        }
+        pieces.push(val);
+        continue;
+      }
+      if (lang === "js" && ch === "`") {
+        p += 1;
+        let val = "";
+        while (p < rawArg.length) {
+          if (rawArg[p] === "\\" && p + 1 < rawArg.length) {
+            val += rawArg[p + 1] === "n" ? "\n" : rawArg[p + 1];
+            p += 2;
+            continue;
+          }
+          if (rawArg[p] === "`") {
+            p += 1;
+            break;
+          }
+          if (rawArg[p] === "$" && rawArg[p + 1] === "{") {
+            p = skipJsBalanced(rawArg, p + 1, "{", "}");
+            val += " _expr_ ";
+            continue;
+          }
+          val += rawArg[p];
+          p += 1;
+        }
+        pieces.push(val);
+        continue;
+      }
+      if (ch === "'" || ch === '"') {
+        const quote = ch;
+        p += 1;
+        let val = "";
+        while (p < rawArg.length) {
+          if (rawArg[p] === "\\" && p + 1 < rawArg.length) {
+            val += rawArg[p + 1] === "n" ? "\n" : rawArg[p + 1];
+            p += 2;
+            continue;
+          }
+          if (rawArg[p] === quote) {
+            p += 1;
+            break;
+          }
+          val += rawArg[p];
+          p += 1;
+        }
+        pieces.push(val);
+        continue;
+      }
+      p += 1;
+    }
+    if (pieces.length > 0) {
+      sqlTexts.push(pieces.join(""));
+    }
+  }
+  return sqlTexts;
+}
+
+function inspectCodeMigrationDestructiveOps(
+  repoDir,
+  baseSha,
+  headSha,
+  relPath,
+  { allowConstraintRelaxation = false } = {},
+) {
   const diffRes = runGit(
     repoDir,
     ["-c", "diff.external=", "diff", "--no-ext-diff", "--no-textconv", "-U0", `${baseSha}..${headSha}`, "--", relPath],
     { allowFail: true },
   );
   if (!diffRes.ok) return [];
+  const afterRaw = readCommittedText(repoDir, headSha, relPath);
+  if (afterRaw === null) return [];
+
+  const addedLineNos = collectAddedLineNumbersFromDiff(diffRes.stdout);
+  if (addedLineNos.size === 0) return [];
+
+  const lines = afterRaw.replace(/\r\n?/g, "\n").split("\n");
+  let lang = "other";
+  let forwardLines = lines;
+  if (/\.py$/i.test(relPath)) {
+    lang = "py";
+    forwardLines = maskPythonDowngradeSpans(lines);
+  } else if (/\.[mc]?[jt]s$/i.test(relPath)) {
+    lang = "js";
+    forwardLines = maskJsTsDowngradeSpans(lines);
+  } else if (/\.rb$/i.test(relPath)) {
+    lang = "rb";
+    forwardLines = maskRubyDowngradeSpans(lines);
+  }
+
   const hits = [];
-  for (const line of diffRes.stdout.split(/\r?\n/)) {
-    if (!line.startsWith("+") || line.startsWith("+++")) continue;
-    const code = line.slice(1).trim();
+  for (let idx = 0; idx < forwardLines.length; idx += 1) {
+    const lineNo = idx + 1;
+    if (!addedLineNos.has(lineNo)) continue;
+    const code = forwardLines[idx].trim();
     if (!code || code.startsWith("#") || code.startsWith("//") || code.startsWith("*")) continue;
+
     const m = DESTRUCTIVE_CODE_MIGRATION_RE.exec(code);
     if (m) hits.push(m[0]);
+
+    if (!allowConstraintRelaxation) {
+      const cm = CONSTRAINT_RELAX_CODE_MIGRATION_RE.exec(code);
+      if (cm) hits.push(cm[0]);
+    }
+
+    if (/\bop\.alter_column\s*\(/.test(code)) {
+      const windowText = forwardLines.slice(idx, Math.min(forwardLines.length, idx + 8)).join(" ");
+      if (/\bnullable\s*=\s*False\b/.test(windowText)) {
+        hits.push("op.alter_column(nullable=False)");
+      }
+      if (/\bnew_column_name\s*=/.test(windowText)) {
+        hits.push("op.alter_column(new_column_name=...)");
+      }
+    }
+
+    if (/\bchange_column_null\b/.test(code) && /,\s*false\b/i.test(code)) {
+      hits.push("change_column_null(..., false)");
+    }
+
+    if (lang === "rb" && /\bexecute\s+['"]/.test(code)) {
+      const litMatches = code.matchAll(/(?:'([^']*)'|"([^"]*)")/g);
+      for (const lm of litMatches) {
+        const sqlText = lm[1] ?? lm[2] ?? "";
+        if (!sqlText) continue;
+        for (const stmt of splitSqlStatements(stripSqlCommentsAndLiterals(sqlText))) {
+          if (classifySqlStatementForExpand(stmt, { allowConstraintRelaxation }) === "destructive") {
+            hits.push(`raw SQL (${stmt.slice(0, 60)})`);
+          }
+        }
+      }
+    }
   }
+
+  const forwardText = forwardLines.join("\n");
+  const lineOffsets = buildLineStartOffsets(forwardLines);
+  const rawSqlCallRe = /\b(op\.execute|RunSQL|queryRunner\.query|knex\.raw|execute)\s*\(/g;
+  for (const callMatch of forwardText.matchAll(rawSqlCallRe)) {
+    const callIdx = callMatch.index ?? 0;
+    if (isOffsetInsideLineComment(forwardText, callIdx, lang)) continue;
+    const openParenIdx = callIdx + callMatch[0].length - 1;
+    const closeParenIdx = findMatchingCallCloseParen(forwardText, openParenIdx, lang);
+    if (closeParenIdx === -1) continue;
+    const startLine = charOffsetToLineNo(lineOffsets, callIdx);
+    const endLine = charOffsetToLineNo(lineOffsets, closeParenIdx);
+    if (!rangeHasAddedLine(startLine, endLine, addedLineNos)) continue;
+
+    const argsText = forwardText.slice(openParenIdx + 1, closeParenIdx);
+    const sqlTexts = extractSqlStringsFromCallArgs(argsText, lang, callMatch[1] === "RunSQL");
+    for (const sqlText of sqlTexts) {
+      for (const stmt of splitSqlStatements(stripSqlCommentsAndLiterals(sqlText))) {
+        if (classifySqlStatementForExpand(stmt, { allowConstraintRelaxation }) === "destructive") {
+          hits.push(`raw SQL (${stmt.slice(0, 60)})`);
+        }
+      }
+    }
+  }
+
+  if (lang === "rb") {
+    for (let idx = 0; idx < forwardLines.length; idx += 1) {
+      const hdMatch = /\bexecute\s*<<[-~]?['"]?([A-Za-z_][A-Za-z0-9_]*)['"]?/.exec(forwardLines[idx]);
+      if (!hdMatch) continue;
+      if (isOffsetInsideLineComment(forwardLines[idx], hdMatch.index, "rb")) continue;
+      const terminator = hdMatch[1];
+      const bodyLines = [];
+      let endIdx = idx;
+      for (let j = idx + 1; j < Math.min(forwardLines.length, idx + 120); j += 1) {
+        if (forwardLines[j].trim() === terminator) {
+          endIdx = j;
+          break;
+        }
+        bodyLines.push(forwardLines[j]);
+        endIdx = j;
+      }
+      if (!rangeHasAddedLine(idx + 1, endIdx + 1, addedLineNos)) continue;
+      for (const stmt of splitSqlStatements(stripSqlCommentsAndLiterals(bodyLines.join("\n")))) {
+        if (classifySqlStatementForExpand(stmt, { allowConstraintRelaxation }) === "destructive") {
+          hits.push(`raw SQL (${stmt.slice(0, 60)})`);
+        }
+      }
+    }
+  }
+
   return hits;
 }
 
@@ -902,6 +2930,7 @@ function findUnsafeRegexReason(body, flags) {
   const dotAll = flags.includes("s");
   let pos = 0;
   let unsafeReason = null;
+  let lookaroundDepth = 0;
 
   function fail(reason) {
     if (!unsafeReason) unsafeReason = reason;
@@ -1076,27 +3105,38 @@ function findUnsafeRegexReason(body, flags) {
           if (colon !== -1) pos = colon + 1;
         }
       }
+      if (isLookaround) {
+        lookaroundDepth += 1;
+        if (lookaroundDepth > 1) {
+          fail("unsafe nested lookaround may cause catastrophic backtracking (ReDoS)");
+        }
+      }
       const inner = parseAlternation(true);
+      if (isLookaround) {
+        lookaroundDepth -= 1;
+      }
       if (body[pos] === ")") pos += 1;
+      const altInfo = inspectAlternationAmbiguity(inner.branches);
+      if (altInfo.multiNullable) {
+        fail("unsafe redundant nullable alternation may cause catastrophic backtracking (ReDoS)");
+      }
       if (isLookaround) {
         return {
           isAnchor: true,
+          isLookaround: true,
+          hasLookaround: true,
           isSimpleCharSet: false,
           isBackref: false,
           nullable: true,
           firstSet: makeCharSet(),
-          hasVariableQuantifier: false,
-          hasUnboundedQuantifier: false,
+          hasVariableQuantifier: inner.hasVariableQuantifier || altInfo.ambiguous,
+          hasUnboundedQuantifier: inner.hasUnboundedQuantifier,
           hasBackref: inner.hasBackref,
           isAlternation: false,
           branches: [],
           leadingUnboundedSets: [],
           trailingUnboundedSets: [],
         };
-      }
-      const altInfo = inspectAlternationAmbiguity(inner.branches);
-      if (altInfo.multiNullable) {
-        fail("unsafe redundant nullable alternation may cause catastrophic backtracking (ReDoS)");
       }
       const groupLeading = [...inner.leadingUnboundedSets];
       const groupTrailing = [...inner.trailingUnboundedSets];
@@ -1111,6 +3151,8 @@ function findUnsafeRegexReason(body, flags) {
       }
       return {
         isAnchor: false,
+        isLookaround: false,
+        hasLookaround: inner.hasLookaround,
         isSimpleCharSet: false,
         isBackref: false,
         nullable: inner.nullable,
@@ -1326,6 +3368,7 @@ function parseBranch(stopAtCloseParen) {
     let hasVariableQuantifier = false;
     let hasUnboundedQuantifier = false;
     let hasBackref = false;
+    let hasLookaround = false;
     let carriedVarChains = [];
     const leadingVarChains = [];
     let ambiguousAltProduct = 1;
@@ -1369,7 +3412,7 @@ function parseBranch(stopAtCloseParen) {
       if (ch === "|" || (stopAtCloseParen && ch === ")")) break;
 
       const atom = parseAtom();
-      const q = atom.isAnchor ? null : parseQuantifier();
+      const q = atom.isAnchor && !atom.isLookaround ? null : parseQuantifier();
 
       let itemNullable = atom.nullable;
       let itemVariable = atom.hasVariableQuantifier;
@@ -1421,6 +3464,9 @@ function parseBranch(stopAtCloseParen) {
 
         if ((atom.isBackref || atom.hasBackref) && (qRepeating || qUnbounded)) {
           fail("unsafe quantified backreference may cause catastrophic backtracking (ReDoS)");
+        }
+        if ((atom.isLookaround || atom.hasLookaround) && (qRepeating || qUnbounded)) {
+          fail("unsafe lookaround inside quantified group may cause catastrophic backtracking (ReDoS)");
         }
         if ((qRepeating && atom.hasVariableQuantifier) || (q.max > 1 && atom.hasUnboundedQuantifier)) {
           fail("unsafe nested quantifier may cause catastrophic backtracking (ReDoS)");
@@ -1483,6 +3529,7 @@ function parseBranch(stopAtCloseParen) {
       if (itemVariable) hasVariableQuantifier = true;
       if (itemUnbounded) hasUnboundedQuantifier = true;
       if (atom.isBackref || atom.hasBackref) hasBackref = true;
+      if (atom.isLookaround || atom.hasLookaround) hasLookaround = true;
     }
 
     return {
@@ -1491,6 +3538,7 @@ function parseBranch(stopAtCloseParen) {
       hasVariableQuantifier,
       hasUnboundedQuantifier,
       hasBackref,
+      hasLookaround,
       leadingUnboundedSets: leadingVarChains,
       trailingUnboundedSets: carriedVarChains,
       ambiguousAltProduct,
@@ -1508,6 +3556,7 @@ function parseBranch(stopAtCloseParen) {
     let hasVariableQuantifier = false;
     let hasUnboundedQuantifier = false;
     let hasBackref = false;
+    let hasLookaround = false;
     let ambiguousAltProduct = 1;
     const leadingUnboundedSets = [];
     const trailingUnboundedSets = [];
@@ -1517,6 +3566,7 @@ function parseBranch(stopAtCloseParen) {
       if (br.hasVariableQuantifier) hasVariableQuantifier = true;
       if (br.hasUnboundedQuantifier) hasUnboundedQuantifier = true;
       if (br.hasBackref) hasBackref = true;
+      if (br.hasLookaround) hasLookaround = true;
       if (br.ambiguousAltProduct > ambiguousAltProduct) {
         ambiguousAltProduct = br.ambiguousAltProduct;
       }
@@ -1530,6 +3580,7 @@ function parseBranch(stopAtCloseParen) {
       hasVariableQuantifier,
       hasUnboundedQuantifier,
       hasBackref,
+      hasLookaround,
       leadingUnboundedSets,
       trailingUnboundedSets,
       ambiguousAltProduct,
@@ -1661,8 +3712,23 @@ function collectPass3Receipts(batch, cliPass3Receipt, maxHexLen) {
   return receipts;
 }
 
-function evaluatePass3Receipts(pass3Receipts, violations, batch) {
+function evaluatePass3Receipts(
+  pass3Receipts,
+  violations,
+  batch,
+  canonicalPolicy = null,
+  ledgerReleaseStatus = null,
+  effectiveMode = "edit",
+) {
   if (pass3Receipts.length === 0) {
+    if (effectiveMode !== "diagnostic_noop") {
+      violations.push({
+        code: 13,
+        check: "pass3_receipt_required",
+        message:
+          'Edit batch requires an independent Pass 3 receipt (--pass3-receipt <path> or batch.pass3_receipt); self-attested step5_sha_locked_review flags alone are insufficient',
+      });
+    }
     return null;
   }
   const step5Review = isPlainObject(batch?.loop_receipts?.step5_sha_locked_review)
@@ -1684,11 +3750,28 @@ function evaluatePass3Receipts(pass3Receipts, violations, batch) {
         message: `${label}.mode must be "untangle" (got ${JSON.stringify(receipt.mode ?? null)})`,
       });
     }
-    if (receipt.refuter_context_isolated === false) {
+    if (canonicalPolicy) {
+      const receiptReleaseStatus = isNonEmptyString(receipt.release_status)
+        ? receipt.release_status.trim()
+        : null;
+      if (
+        !receiptReleaseStatus ||
+        !VALID_RELEASE_STATUSES.has(receiptReleaseStatus) ||
+        receiptReleaseStatus !== canonicalPolicy.status ||
+        (ledgerReleaseStatus && receiptReleaseStatus !== ledgerReleaseStatus)
+      ) {
+        violations.push({
+          code: 13,
+          check: "pass3_receipt_release_status_mismatch",
+          message: `${label}.release_status (${JSON.stringify(receipt.release_status ?? null)}) must match canonical policy (${JSON.stringify(canonicalPolicy.status)} from ${canonicalPolicy.ref ?? "default"}) and ledger.release_status (${JSON.stringify(ledgerReleaseStatus)})`,
+        });
+      }
+    }
+    if (receipt.refuter_context_isolated !== true) {
       violations.push({
         code: 13,
         check: "pass3_receipt_independent_review",
-        message: `${label}.refuter_context_isolated is false; Phase 4 review requires fresh independent context`,
+        message: `${label}.refuter_context_isolated must be true (got ${JSON.stringify(receipt.refuter_context_isolated ?? null)}); Phase 4 review requires fresh independent context`,
       });
     }
     if (receipt.status !== "PASS" || (receipt.exit_code !== undefined && receipt.exit_code !== 0)) {
@@ -1726,61 +3809,51 @@ function evaluatePass3Receipts(pass3Receipts, violations, batch) {
       : null;
     const recSummary = isPlainObject(receipt.summary) ? receipt.summary : null;
     const sev = isPlainObject(counters?.confirmed_by_severity) ? counters.confirmed_by_severity : null;
-    const blockingSources = [];
-    if (typeof receipt.blocking_findings === "number" && Number.isFinite(receipt.blocking_findings)) {
-      blockingSources.push(receipt.blocking_findings);
+    const explicitBlockingSources = [];
+    if (isNonNegativeInteger(receipt.blocking_findings)) {
+      explicitBlockingSources.push(receipt.blocking_findings);
     }
-    if (
-      typeof receipt.blocking_findings_count === "number" &&
-      Number.isFinite(receipt.blocking_findings_count)
-    ) {
-      blockingSources.push(receipt.blocking_findings_count);
+    if (isNonNegativeInteger(receipt.blocking_findings_count)) {
+      explicitBlockingSources.push(receipt.blocking_findings_count);
     }
-    if (
-      typeof recSummary?.blocking_findings === "number" &&
-      Number.isFinite(recSummary.blocking_findings)
-    ) {
-      blockingSources.push(recSummary.blocking_findings);
+    if (isNonNegativeInteger(recSummary?.blocking_findings)) {
+      explicitBlockingSources.push(recSummary.blocking_findings);
     }
-    if (
-      typeof recSummary?.blocking_findings_count === "number" &&
-      Number.isFinite(recSummary.blocking_findings_count)
-    ) {
-      blockingSources.push(recSummary.blocking_findings_count);
+    if (isNonNegativeInteger(recSummary?.blocking_findings_count)) {
+      explicitBlockingSources.push(recSummary.blocking_findings_count);
     }
-    if (sev && typeof sev.P0 === "number" && typeof sev.P1 === "number") {
-      blockingSources.push(sev.P0 + sev.P1);
+    if (sev && isNonNegativeInteger(sev.P0) && isNonNegativeInteger(sev.P1)) {
+      explicitBlockingSources.push(sev.P0 + sev.P1);
     }
+    let confirmedBlockingFromFindings = 0;
     if (Array.isArray(receipt.findings)) {
-      const confirmedBlocking = receipt.findings.filter((f) => {
+      confirmedBlockingFromFindings = receipt.findings.filter((f) => {
         if (!isPlainObject(f)) return false;
         if (f.verdict !== undefined && f.verdict !== "CONFIRMED_EVIDENCE") return false;
         const sevVal = f.final_severity ?? f.severity;
         return sevVal === "P0" || sevVal === "P1";
       }).length;
-      blockingSources.push(confirmedBlocking);
       if (
-        typeof receipt.blocking_findings_count === "number" &&
-        Number.isFinite(receipt.blocking_findings_count) &&
-        receipt.blocking_findings_count < confirmedBlocking
+        isNonNegativeInteger(receipt.blocking_findings_count) &&
+        receipt.blocking_findings_count < confirmedBlockingFromFindings
       ) {
         violations.push({
           code: 13,
           check: "pass3_receipt_blocking_findings_consistency",
-          message: `${label}.blocking_findings_count (${receipt.blocking_findings_count}) is lower than confirmed P0/P1 findings in findings[] (${confirmedBlocking})`,
+          message: `${label}.blocking_findings_count (${receipt.blocking_findings_count}) is lower than confirmed P0/P1 findings in findings[] (${confirmedBlockingFromFindings})`,
         });
       }
     }
 
     let blockingFindings = null;
-    if (blockingSources.length === 0) {
+    if (explicitBlockingSources.length === 0) {
       violations.push({
         code: 13,
         check: "pass3_receipt_blocking_findings",
-        message: `${label} is missing explicit numeric blocking_findings_count`,
+        message: `${label} is missing explicit non-negative integer blocking_findings_count`,
       });
     } else {
-      blockingFindings = Math.max(...blockingSources);
+      blockingFindings = Math.max(...explicitBlockingSources, confirmedBlockingFromFindings);
       if (!Number.isFinite(blockingFindings) || blockingFindings > 0) {
         violations.push({
           code: 13,
@@ -1910,6 +3983,8 @@ function evaluatePass3Receipts(pass3Receipts, violations, batch) {
       status: receipt.status,
       head_sha: receipt.head_sha,
       head_tree_oid: receipt.head_tree_oid ?? null,
+      release_status: receipt.release_status ?? null,
+      refuter_context_isolated: receipt.refuter_context_isolated === true,
       blocking_findings: blockingFindings,
       unresolved_blocking_probes: unresolvedBlockingProbes,
       preservation_passed: preservationPassed,
@@ -2330,6 +4405,12 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
     ledger.characterization_baseline_sha !== undefined && ledger.characterization_baseline_sha !== null;
   const hasBaseBranch = isNonEmptyString(ledger.base_branch);
 
+  if (!isDiagnosticNoop && !hasBaseBranch) {
+    throw new GateError(
+      2,
+      "Edit batch requires non-empty base_branch to resolve PR merge-base and canonical release_status policy",
+    );
+  }
   if (!hasBaselineSha && !hasBaseBranch) {
     throw new GateError(
       2,
@@ -2418,7 +4499,7 @@ function checkGitAncestryAndParity(repoDir, ledger, batch, opts, effectiveMode, 
     }
   }
 
-  const baseOid = prMergeBaseOid ?? baselineOid;
+  const baseOid = isDiagnosticNoop ? (prMergeBaseOid ?? baselineOid) : prMergeBaseOid;
   const baseTreeOid = baselineTreeOid ?? (baseOid ? resolveTreeOid(repoDir, baseOid) : null);
 
   // Verify base_sha / merge_base_sha on imported Pass 3 receipts when present
@@ -2520,19 +4601,24 @@ function getWorkingTreeDirtyPaths(repoDir) {
   const res = runGit(repoDir, ["status", "--porcelain=v1", "-z", "--untracked-files=all"]);
   const tokens = res.stdout.split("\0");
   const dirty = [];
+  const isScratchPath = (p) => !p || p === ".scratch" || p.startsWith(".scratch/");
   for (let i = 0; i < tokens.length; i += 1) {
     const entry = tokens[i];
     if (!entry || entry.length < 4) continue;
     const x = entry[0];
     const y = entry[1];
-    const relPath = normalizePosixPath(entry.slice(3));
+    const destPath = normalizePosixPath(entry.slice(3));
+    let srcPath = null;
     if (x === "R" || x === "C" || y === "R" || y === "C") {
+      srcPath = tokens[i + 1] ? normalizePosixPath(tokens[i + 1]) : null;
       i += 1;
     }
-    if (!relPath || relPath === ".scratch" || relPath.startsWith(".scratch/")) {
-      continue;
+    if (!isScratchPath(destPath)) {
+      dirty.push(destPath);
     }
-    dirty.push(relPath);
+    if (srcPath && !isScratchPath(srcPath)) {
+      dirty.push(srcPath);
+    }
   }
   return dirty;
 }
@@ -2670,6 +4756,51 @@ function getCommittedTreePaths(repoDir, treeSha) {
   );
 }
 
+function isProductionEnvironment(rawEnv) {
+  if (!isNonEmptyString(rawEnv)) return false;
+  const env = rawEnv.trim().toLowerCase();
+  if (/(?:staging|stage|dev|development|test|testing|qa|preprod|pre-prod|nonprod|non-prod|sandbox|local|preview|uat|canary)/i.test(env)) {
+    return false;
+  }
+  return /^prod(?:uction)?(?:[-_/:.][a-z0-9._-]+)*$/i.test(env);
+}
+
+function readJsonReceiptSingleFd(repoDir, ledgerPath, deployRef) {
+  const candidatePaths = isAbsolute(deployRef)
+    ? [deployRef]
+    : [
+        resolve(repoDir, deployRef),
+        ...(ledgerPath ? [resolve(dirname(ledgerPath), deployRef)] : []),
+      ];
+  for (const p of candidatePaths) {
+    let fd = null;
+    try {
+      fd = openSync(p, "r");
+      if (!fstatSync(fd).isFile()) {
+        continue;
+      }
+      const raw = readFileSync(fd, "utf8");
+      try {
+        const parsed = JSON.parse(raw);
+        return { found: true, validJson: isPlainObject(parsed), receipt: isPlainObject(parsed) ? parsed : null };
+      } catch {
+        return { found: true, validJson: false, receipt: null };
+      }
+    } catch {
+      continue;
+    } finally {
+      if (fd !== null) {
+        try {
+          closeSync(fd);
+        } catch {
+          // ignore close errors
+        }
+      }
+    }
+  }
+  return { found: false, validJson: false, receipt: null };
+}
+
 function checkLoopExpandContractAndChesterton(
   repoDir,
   ledger,
@@ -2687,12 +4818,49 @@ function checkLoopExpandContractAndChesterton(
   const violations = [];
   const receipts = batch.loop_receipts;
   const targetSha = shas.candidate_sha ?? shas.step3_delete_sha;
-  const prDiffBaseSha = shas.pr_merge_base_sha ?? shas.base_sha;
+  const prDiffBaseSha =
+    effectiveMode === "diagnostic_noop"
+      ? (shas.pr_merge_base_sha ?? shas.base_sha)
+      : shas.pr_merge_base_sha;
   const baselineLockSha = shas.characterization_baseline_sha ?? shas.base_sha;
   const changedFiles = getChangedFiles(repoDir, prDiffBaseSha, targetSha);
   const changedFileSet = new Set(changedFiles);
 
-  const pass3Summary = evaluatePass3Receipts(pass3Receipts, violations, batch);
+  const canonicalPolicy = resolveCanonicalReleasePolicy(
+    repoDir,
+    ledger.base_branch,
+    shas.base_branch_tip_sha,
+  );
+  if (effectiveMode !== "diagnostic_noop") {
+    if (canonicalPolicy.contradictory) {
+      violations.push({
+        code: 13,
+        check: "release_status_policy_contradiction",
+        message: `AGENTS.md at ${canonicalPolicy.ref ?? "base"} (${canonicalPolicy.sha ? canonicalPolicy.sha.slice(0, 12) : "unresolved"}) declares contradictory release_status values; failing closed to "released"`,
+      });
+    }
+    if (ledger.release_status !== canonicalPolicy.status) {
+      const originDetail = canonicalPolicy.found
+        ? canonicalPolicy.declared
+          ? `declared "${canonicalPolicy.status}" in ${canonicalPolicy.ref}:AGENTS.md`
+          : `unstated in ${canonicalPolicy.ref}:AGENTS.md (defaults to "released")`
+        : `AGENTS.md absent at ${canonicalPolicy.ref ?? "base"} (defaults to "released")`;
+      violations.push({
+        code: 13,
+        check: "release_status_policy_mismatch",
+        message: `ledger.release_status (${JSON.stringify(ledger.release_status)}) disagrees with canonical policy "${canonicalPolicy.status}" (${originDetail})`,
+      });
+    }
+  }
+
+  const pass3Summary = evaluatePass3Receipts(
+    pass3Receipts,
+    violations,
+    batch,
+    effectiveMode !== "diagnostic_noop" ? canonicalPolicy : null,
+    ledger.release_status,
+    effectiveMode,
+  );
 
   if (effectiveMode === "diagnostic_noop") {
     const dirtyPaths = allowHistoricalSha ? [] : getWorkingTreeDirtyPaths(repoDir);
@@ -2717,7 +4885,7 @@ function checkLoopExpandContractAndChesterton(
         message: `Batch "${batch.batch_id}" in mode "diagnostic_noop" requires diagnostic_reason, stop_budget.stop_reason, deferred_cold_paths[], or route_queue[]`,
       });
     }
-    return { violations, changedFiles, pass3Summary };
+    return { violations, changedFiles, pass3Summary, canonicalPolicy };
   }
 
   const hasEdits =
@@ -2909,6 +5077,13 @@ function checkLoopExpandContractAndChesterton(
       ? changedFileSet
       : new Set(getChangedFiles(repoDir, baselineLockSha, targetSha));
   for (const locked of lockedBaselineTestPaths) {
+    if (!isAllowedBaselineTestPath(locked)) {
+      violations.push({
+        code: 13,
+        check: "locked_baseline_tests_non_test_path",
+        message: `Locked characterization baseline path "${locked}" is not a recognized test or fixture path`,
+      });
+    }
     const existsAtBase = runGit(repoDir, ["ls-tree", "-z", baselineLockSha, "--", locked], {
       allowFail: true,
     });
@@ -2955,9 +5130,14 @@ function checkLoopExpandContractAndChesterton(
     }
   }
 
-  // Release-status vs Expand-Contract guard
+  // Release-status vs Expand-Contract guard (always enforce against strict canonical policy!)
+  const effectiveReleaseStatus =
+    canonicalPolicy.status === "released" || ledger.release_status === "released"
+      ? "released"
+      : "pre-release";
+
   if (
-    ledger.release_status === "pre-release" &&
+    effectiveReleaseStatus === "pre-release" &&
     batch.expand_contract_stage !== "in_place_prerelease"
   ) {
     const hasExplicitPromise =
@@ -2973,30 +5153,32 @@ function checkLoopExpandContractAndChesterton(
   }
 
   const isContractGoverned =
-    ledger.release_status === "released" ||
+    effectiveReleaseStatus === "released" ||
     batch.explicit_contract_promise === true ||
     isNonEmptyString(batch.explicit_contract_promise_ref);
 
-  if (ledger.release_status === "released" && batch.expand_contract_stage === "in_place_prerelease") {
+  if (isContractGoverned && batch.expand_contract_stage === "in_place_prerelease") {
     for (const relPath of changedFiles) {
       const kind = classifyReleasedContractPath(repoDir, prDiffBaseSha, targetSha, relPath);
       if (kind !== null) {
         violations.push({
           code: 13,
           check: "released_expand_contract_required",
-          message: `release_status is "released" and diff touches ${kind} "${relPath}"; expand_contract_stage "in_place_prerelease" is forbidden (use expand/backfill/switch/contract)`,
+          message: `release_status is "${effectiveReleaseStatus}"${batch.explicit_contract_promise ? " (explicit_contract_promise)" : ""} and diff touches ${kind} "${relPath}"; expand_contract_stage "in_place_prerelease" is forbidden (use expand/backfill/switch/relax_legacy_constraints/stop_legacy_writes/contract)`,
         });
       }
     }
   }
 
-  // Under released (or explicit contract promise), reject destructive DDL & public contract/SDK removals during expand/backfill/switch
-  if (
-    isContractGoverned &&
-    (batch.expand_contract_stage === "expand" ||
-      batch.expand_contract_stage === "backfill" ||
-      batch.expand_contract_stage === "switch")
-  ) {
+  // Under released (or explicit contract promise), reject destructive DDL & public contract/SDK removals during pre-contract stages
+  const isPreContractStage =
+    batch.expand_contract_stage === "expand" ||
+    batch.expand_contract_stage === "backfill" ||
+    batch.expand_contract_stage === "switch" ||
+    batch.expand_contract_stage === "relax_legacy_constraints" ||
+    batch.expand_contract_stage === "stop_legacy_writes";
+  const allowConstraintRelaxation = batch.expand_contract_stage === "relax_legacy_constraints";
+  if (isContractGoverned && isPreContractStage) {
     const deletedSet = new Set(deletedFiles);
     const hasHumanMigrationJudgment =
       isNonEmptyString(batch.migration_judgment_ref) ||
@@ -3053,22 +5235,32 @@ function checkLoopExpandContractAndChesterton(
           const parsed = extractCreateTableColumns(s);
           if (parsed) beforeTables.set(parsed.tableName, parsed.cols);
         }
+        const afterTables = new Map();
         for (const s of afterStmts) {
           const parsed = extractCreateTableColumns(s);
-          if (parsed && beforeTables.has(parsed.tableName)) {
-            const oldCols = beforeTables.get(parsed.tableName);
-            const droppedCols = [...oldCols].filter((c) => !parsed.cols.has(c));
-            if (droppedCols.length > 0) {
-              violations.push({
-                code: 13,
-                check: "released_destructive_ddl_in_expand",
-                message: `Declarative DDL "${relPath}" drops column(s) (${droppedCols.join(", ")}) from table "${parsed.tableName}" during stage "${batch.expand_contract_stage}"`,
-              });
-            }
+          if (parsed) afterTables.set(parsed.tableName, parsed.cols);
+        }
+        for (const [tableName, oldCols] of beforeTables.entries()) {
+          if (!afterTables.has(tableName)) {
+            violations.push({
+              code: 13,
+              check: "released_destructive_ddl_in_expand",
+              message: `Declarative DDL "${relPath}" drops table "${tableName}" during stage "${batch.expand_contract_stage}"`,
+            });
+            continue;
+          }
+          const newCols = afterTables.get(tableName);
+          const droppedCols = [...oldCols].filter((c) => !newCols.has(c));
+          if (droppedCols.length > 0) {
+            violations.push({
+              code: 13,
+              check: "released_destructive_ddl_in_expand",
+              message: `Declarative DDL "${relPath}" drops column(s) (${droppedCols.join(", ")}) from table "${tableName}" during stage "${batch.expand_contract_stage}"`,
+            });
           }
         }
         for (const stmt of added) {
-          const cls = classifySqlStatementForExpand(stmt);
+          const cls = classifySqlStatementForExpand(stmt, { allowConstraintRelaxation });
           if (cls === "destructive") {
             violations.push({
               code: 13,
@@ -3087,7 +5279,9 @@ function checkLoopExpandContractAndChesterton(
       }
 
       if (kind === "ddl" && /\.(?:py|rb|[mc]?[jt]s)$/i.test(relPath)) {
-        const hits = inspectCodeMigrationDestructiveOps(repoDir, prDiffBaseSha, targetSha, relPath);
+        const hits = inspectCodeMigrationDestructiveOps(repoDir, prDiffBaseSha, targetSha, relPath, {
+          allowConstraintRelaxation,
+        });
         if (hits.length > 0) {
           violations.push({
             code: 13,
@@ -3096,6 +5290,218 @@ function checkLoopExpandContractAndChesterton(
           });
         }
       }
+    }
+  }
+
+  // Released (or explicitly promised) Phase 4 stage 1: relax_legacy_constraints requires grounded backfill + switch production proof
+  if (batch.expand_contract_stage === "relax_legacy_constraints" && isContractGoverned) {
+    const proof = isPlainObject(batch.phase4_proof)
+      ? batch.phase4_proof
+      : isPlainObject(batch.contract_proof)
+        ? batch.contract_proof
+        : batch;
+    const missing = [];
+    const transitionId = isNonEmptyString(proof.transition_id)
+      ? proof.transition_id.trim()
+      : isNonEmptyString(batch.transition_id)
+        ? batch.transition_id.trim()
+        : null;
+    if (!transitionId) {
+      missing.push("non-empty transition_id tying constraint relaxation to its logical transition");
+    }
+    if (proof.backfill_verified !== true && proof.backfill_completed !== true) {
+      missing.push("backfill_verified === true (or backfill_completed === true)");
+    }
+    if (proof.switch_verified !== true) {
+      missing.push("switch_verified === true");
+    }
+    const deployRef = isNonEmptyString(proof.deployment_proof_ref)
+      ? proof.deployment_proof_ref.trim()
+      : isNonEmptyString(proof.rollout_proof_ref)
+        ? proof.rollout_proof_ref.trim()
+        : isNonEmptyString(proof.switch_proof_ref)
+          ? proof.switch_proof_ref.trim()
+          : null;
+    if (!deployRef) {
+      missing.push("resolvable deployment_proof_ref JSON receipt proving backfill + production switch");
+    } else {
+      const loaded = readJsonReceiptSingleFd(repoDir, ledgerPath, deployRef);
+      if (!loaded.found) {
+        missing.push(`deployment_proof_ref "${deployRef}" could not be resolved to an existing receipt file`);
+      } else if (!loaded.validJson || !loaded.receipt) {
+        missing.push(`deployment_proof_ref "${deployRef}" must contain a valid JSON object`);
+      } else {
+        const deployReceipt = loaded.receipt;
+        if (transitionId && deployReceipt.transition_id !== transitionId) {
+          missing.push(
+            `deployment receipt transition_id (${JSON.stringify(deployReceipt.transition_id ?? null)}) must match "${transitionId}"`,
+          );
+        }
+        const rawExpandSha =
+          deployReceipt.expand_sha ?? deployReceipt.deployed_sha ?? deployReceipt.deployed_revision ?? null;
+        const receiptExpandOid = resolveCommitOid(repoDir, rawExpandSha, { requireCommitObject: true });
+        if (
+          !receiptExpandOid ||
+          !shas.pr_merge_base_sha ||
+          !isAncestor(repoDir, receiptExpandOid, shas.pr_merge_base_sha) ||
+          receiptExpandOid === targetSha
+        ) {
+          missing.push(
+            `deployment receipt expand_sha (${JSON.stringify(rawExpandSha)}) must resolve to a prior deployed commit already merged into base_branch`,
+          );
+        }
+        if (!isProductionEnvironment(deployReceipt.target_environment) || deployReceipt.staging_only === true || proof.staging_only === true) {
+          missing.push(
+            `deployment receipt target_environment (${JSON.stringify(deployReceipt.target_environment ?? null)}) must be an explicit production environment (staging-only proof is insufficient)`,
+          );
+        }
+        if (
+          deployReceipt.backfill_verified !== true &&
+          deployReceipt.backfill_completed !== true &&
+          !isNonEmptyString(deployReceipt.backfill_observation)
+        ) {
+          missing.push("deployment receipt backfill_verified === true (or non-empty backfill_observation)");
+        }
+        if (deployReceipt.switch_verified !== true || !isNonEmptyString(deployReceipt.switch_observation)) {
+          missing.push("deployment receipt switch_verified === true and non-empty switch_observation");
+        }
+        try {
+          const switchMs = parseStrictRfc3339Ms(
+            deployReceipt.switch_verified_at_utc,
+            "deployment receipt switch_verified_at_utc",
+          );
+          if (switchMs > nowMs + MAX_CLOCK_SKEW_MS) {
+            missing.push("deployment receipt switch_verified_at_utc cannot be in the future");
+          }
+        } catch {
+          missing.push("deployment receipt valid switch_verified_at_utc timestamp");
+        }
+      }
+    }
+    if (missing.length > 0) {
+      violations.push({
+        code: 13,
+        check: "released_relax_constraints_prerequisites_required",
+        message: `relax_legacy_constraints batch "${batch.batch_id}" under release_status "${effectiveReleaseStatus}" lacks grounded backfill+switch production proof: ${missing.join("; ")}`,
+      });
+    }
+  }
+
+  // Released (or explicitly promised) Phase 4 stage 2: stop_legacy_writes requires stopped-writers proof & explicit rollback point-of-no-return
+  if (batch.expand_contract_stage === "stop_legacy_writes" && isContractGoverned) {
+    const proof = isPlainObject(batch.phase4_proof)
+      ? batch.phase4_proof
+      : isPlainObject(batch.contract_proof)
+        ? batch.contract_proof
+        : batch;
+    const missing = [];
+    const transitionId = isNonEmptyString(proof.transition_id)
+      ? proof.transition_id.trim()
+      : isNonEmptyString(batch.transition_id)
+        ? batch.transition_id.trim()
+        : null;
+    if (!transitionId) {
+      missing.push("non-empty transition_id tying stop_legacy_writes to its logical transition");
+    }
+    if (
+      proof.legacy_constraints_relaxed !== true &&
+      !isNonEmptyString(proof.legacy_constraints_na_reason)
+    ) {
+      missing.push("legacy_constraints_relaxed === true (or explicit legacy_constraints_na_reason)");
+    }
+    if (proof.legacy_writers_stopped !== true && proof.drain_completed !== true) {
+      missing.push("legacy_writers_stopped === true (or drain_completed === true)");
+    }
+    let rollbackPonr = isNonEmptyString(proof.rollback_point_of_no_return)
+      ? proof.rollback_point_of_no_return.trim()
+      : isNonEmptyString(proof.point_of_no_return)
+        ? proof.point_of_no_return.trim()
+        : null;
+
+    const deployRef = isNonEmptyString(proof.deployment_proof_ref)
+      ? proof.deployment_proof_ref.trim()
+      : isNonEmptyString(proof.rollout_proof_ref)
+        ? proof.rollout_proof_ref.trim()
+        : isNonEmptyString(proof.drain_proof_ref)
+          ? proof.drain_proof_ref.trim()
+          : null;
+    if (!deployRef) {
+      missing.push("resolvable deployment_proof_ref JSON receipt verifying legacy writers stopped in production");
+    } else {
+      const loaded = readJsonReceiptSingleFd(repoDir, ledgerPath, deployRef);
+      if (!loaded.found) {
+        missing.push(`deployment_proof_ref "${deployRef}" could not be resolved to an existing receipt file`);
+      } else if (!loaded.validJson || !loaded.receipt) {
+        missing.push(`deployment_proof_ref "${deployRef}" must contain a valid JSON object`);
+      } else {
+        const deployReceipt = loaded.receipt;
+        if (transitionId && deployReceipt.transition_id !== transitionId) {
+          missing.push(
+            `deployment receipt transition_id (${JSON.stringify(deployReceipt.transition_id ?? null)}) must match "${transitionId}"`,
+          );
+        }
+        const rawExpandSha =
+          deployReceipt.expand_sha ?? deployReceipt.deployed_sha ?? deployReceipt.deployed_revision ?? null;
+        const receiptExpandOid = resolveCommitOid(repoDir, rawExpandSha, { requireCommitObject: true });
+        if (
+          !receiptExpandOid ||
+          !shas.pr_merge_base_sha ||
+          !isAncestor(repoDir, receiptExpandOid, shas.pr_merge_base_sha) ||
+          receiptExpandOid === targetSha
+        ) {
+          missing.push(
+            `deployment receipt expand_sha (${JSON.stringify(rawExpandSha)}) must resolve to a prior deployed commit already merged into base_branch`,
+          );
+        }
+        if (!isProductionEnvironment(deployReceipt.target_environment) || deployReceipt.staging_only === true || proof.staging_only === true) {
+          missing.push(
+            `deployment receipt target_environment (${JSON.stringify(deployReceipt.target_environment ?? null)}) must be an explicit production environment (staging-only proof is insufficient)`,
+          );
+        }
+        if (deployReceipt.switch_verified !== true || !isNonEmptyString(deployReceipt.switch_observation)) {
+          missing.push("deployment receipt switch_verified === true and non-empty switch_observation");
+        }
+        try {
+          const switchMs = parseStrictRfc3339Ms(
+            deployReceipt.switch_verified_at_utc,
+            "deployment receipt switch_verified_at_utc",
+          );
+          if (switchMs > nowMs + MAX_CLOCK_SKEW_MS) {
+            missing.push("deployment receipt switch_verified_at_utc cannot be in the future");
+          }
+        } catch {
+          missing.push("deployment receipt valid switch_verified_at_utc timestamp");
+        }
+        const writersStopped =
+          deployReceipt.legacy_writers_stopped === true || deployReceipt.drain_completed === true;
+        const stoppedObs = isNonEmptyString(deployReceipt.legacy_writers_stopped_observation)
+          ? deployReceipt.legacy_writers_stopped_observation.trim()
+          : isNonEmptyString(deployReceipt.drain_observation)
+            ? deployReceipt.drain_observation.trim()
+            : null;
+        if (!writersStopped || !stoppedObs) {
+          missing.push(
+            "deployment receipt legacy_writers_stopped === true (or drain_completed === true) with non-empty observation",
+          );
+        }
+        if (!rollbackPonr) {
+          rollbackPonr = isNonEmptyString(deployReceipt.rollback_point_of_no_return)
+            ? deployReceipt.rollback_point_of_no_return.trim()
+            : isNonEmptyString(deployReceipt.point_of_no_return)
+              ? deployReceipt.point_of_no_return.trim()
+              : null;
+        }
+      }
+    }
+    if (!rollbackPonr) {
+      missing.push("non-empty rollback_point_of_no_return naming the first new-only write closing N-1 rollback");
+    }
+    if (missing.length > 0) {
+      violations.push({
+        code: 13,
+        check: "released_stop_legacy_writes_prerequisites_required",
+        message: `stop_legacy_writes batch "${batch.batch_id}" under release_status "${effectiveReleaseStatus}" lacks stopped-writers / rollback point-of-no-return proof: ${missing.join("; ")}`,
+      });
     }
   }
 
@@ -3130,10 +5536,12 @@ function checkLoopExpandContractAndChesterton(
           if (
             priorBatch.expand_contract_stage !== "expand" &&
             priorBatch.expand_contract_stage !== "backfill" &&
-            priorBatch.expand_contract_stage !== "switch"
+            priorBatch.expand_contract_stage !== "switch" &&
+            priorBatch.expand_contract_stage !== "relax_legacy_constraints" &&
+            priorBatch.expand_contract_stage !== "stop_legacy_writes"
           ) {
             missing.push(
-              `expand_batch_id "${expandBatchId}" must be a prior expand/backfill/switch batch (got stage "${priorBatch.expand_contract_stage}")`,
+              `expand_batch_id "${expandBatchId}" must be a prior expand/backfill/switch/relax_legacy_constraints/stop_legacy_writes batch (got stage "${priorBatch.expand_contract_stage}")`,
             );
           }
           if (priorBatch.pr_status !== "MERGED") {
@@ -3158,9 +5566,14 @@ function checkLoopExpandContractAndChesterton(
               priorBatch.loop_receipts.step1_migrate_sha)
             : null;
           const priorOid = resolveCommitOid(repoDir, priorRawSha, { requireCommitObject: true });
-          if (!priorOid || !isAncestor(repoDir, priorOid, shas.step1_migrate_sha) || priorOid === targetSha) {
+          if (
+            !priorOid ||
+            !shas.pr_merge_base_sha ||
+            !isAncestor(repoDir, priorOid, shas.pr_merge_base_sha) ||
+            priorOid === targetSha
+          ) {
             missing.push(
-              `prior batch "${expandBatchId}" commit (${JSON.stringify(priorRawSha)}) must resolve to a git commit strictly preceding contract`,
+              `prior batch "${expandBatchId}" commit (${JSON.stringify(priorRawSha)}) must resolve to a git commit already merged into base_branch before this contract PR`,
             );
           } else {
             resolvedPriorExpandOid = priorOid;
@@ -3187,87 +5600,83 @@ function checkLoopExpandContractAndChesterton(
     if (!deployRef) {
       missing.push("resolvable deployment_proof_ref JSON receipt");
     } else {
-      const candidatePaths = isAbsolute(deployRef)
-        ? [deployRef]
-        : [
-            resolve(repoDir, deployRef),
-            ...(ledgerPath ? [resolve(dirname(ledgerPath), deployRef)] : []),
-          ];
-      const existingPath = candidatePaths.find((p) => existsSync(p) && statSync(p).isFile());
-      if (!existingPath) {
+      const loaded = readJsonReceiptSingleFd(repoDir, ledgerPath, deployRef);
+      if (!loaded.found) {
         missing.push(`deployment_proof_ref "${deployRef}" could not be resolved to an existing receipt file`);
+      } else if (!loaded.validJson || !loaded.receipt) {
+        missing.push(`deployment_proof_ref "${deployRef}" must contain a valid JSON object`);
       } else {
-        let deployReceipt = null;
-        try {
-          deployReceipt = JSON.parse(readFileSync(existingPath, "utf8"));
-        } catch {
-          deployReceipt = null;
+        const deployReceipt = loaded.receipt;
+        if (transitionId && deployReceipt.transition_id !== transitionId) {
+          missing.push(
+            `deployment receipt transition_id (${JSON.stringify(deployReceipt.transition_id ?? null)}) must match "${transitionId}"`,
+          );
         }
-        if (!isPlainObject(deployReceipt)) {
-          missing.push(`deployment_proof_ref "${deployRef}" must contain a valid JSON object`);
-        } else {
-          if (transitionId && deployReceipt.transition_id !== transitionId) {
-            missing.push(
-              `deployment receipt transition_id (${JSON.stringify(deployReceipt.transition_id ?? null)}) must match "${transitionId}"`,
-            );
+        const rawExpandSha =
+          deployReceipt.expand_sha ??
+          deployReceipt.deployed_sha ??
+          deployReceipt.deployed_revision ??
+          null;
+        const receiptExpandOid = resolveCommitOid(repoDir, rawExpandSha, {
+          requireCommitObject: true,
+        });
+        if (
+          !receiptExpandOid ||
+          !shas.pr_merge_base_sha ||
+          !isAncestor(repoDir, receiptExpandOid, shas.pr_merge_base_sha) ||
+          receiptExpandOid === targetSha
+        ) {
+          missing.push(
+            `deployment receipt expand_sha (${JSON.stringify(rawExpandSha)}) must resolve to a prior deployed commit already merged into base_branch (unmerged same-PR expand_sha is forbidden)`,
+          );
+        } else if (resolvedPriorExpandOid && receiptExpandOid !== resolvedPriorExpandOid) {
+          missing.push(
+            `deployment receipt expand_sha (${receiptExpandOid.slice(0, 12)}) does not match prior expand batch commit (${resolvedPriorExpandOid.slice(0, 12)})`,
+          );
+        }
+        if (!isProductionEnvironment(deployReceipt.target_environment) || deployReceipt.staging_only === true || proof.staging_only === true) {
+          missing.push(
+            `deployment receipt target_environment (${JSON.stringify(deployReceipt.target_environment ?? null)}) must be an explicit production environment (staging-only verification is insufficient for contract drops)`,
+          );
+        }
+        if (
+          deployReceipt.legacy_writes_stopped === false ||
+          deployReceipt.legacy_writers_stopped === false
+        ) {
+          missing.push("deployment receipt reports legacy writers are not stopped");
+        }
+        if (deployReceipt.switch_verified !== true || !isNonEmptyString(deployReceipt.switch_observation)) {
+          missing.push("deployment receipt switch_verified === true and non-empty switch_observation");
+        }
+        if (deployReceipt.drain_completed !== true || !isNonEmptyString(deployReceipt.drain_observation)) {
+          missing.push("deployment receipt drain_completed === true and non-empty drain_observation");
+        }
+        let switchMs = null;
+        let drainMs = null;
+        try {
+          switchMs = parseStrictRfc3339Ms(
+            deployReceipt.switch_verified_at_utc,
+            "deployment receipt switch_verified_at_utc",
+          );
+          if (switchMs > nowMs + MAX_CLOCK_SKEW_MS) {
+            missing.push("deployment receipt switch_verified_at_utc cannot be in the future");
           }
-          const rawExpandSha =
-            deployReceipt.expand_sha ??
-            deployReceipt.deployed_sha ??
-            deployReceipt.deployed_revision ??
-            null;
-          const receiptExpandOid = resolveCommitOid(repoDir, rawExpandSha, {
-            requireCommitObject: true,
-          });
-          if (
-            !receiptExpandOid ||
-            !isAncestor(repoDir, receiptExpandOid, shas.step1_migrate_sha) ||
-            receiptExpandOid === targetSha
-          ) {
-            missing.push(
-              `deployment receipt expand_sha (${JSON.stringify(rawExpandSha)}) must resolve to an ancestral deployed commit strictly preceding contract`,
-            );
-          } else if (resolvedPriorExpandOid && receiptExpandOid !== resolvedPriorExpandOid) {
-            missing.push(
-              `deployment receipt expand_sha (${receiptExpandOid.slice(0, 12)}) does not match prior expand batch commit (${resolvedPriorExpandOid.slice(0, 12)})`,
-            );
+        } catch {
+          missing.push("deployment receipt valid switch_verified_at_utc timestamp");
+        }
+        try {
+          drainMs = parseStrictRfc3339Ms(
+            deployReceipt.drain_completed_at_utc,
+            "deployment receipt drain_completed_at_utc",
+          );
+          if (drainMs > nowMs + MAX_CLOCK_SKEW_MS) {
+            missing.push("deployment receipt drain_completed_at_utc cannot be in the future");
           }
-          if (!isNonEmptyString(deployReceipt.target_environment)) {
-            missing.push("deployment receipt target_environment");
-          }
-          if (deployReceipt.switch_verified !== true || !isNonEmptyString(deployReceipt.switch_observation)) {
-            missing.push("deployment receipt switch_verified === true and non-empty switch_observation");
-          }
-          if (deployReceipt.drain_completed !== true || !isNonEmptyString(deployReceipt.drain_observation)) {
-            missing.push("deployment receipt drain_completed === true and non-empty drain_observation");
-          }
-          let switchMs = null;
-          let drainMs = null;
-          try {
-            switchMs = parseStrictRfc3339Ms(
-              deployReceipt.switch_verified_at_utc,
-              "deployment receipt switch_verified_at_utc",
-            );
-            if (switchMs > nowMs + MAX_CLOCK_SKEW_MS) {
-              missing.push("deployment receipt switch_verified_at_utc cannot be in the future");
-            }
-          } catch {
-            missing.push("deployment receipt valid switch_verified_at_utc timestamp");
-          }
-          try {
-            drainMs = parseStrictRfc3339Ms(
-              deployReceipt.drain_completed_at_utc,
-              "deployment receipt drain_completed_at_utc",
-            );
-            if (drainMs > nowMs + MAX_CLOCK_SKEW_MS) {
-              missing.push("deployment receipt drain_completed_at_utc cannot be in the future");
-            }
-          } catch {
-            missing.push("deployment receipt valid drain_completed_at_utc timestamp");
-          }
-          if (switchMs !== null && drainMs !== null && drainMs < switchMs) {
-            missing.push("deployment receipt drain_completed_at_utc cannot precede switch_verified_at_utc");
-          }
+        } catch {
+          missing.push("deployment receipt valid drain_completed_at_utc timestamp");
+        }
+        if (switchMs !== null && drainMs !== null && drainMs < switchMs) {
+          missing.push("deployment receipt drain_completed_at_utc cannot precede switch_verified_at_utc");
         }
       }
     }
@@ -3286,7 +5695,10 @@ function checkLoopExpandContractAndChesterton(
     (d) => d.tier === "tier2_quarantined",
   );
   const needsTreePaths =
-    allowlist.exact.size > 0 || allowlist.prefixes.length > 0 || hasQuarantinedDeletions;
+    allowlist.exact.size > 0 ||
+    allowlist.prefixes.length > 0 ||
+    allowlist.scoped.size > 0 ||
+    hasQuarantinedDeletions;
   const committedPaths = needsTreePaths ? getCommittedTreePaths(repoDir, targetSha) : null;
 
   if (committedPaths) {
@@ -3297,6 +5709,26 @@ function checkLoopExpandContractAndChesterton(
           check: "quarantine_allowlist_missing_path",
           message: `Quarantine allowlist path "${exactPath}" does not exist at ${targetSha.slice(0, 12)}; quarantined code must remain on disk until explicitly deleted`,
         });
+      }
+    }
+    for (const [scopedPath, syms] of allowlist.scoped.entries()) {
+      if (!committedPaths.has(scopedPath)) {
+        violations.push({
+          code: 13,
+          check: "quarantine_allowlist_missing_path",
+          message: `Quarantine allowlist path "${scopedPath}" does not exist at ${targetSha.slice(0, 12)}; quarantined code must remain on disk until explicitly deleted`,
+        });
+      } else {
+        const blobText = readCommittedText(repoDir, targetSha, scopedPath);
+        for (const sym of syms) {
+          if (blobText === null || !blobRetainsSymbol(blobText, scopedPath, sym)) {
+            violations.push({
+              code: 13,
+              check: "quarantine_symbol_missing",
+              message: `Quarantine allowlist symbol "${sym}" was not found in non-comment code of "${scopedPath}" at ${targetSha.slice(0, 12)}`,
+            });
+          }
+        }
       }
     }
     for (const prefix of allowlist.prefixes) {
@@ -3338,16 +5770,28 @@ function checkLoopExpandContractAndChesterton(
         message: `Tier-2 deletion "${del.symbol}" (${del.path}, tier=${del.tier}) requires tier2_quarantined or tier2_telemetry_proven with non-empty telemetry_proof_ref`,
       });
     }
-    if (isQuarantined && committedPaths && !committedPaths.has(normalizePosixPath(del.path))) {
-      violations.push({
-        code: 13,
-        check: "quarantine_path_missing",
-        message: `Tier-2 quarantined path "${del.path}" (${del.symbol}) does not exist at ${targetSha.slice(0, 12)}; physically deleted code cannot be labeled tier2_quarantined`,
-      });
+    if (isQuarantined && committedPaths) {
+      const normDelPath = normalizePosixPath(del.path);
+      if (!committedPaths.has(normDelPath)) {
+        violations.push({
+          code: 13,
+          check: "quarantine_path_missing",
+          message: `Tier-2 quarantined path "${del.path}" (${del.symbol}) does not exist at ${targetSha.slice(0, 12)}; physically deleted code cannot be labeled tier2_quarantined`,
+        });
+      } else {
+        const blobText = readCommittedText(repoDir, targetSha, normDelPath);
+        if (blobText === null || !blobRetainsSymbol(blobText, normDelPath, del.symbol)) {
+          violations.push({
+            code: 13,
+            check: "quarantine_symbol_missing",
+            message: `Tier-2 quarantined symbol "${del.symbol}" was not found in non-comment code of "${del.path}" at ${targetSha.slice(0, 12)}; physically deleted symbols cannot be labeled tier2_quarantined`,
+          });
+        }
+      }
     }
   }
 
-  return { violations, changedFiles, pass3Summary };
+  return { violations, changedFiles, pass3Summary, canonicalPolicy };
 }
 
 const MAX_SCAN_FILE_BYTES = 2 * 1024 * 1024;
@@ -3452,9 +5896,71 @@ function readGitBlobsInBatches(repoDir, candidates, onBlob) {
   }
 }
 
+function stripSourceCommentsForSymbolCheck(text, relPath) {
+  const hashComments = /\.(?:py|rb|sh|bash|zsh|ya?ml|toml|pl|r|conf|ini)$/i.test(relPath);
+  const sqlComments = /\.sql$/i.test(relPath);
+  if (sqlComments) {
+    return stripSqlCommentsAndLiterals(text);
+  }
+  let out = "";
+  let i = 0;
+  let inString = null;
+  while (i < text.length) {
+    const ch = text[i];
+    const next = text[i + 1];
+    if (inString) {
+      out += ch;
+      if (ch === "\\" && i + 1 < text.length) {
+        out += text[i + 1];
+        i += 2;
+        continue;
+      }
+      if (ch === inString) {
+        inString = null;
+      }
+      i += 1;
+      continue;
+    }
+    if (ch === "'" || ch === '"' || ch === "`") {
+      inString = ch;
+      out += ch;
+      i += 1;
+      continue;
+    }
+    if (!hashComments && ch === "/" && next === "/") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      continue;
+    }
+    if (!hashComments && ch === "/" && next === "*") {
+      i += 2;
+      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) i += 1;
+      i = Math.min(text.length, i + 2);
+      out += " ";
+      continue;
+    }
+    if (hashComments && ch === "#") {
+      while (i < text.length && text[i] !== "\n") i += 1;
+      continue;
+    }
+    out += ch;
+    i += 1;
+  }
+  return out;
+}
+
+function blobRetainsSymbol(blobText, relPath, symbol) {
+  if (!isNonEmptyString(symbol) || typeof blobText !== "string") return false;
+  const stripped = stripSourceCommentsForSymbolCheck(blobText, relPath);
+  const sym = symbol.trim();
+  const escaped = sym.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const startBoundary = /^[A-Za-z0-9_$]/.test(sym) ? "(?<![A-Za-z0-9_$])" : "";
+  const endBoundary = /[A-Za-z0-9_$]$/.test(sym) ? "(?![A-Za-z0-9_$])" : "";
+  return new RegExp(`${startBoundary}${escaped}${endBoundary}`).test(stripped);
+}
+
 function loadQuarantineAllowlist(allowlistPath) {
   if (!allowlistPath) {
-    return { exact: new Set(), prefixes: [] };
+    return { exact: new Set(), prefixes: [], scoped: new Map() };
   }
   const raw = readJsonFile(allowlistPath, "quarantine-allowlist");
   let entries;
@@ -3463,25 +5969,73 @@ function loadQuarantineAllowlist(allowlistPath) {
   } else if (isPlainObject(raw) && Array.isArray(raw.paths)) {
     entries = raw.paths;
   } else if (isPlainObject(raw) && Array.isArray(raw.entries)) {
-    entries = raw.entries.map((e) => (isPlainObject(e) ? e.path : e));
+    entries = raw.entries;
   } else {
     throw new GateError(
       2,
-      'quarantine-allowlist must be a JSON array of paths or an object with a "paths" array',
+      'quarantine-allowlist must be a JSON array or an object with a "paths" or "entries" array',
     );
   }
 
   const exact = new Set();
   const prefixes = [];
+  const scoped = new Map();
+
+  function addScoped(normPath, sym) {
+    if (!isNonEmptyString(sym)) {
+      throw new GateError(2, `quarantine-allowlist symbol for "${normPath}" must be a non-empty string`);
+    }
+    let set = scoped.get(normPath);
+    if (!set) {
+      set = new Set();
+      scoped.set(normPath, set);
+    }
+    set.add(sym.trim());
+  }
+
   for (let i = 0; i < entries.length; i += 1) {
-    const norm = canonicalizeUserRepoRelPath(entries[i], `quarantine-allowlist entry [${i}]`);
+    const item = entries[i];
+    if (isPlainObject(item)) {
+      const norm = canonicalizeUserRepoRelPath(item.path, `quarantine-allowlist entry [${i}].path`);
+      const hasSingleSym = item.symbol !== undefined && item.symbol !== null;
+      const hasMultiSyms = Array.isArray(item.symbols);
+      if (hasSingleSym || hasMultiSyms) {
+        if (norm.endsWith("/")) {
+          throw new GateError(2, `quarantine-allowlist symbol-scoped entry [${i}] cannot use a directory prefix: ${JSON.stringify(item.path)}`);
+        }
+        if (hasSingleSym) addScoped(norm, item.symbol);
+        if (hasMultiSyms) {
+          if (item.symbols.length === 0) {
+            throw new GateError(2, `quarantine-allowlist entry [${i}].symbols must be non-empty`);
+          }
+          for (const s of item.symbols) addScoped(norm, s);
+        }
+      } else if (norm.endsWith("/")) {
+        prefixes.push(norm);
+      } else {
+        exact.add(norm);
+      }
+      continue;
+    }
+    if (typeof item === "string" && item.includes("::")) {
+      const sepIdx = item.indexOf("::");
+      const pathPart = item.slice(0, sepIdx);
+      const symPart = item.slice(sepIdx + 2);
+      const norm = canonicalizeUserRepoRelPath(pathPart, `quarantine-allowlist entry [${i}]`);
+      if (norm.endsWith("/")) {
+        throw new GateError(2, `quarantine-allowlist symbol-scoped entry [${i}] cannot use a directory prefix: ${JSON.stringify(item)}`);
+      }
+      addScoped(norm, symPart);
+      continue;
+    }
+    const norm = canonicalizeUserRepoRelPath(item, `quarantine-allowlist entry [${i}]`);
     if (norm.endsWith("/")) {
       prefixes.push(norm);
     } else {
       exact.add(norm);
     }
   }
-  return { exact, prefixes };
+  return { exact, prefixes, scoped };
 }
 
 function isQuarantinedPath(relPath, allowlist) {
@@ -3506,6 +6060,9 @@ function decodeSourceBlobText(blobBuf) {
   const probeLen = Math.min(blobBuf.length, 8192);
   if (blobBuf.subarray(0, probeLen).includes(0x00)) {
     return null;
+  }
+  if (blobBuf.length >= 3 && blobBuf[0] === 0xef && blobBuf[1] === 0xbb && blobBuf[2] === 0xbf) {
+    return blobBuf.subarray(3).toString("utf8");
   }
   return blobBuf.toString("utf8");
 }
@@ -3561,6 +6118,20 @@ function scanLegacyPatterns(
   const matches = [];
   const candidates = [];
 
+  const batchQuarantinedByPath = new Map();
+  if (Array.isArray(batch?.chesterton_deletions)) {
+    for (const del of batch.chesterton_deletions) {
+      if (del.tier !== "tier2_quarantined") continue;
+      const p = normalizePosixPath(del.path);
+      let syms = batchQuarantinedByPath.get(p);
+      if (!syms) {
+        syms = new Set();
+        batchQuarantinedByPath.set(p, syms);
+      }
+      syms.add(del.symbol);
+    }
+  }
+
   for (const entry of entries) {
     const tabIdx = entry.indexOf("\t");
     if (tabIdx === -1) continue;
@@ -3570,7 +6141,16 @@ function scanLegacyPatterns(
     const relPath = normalizePosixPath(entry.slice(tabIdx + 1));
 
     if (skipRelPaths.has(relPath)) continue;
-    if (isQuarantinedPath(relPath, allowlist)) {
+    const explicitScopedSyms = allowlist.scoped.get(relPath) ?? null;
+    const pathAllowlisted = isQuarantinedPath(relPath, allowlist);
+    const batchScopedSyms = batchQuarantinedByPath.get(relPath) ?? null;
+    let allowedSymbols = null;
+    if (explicitScopedSyms || (pathAllowlisted && batchScopedSyms)) {
+      allowedSymbols = new Set([
+        ...(explicitScopedSyms ?? []),
+        ...(pathAllowlisted && batchScopedSyms ? batchScopedSyms : []),
+      ]);
+    } else if (pathAllowlisted) {
       filesSkippedQuarantine += 1;
       continue;
     }
@@ -3590,7 +6170,7 @@ function scanLegacyPatterns(
       if (skippedBinaryPaths.length < 50) skippedBinaryPaths.push(relPath);
       continue;
     }
-    candidates.push({ relPath, oid, size });
+    candidates.push({ relPath, oid, size, allowedSymbols });
   }
 
   readGitBlobsInBatches(repoDir, candidates, (item, blobBuf) => {
@@ -3615,18 +6195,29 @@ function scanLegacyPatterns(
           ? lineText.slice(0, MAX_REGEX_LINE_LENGTH)
           : lineText;
       for (const pat of patterns) {
-        const hit =
-          pat.kind === "regex" ? pat.regex.test(regexLine) : lineText.includes(pat.literal);
-        if (hit) {
-          totalMatches += 1;
-          if (matches.length < MAX_REPORTED_LEGACY_MATCHES) {
-            matches.push({
-              pattern: pat.raw,
-              path: item.relPath,
-              line: i + 1,
-              excerpt: lineText.trim().slice(0, 160),
-            });
+        if (pat.kind === "literal") {
+          if (item.allowedSymbols && item.allowedSymbols.has(pat.literal)) {
+            continue;
           }
+          if (!lineText.includes(pat.literal)) continue;
+        } else {
+          const m = pat.regex.exec(regexLine);
+          if (!m) continue;
+          if (
+            item.allowedSymbols &&
+            [...item.allowedSymbols].some((sym) => m[0].includes(sym) || sym === m[0])
+          ) {
+            continue;
+          }
+        }
+        totalMatches += 1;
+        if (matches.length < MAX_REPORTED_LEGACY_MATCHES) {
+          matches.push({
+            pattern: pat.raw,
+            path: item.relPath,
+            line: i + 1,
+            excerpt: lineText.trim().slice(0, 160),
+          });
         }
       }
     }
@@ -3648,13 +6239,20 @@ function scanLegacyPatterns(
     });
   }
 
+  const unverifiedRetiredSymbols = retiredSymbols.filter(
+    (sym) =>
+      !patterns.some((pat) =>
+        pat.kind === "literal" ? pat.literal === sym : pat.regex.test(sym),
+      ),
+  );
+
   return {
     violations,
     summary: {
       executed: true,
       include_docs: includeDocs,
       patterns: patterns.map((p) => p.raw),
-      unverified_retired_symbols: [],
+      unverified_retired_symbols: unverifiedRetiredSymbols,
       files_scanned: filesScanned,
       files_skipped_quarantine: filesSkippedQuarantine,
       files_skipped_docs: filesSkippedDocs,
@@ -3897,6 +6495,7 @@ function runLedgerDiagnosticNoop(opts, ledger) {
     }
   }
 
+  const liveHeadOid = resolveCommitOid(opts.repoDir, "HEAD");
   let candidateOid = null;
   if (opts.candidateSha) {
     candidateOid = resolveCommitOid(opts.repoDir, opts.candidateSha, {
@@ -3908,9 +6507,15 @@ function runLedgerDiagnosticNoop(opts, ledger) {
         check: "git_commit_candidate",
         message: `--candidate-sha (${JSON.stringify(opts.candidateSha)}) is not a valid git commit`,
       });
+    } else if (!opts.allowHistoricalSha && liveHeadOid && liveHeadOid !== candidateOid) {
+      violations.push({
+        code: 13,
+        check: "diagnostic_noop_has_edits",
+        message: `Ledger declares mode "diagnostic_noop" with --candidate-sha (${candidateOid.slice(0, 12)}) but live HEAD (${liveHeadOid.slice(0, 12)}) has moved`,
+      });
     }
   } else {
-    candidateOid = resolveCommitOid(opts.repoDir, "HEAD");
+    candidateOid = liveHeadOid;
     if (!candidateOid) {
       violations.push({
         code: 3,
@@ -4089,6 +6694,8 @@ function main() {
     object_format: opts.objectFormat.format,
     batch_id: batch.batch_id,
     release_status: ledger.release_status,
+    canonical_release_status: loopCheck.canonicalPolicy.status,
+    policy_source: loopCheck.canonicalPolicy,
     expand_contract_stage: batch.expand_contract_stage,
     shas: ancestry.shas,
     pass3_receipt: loopCheck.pass3Summary,

@@ -4,64 +4,64 @@ Use this reference during code review (`evidence-review`) after applicable `V0` 
 
 ## 1. Top Falsifiable C/C++ Bug Classes
 
-### 1.1 Integer Overflow, Allocation Wraparound & Invalid Bit Shifts
+### 1.1 Integer Overflow, Allocation Wraparound & Bit Shifts (`<<` vs. `>>`)
 - **Defect:**
-  - Signed arithmetic overflow (`a + b`, `INT_MIN / -1`) is UB in C and C++, permitting compilers to delete subsequent overflow checks (`if (x + 1 < x)`).
-  - Unsigned allocation-size wraparound (`count * sizeof(T)`, where `sizeof(T)` promotes to unsigned `size_t`): although well-defined modulo `2^n` rather than signed-overflow UB, unchecked wraparound produces an undersized allocation and immediate heap buffer overflow!
-  - Invalid shifts: shifting by a negative count or by `>= bitwidth` is UB in all C/C++ dialects; shifting a negative *left operand* is UB in C and pre-C++20 (well-defined two's-complement in C++20 and newer — classify by promoted operand types and language dialect).
-- **Fix:** Check bounds before arithmetic, use C23 **`<stdckdint.h>`** (`ckd_add`/`ckd_sub`/`ckd_mul`, checking the returned overflow flag) with a guarded C11 fallback (`__builtin_*_overflow`), and check allocation-size overflow regardless of signedness.
+  - Signed arithmetic overflow (`a + b`, `INT_MIN / -1`) is UB in C and C++, letting compilers elide overflow checks (`if (x + 1 < x)`).
+  - Unsigned allocation-size wraparound (`count * sizeof(T)` promoted to `size_t`) underallocates silently — report the size-contract defect, and identify a concrete subsequent out-of-range access before claiming a heap buffer overflow.
+  - **Bit shifts — split `<<` and `>>` explicitly:** Shifting by `< 0` or `>= promoted bitwidth` is UB in all C/C++ dialects. **Left-shifting (`<<`)** a negative left operand OR overflowing a positive signed `<<` (`1 << 31` in C11/C23; `2 << 31` in C++14/17) is **UB** in C / pre-C++20 (defined two's-complement in C++20+). **Right-shifting (`>>`)** a negative value with `0 <= k < width` is **implementation-defined** in C11/C23 §6.5.7p5 and pre-C++20 (arithmetic shift in C++20+), **NOT UB**!
+- **Fix:** Use C23 **`<stdckdint.h>`** (`ckd_add`/`ckd_sub`/`ckd_mul` — returns **`true` on overflow!**) with a guarded C11 fallback (`__builtin_*_overflow`), checking allocation math regardless of signedness.
 
-### 1.2 Strict Aliasing Violations & Unaligned Typed Dereference
-- **Defect:** Performing an invalid typed access through a cast byte pointer (`uint8_t*`/`char*` accessed as `uint64_t*` or `struct Packet*`) or type-punning via `reinterpret_cast` across unrelated effective types (distinguish merely forming a pointer from executing an invalid typed load/store under the active C/C++ standard).
-- **Fix:** Copy bytes via `memcpy(&val, buf, sizeof(val))` or C++20 `std::bit_cast` **after** checking readable extent bounds, explicit byte order, and valid destination value representation.
+### 1.2 Strict Aliasing, Invalid Object Copy & Pointer Provenance
+- **Defect:** Invalid typed dereference through a cast byte pointer (`uint8_t*` -> `uint64_t*`/`struct Packet*`), bytewise `memcpy` overwriting a live non-trivially-copyable owning C++ object, unchecked wire bytes copied into `bool` or restricted enums, or cross-allocation pointer provenance comparisons (`&x + 1 == &y`) miscompiled even under `-fno-strict-aliasing`.
+- **Fix:** Use `std::bit_cast` (equal size, both trivially copyable) or `memcpy` (live non-overlapping extents, trivially copyable for C++ object reconstitution) after validating extent, byte order, and destination value representation.
 
-### 1.3 Dangling `std::string_view`, `std::span` & Escaped Reference Captures
-- **Defect:** Returning `std::string_view` or `std::span` bound to a local variable or temporary (`std::string_view sv = build_string();`), holding views across container reallocation, or capturing `[&]` in lambdas stored on thread pools/callbacks that outlive the stack frame.
+### 1.3 Dangling Views, `string_view::data()`, & C++20 Coroutine Captures
+- **Defect:** Returning/storing `std::string_view`/`std::span` into locals, temporaries, or reallocating containers; passing non-NUL-terminated **`std::string_view::data()`** to C string APIs; capturing `[&]` in escaping lambdas; or passing reference params / temporary-lambda captures into **C++20 coroutines across `co_await`**.
 
-### 1.4 Use-After-Move Precondition Violations & Rule-of-Five Double-Free
-- **Defect:** Calling an operation with a **precondition** on a moved-from object without first resetting/reassigning it (do NOT flag precondition-free checks like `unique_ptr == nullptr`, `empty()`, `clear()`, or destruction), or defining a custom destructor on a raw-handle class without deleting/defining copy and move operations (causing shallow-copy double-free).
+### 1.4 Use-After-Move Precondition Violations, Rule-of-Five & POSIX `fd = 0`
+- **Defect:** Calling an operation whose **specific precondition fails** on a moved-from object (proof required — e.g., checking `!v.empty()` makes `v.front()` valid even without reassignment!), defining a custom destructor on a raw-handle class without managing copy/move (double-free), or zero-initializing a POSIX `int fd` struct (`{0}` closes `stdin` on early cleanup instead of sentinel `-1`).
 
-### 1.5 Uninitialized Memory Reads & Struct Padding Leaks
-- **Defect:** Reading uninitialized scalars/members (UB in C and pre-C++26 C++; C++26 defines *erroneous behavior* for certain uninitialized automatic variables — qualify by storage and dialect), or hashing/`memcmp`-ing/writing raw structs containing uninitialized padding bytes across sockets, IPC, or files (info leak + non-deterministic comparisons).
+### 1.5 Uninitialized Memory Reads, MSan Blinding & Struct Padding Leaks
+- **Defect:** Reading uninitialized scalars/members (UB in C and pre-C++26; C++26 defines *erroneous behavior* for certain uninitialized automatics), inheriting `-ftrivial-auto-var-init=zero|pattern` into an MSan preset (silently blinding MSan!), or hashing/`memcmp`/writing raw structs containing uninitialized padding bytes.
 
 ### 1.6 Iterator, Pointer & Reference Invalidation During Mutation
-- **Defect:** Using a handle *after* a mutating operation that actually invalidates that handle kind: e.g., `std::vector` reallocation (`size() == capacity()`) invalidating pointers/references/iterators (note appends *within* reserved capacity preserve existing element references!), or `std::unordered_map::rehash`/`insert` invalidating **iterators** (note `unordered_map` rehash preserves pointers and references to existing elements!). Always verify both the exact handle type and a concrete invalidating use.
+- **Defect:** Using a handle *after* an operation that invalidates that exact handle kind: e.g., `std::vector` reallocation past `capacity()` (appends within capacity preserve element references) or `std::unordered_map::rehash`/`insert` invalidating **iterators** (while preserving element pointers/references).
 
 ### 1.7 Implicit Narrowing, Sign-Compare & `size_t` Underflow
-- **Defect:** Unsigned loop underflow (`for (size_t i = n - 1; i >= 0; --i)` never terminates), subtraction underflow (`if (len - hdr_len > limit)` wraps to huge positive when `len < hdr_len`), or narrowing `size_t` -> `int` truncating lengths/allocations.
+- **Defect:** Unsigned loop underflow (`for (size_t i = n - 1; i >= 0; --i)`), subtraction underflow (`len - hdr_len > limit` when `len < hdr_len`), or narrowing `size_t` -> `int`.
 
 ### 1.8 UBSan Silent Exit-0 CI Trap (Effective Config Check)
-- **Defect:** CI compiles with `-fsanitize=undefined` while neither `-fno-sanitize-recover=all` (with halting runtime) nor trap mode (`-fsanitize-trap=undefined`) is active, so triggered UB prints to stderr and exits `0` (see [testing-and-perf.md](testing-and-perf.md)).
+- **Defect:** A selected UBSan check prints to stderr and exits `0` when it should fail CI. Accept any verified fatal configuration (`-fno-sanitize-recover=all` or per-check no-recovery + halting runtime, trap mode `-fsanitize-trap=undefined`, or checks fatal by default) verified on affected TUs with a smoke check.
 
 ### 1.9 Format Strings, Buffer Truncation & `strncpy` Non-Termination
-- **Defect:** Passing untrusted strings as format arguments (`printf(user_msg)`), ignoring `snprintf` truncation returns (`>= sizeof(buf)`), or assuming `strncpy` NUL-terminates when source length `>= n`.
+- **Defect:** Untrusted format strings (`printf(user_msg)`), ignored `snprintf` truncation (`ret < 0 || (size_t)ret >= sizeof(buf)`), or assuming `strncpy` NUL-terminates when source length `>= n`.
 
-### 1.10 Unsynchronized Publication & Weak-Memory Atomics
-- **Defect:** Publishing shared data via `memory_order_relaxed` stores/loads (or non-atomic `volatile` flags) without release/acquire synchronization. This is a C11/C++11 data-race / language-model defect on **every ISA** that `x86-TSO` often hides dynamically while `ARM64` and `RVWMO` expose visibly. Escalate to [unsafe-ffi-formal.md](unsafe-ffi-formal.md).
+### 1.10 Unsynchronized Publication, Weak-Memory Atomics & Adjacent Bit-Fields
+- **Defect:** Publishing shared non-atomic data via `memory_order_relaxed` (or `volatile`) without release/acquire happens-before (language data race on every ISA; `x86-TSO` hides what `ARM64`/`RVWMO` exposes), an all-atomic algorithm permitting an outcome that violates its contract (note a mutex can independently synchronize payload accesses), or concurrent writes to **adjacent struct bit-fields** without a `: 0` separator (UB data race). Escalate to a separate fresh Slot 5 slice ([unsafe-ffi-formal.md](unsafe-ffi-formal.md)).
 
-### 1.11 Unsynchronized Data Races & Lock-Order Inversions
-- **Defect:** Concurrent unsynchronized read/write to shared memory (UB in C11/C++11 even on aligned machine words), acquiring multiple mutexes without `std::scoped_lock` / fixed lock order, or invoking callbacks/virtual methods while holding a lock.
+### 1.11 Data Races, Lock-Order Inversions, Spinlocks & ARMv8 LL/SC
+- **Defect:** Conflicting concurrent accesses where at least one is non-atomic with no happens-before relation; a reachable multi-mutex wait cycle or lock-re-entrancy violation (credit `std::lock` + adopted guards alongside `std::scoped_lock`, and do not blanket-flag bounded non-reentrant callbacks under lock without a deadlock/re-entrancy trigger); user-space spinlocks collapsing under preemptive lock-holder preemption (LHP); or ARMv8.0 LL/SC livelock missing `-moutline-atomics`/`+lse`.
 
-### 1.12 Silent C++ Binary ABI Breaks in `released` (or ABI-Promised) Libs
-- **Defect:** Inserting or reordering non-static struct/class fields, adding/reordering virtual methods, changing enum underlying types, or altering exported `noexcept` function types or inline/template layouts (see tradeoffs discussed in WG21 `P1863R1`, classifying each impact by exported symbol and target ABI) in a `released` shared library without running `abidiff` and a precompiled N-1 consumer check.
+### 1.12 Silent Binary ABI Breaks & ELF Visibility / Linking Traps
+- **Defect:** Changing layout, vtables, enum widths, calling conventions (`__int128`, SysV vs MSVC 16B returns), or inline/template layouts on types **reachable from the supported binary interface** in a `released`/ABI-promised library without Slot 5 ABI + predecessor consumer checks; hiding cross-DSO exception/polymorphic `typeinfo` under `-fvisibility=hidden`; missing `-Wl,--version-script` or `DT_SONAME`; `_GLIBCXX_USE_CXX11_ABI` mismatch; empty `RPATH` CWD search; or relying on non-transitive `DT_RUNPATH`.
 
-### 1.13 Exception Unwinding Across Foreign Frames or Escaping `noexcept`
-- **Defect:** Allowing a C++ exception to cross a genuine **foreign/non-unwind ABI frame** (UB/stack corruption — note an `extern "C"` function compiled as C++ calling a C++ caller under matching unwind tables can still propagate, so verify the actual foreign boundary) or allowing an uncaught exception to **escape** a destructor or `noexcept` function (`std::terminate`; exceptions caught *inside* a `noexcept` function do not terminate).
+### 1.13 Exception Unwinding Across Foreign Frames or Termination Boundaries
+- **Defect:** C++ exception crossing a genuine foreign/non-unwind ABI frame, or an uncaught exception escaping a `noexcept` boundary, occurring during active unwinding (double exception), or escaping static/thread-local destruction (`std::terminate` — note a `noexcept(false)` automatic destructor can legally propagate to a surrounding handler on ordinary scope exit!).
 
-### 1.14 `fsync()` Retry-After-`EIO` Durability Hazard
-- **Defect:** Catching `EIO` from `fsync()` and treating a subsequent `fsync() == 0` as certifying that previously failed dirty pages were persisted. After an `EIO`, a retry may either fail again or return `0` without flushing the failed pages, leaving durability uncertain — treat `fsync` `EIO` via an explicit crash/recovery protocol rather than retry-to-acknowledge, and require parent-directory `fsync` whenever crash-durable replace-by-rename is promised.
+### 1.14 Crash Durability (`fsync` `EIO`, `F_FULLFSYNC`, `sync_file_range`) & `libpq` Misconfig
+- **Defect:** Treating `fsync() == 0` after a prior `EIO` as certifying earlier dirty pages persisted (`ext4`/`XFS` crash-restart phantom page cache can keep failed pages readable in memory while failing disk persistence — require crash/recovery handling + parent-dir `fsync` on atomic rename); relying on plain `fsync` instead of **`F_FULLFSYNC`** on macOS; treating **`sync_file_range(2)`** as crash-durable (it does not flush metadata/device caches); or configuring `libpq` without `sslmode=verify-full`, `connect_timeout`/`statement_timeout`, PgBouncer-safe unnamed statements, or `PQfinish` cleanup.
 
 ## 2. Valid Patterns — Do NOT Flag (Anti-FP Shield)
 
 Do **not** file defects against these standard-blessed, safe C/C++ patterns:
 
-1. **Validated `memcpy` / `std::bit_cast` for type-punning:** Safe ONLY when source and destination are live, non-overlapping accessible extents of sufficient size AND the copied bytes form a **valid value representation** for the destination type (never waive unchecked wire-byte copies into `bool` or restricted enums).
-2. **Intentional unsigned wraparound in hashes, ring buffers, counters, or checksums:** Unsigned arithmetic is explicitly well-defined modulo `2^n` (distinct from unchecked allocation-size wraparound).
-3. **Valid moved-from checks & preserved container references:** Precondition-free queries on moved-from standard objects (`unique_ptr == nullptr`, `empty()`, `clear()`, reassignment, destruction), `std::unordered_map` element pointers/references held across `rehash`/`insert`, and `std::vector` element references held across appends strictly within reserved `capacity()`.
-4. **`extern "C"` opaque pointer handles (`struct Foo;`):** Deliberate ABI firewall hiding C++ implementation layout behind a stable shared-library boundary.
-5. **`static_cast<void>(expr)` or `[[maybe_unused]]`:** Intentional documentation of a discarded non-critical return value or conditionally compiled parameter.
-6. **Non-escaping `std::span` / `std::string_view` over a live backing range:** Passing views into synchronous helpers that do not store or return them, provided the caller supplies a live, non-dangling range for the call's duration.
+1. **Signed negative right shift (`x >> k`, `0 <= k < width`) in C11/C23 / pre-C++20:** **Implementation-defined**, NOT UB (arithmetic shift in C++20+); flag only if the codebase requires portable exact bit behavior without checking implementation semantics.
+2. **Validated `std::bit_cast` / `memcpy` & fixed-underlying unnamed enums:** Safe `bit_cast` (equal size, both trivially copyable) or `memcpy` (live non-overlapping extents, trivially copyable for C++ value reconstitution) with valid destination value representation; fixed-underlying C++ enums may validly hold unnamed representable values (separate protocol-domain rejection from representation UB).
+3. **Intentional unsigned wraparound in hashes, ring buffers, counters, or checksums:** Well-defined modulo `2^n` (distinct from unchecked allocation wraparound).
+4. **Precondition-satisfied moved-from checks, preserved container references & `std::lock`:** Precondition-free queries (`empty()`, `clear()`, `unique_ptr == nullptr`, destruction), moved-from calls guarded by an explicit precondition check (`if (!v.empty()) v.front()`), `unordered_map` pointers/references across `rehash`, `vector` references within `capacity()`, and `std::lock` + `adopt_lock` guards.
+5. **Opaque PIMPL-only private layout reorderings & `extern "C"` opaque handles:** Reordering fields of a TU-private implementation class unreachable from the public binary interface does not break consumer ABI.
+6. **`static_cast<void>(expr)` / `[[maybe_unused]]` & non-escaping live views:** Intentional discard annotations and synchronous `std::span`/`std::string_view` over live ranges.
 
 ## 3. High-Risk Escalation Trigger
 
-When a diff modifies atomics/lock-free structures, `extern "C"` FFI or `released` `.so` ABI surfaces, asynchronous callbacks, constant-time crypto, or Frama-C/CBMC/ESBMC specs, run a dedicated fresh-context slice loading [unsafe-ffi-formal.md](unsafe-ffi-formal.md).
+When a diff modifies atomics/lock-free structures, `extern "C"` FFI or ABI-promised shared libraries, asynchronous callbacks, constant-time crypto, or Frama-C/CBMC/ESBMC specs, open a separate fresh-context slice loading [unsafe-ffi-formal.md](unsafe-ffi-formal.md) and return a concise receipt to the coordinator.

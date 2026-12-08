@@ -1,51 +1,48 @@
 # C & C++ Design & Idioms (C11/C23 & C++20/23/26)
 
-Eliminate undefined behavior by construction: encode ownership in RAII, pass bounds alongside pointers, validate wire representations before typed use, keep headers self-contained, and isolate shared-library ABIs behind explicit firewalls.
+Eliminate undefined behavior by construction: encode ownership in RAII, pass bounds alongside pointers, validate wire representations before typed use, keep headers self-contained, harden `libpq` clients, and isolate shared-library ABIs behind explicit firewalls.
 
 ## 1. Modern C++20/23/26 Ownership & Lifetime Invariants
 
-- **RAII for every resource:** Bind heap memory, file descriptors, sockets, locks, and C handles (`FILE*`, `sqlite3*`, `SSL*`) to owning types (`std::unique_ptr<T, CustomDeleter>`, `std::scoped_lock`, `std::jthread` with cooperative `std::stop_token`). Treat raw pointers (`T*`) strictly as non-owning observers (never owning `delete`).
-- **Rule of Zero (default) / Rule of Five (resource wrappers):**
-  - Compose classes from RAII members so compiler-generated special members stay correct automatically (Rule of Zero).
-  - Whenever a class manually manages a raw resource and defines *any* of destructor, copy constructor, copy assignment, move constructor, or move assignment, explicitly declare or `= delete` all five to prevent shallow-copy double-frees and resource leaks.
-  - Mark move constructors, move assignment operators, and `swap` as `noexcept` when non-throwing so `std::vector` moves instead of copying on reallocation.
-- **Bounds-carrying views (`std::span`, `std::string_view`):**
-  - Replace raw `(const T* ptr, size_t len)` function parameters with `std::span<const T>` and `std::string_view` for synchronous, non-escaping reads where the caller guarantees a live backing range for the call's duration.
-  - Never return or store a `std::span` / `std::string_view` pointing into a local variable, temporary string, or container that can reallocate (note that appending to `std::vector` within already-reserved capacity preserves existing element references, whereas growth past `capacity()` invalidates them).
-- **Typed error propagation (`std::expected`, C++23):**
-  - Prefer `std::expected<T, Error>` (or explicit status enums in `-fno-exceptions` or C codebases) at hot paths, parser boundaries, and **compatible C++ seams** where failure is expected rather than exceptional. Across portable/heterogeneous C ABI firewalls (`extern "C"`), use C-representable status codes and opaque handles rather than `std::expected`.
-  - Annotate fallible return types and factory functions with `[[nodiscard]]` to encourage compiler diagnostics on ignored errors (noting callers can still explicitly discard them, so verify caller error handling wherever dropping an error violates the contract).
-- **Strong types & concepts:** Wrap raw numeric units and opaque IDs in distinct structs (`struct Milliseconds { int64_t value; };`) and constrain generic templates with C++20 `concepts` / `requires` clauses rather than unconstrained `template <typename T>`.
+- **RAII for every resource:** Bind heap memory, file descriptors, sockets, locks, and C handles (`FILE*`, `PGconn*`, `SSL*`) to owning types (`std::unique_ptr<T, CustomDeleter>`, `std::scoped_lock`, `std::jthread` with `std::stop_token`). Treat raw pointers (`T*`) strictly as non-owning observers.
+- **Rule of Zero (default) / Rule of Five (resource wrappers):** Compose classes from RAII members by default; whenever manually defining *any* of destructor, copy/move constructor, or copy/move assignment, explicitly define or `= delete` all five, marking moves and `swap` `noexcept` where non-throwing.
+- **Bounds-carrying views (`std::span`, `std::string_view`) & C++20 coroutine lifetime traps:**
+  - Replace raw `(const T* ptr, size_t len)` parameters with `std::span<const T>` and `std::string_view` for synchronous, non-escaping reads over live ranges. **NEVER pass `std::string_view::data()` to C string APIs** — `string_view` is NOT guaranteed NUL-terminated!
+  - Never return or store views into locals, temporaries, or reallocating containers (appending to `std::vector` within reserved `capacity()` preserves existing element references; growth invalidates them).
+  - **C++20 coroutines:** Never pass reference parameters (`const std::string&`, `std::string_view`) or capture-bearing temporary lambdas across `co_await` — the coroutine frame outlives caller temporaries and closure objects! Pass owned values by value or bind an explicitly outliving owner.
+- **Typed error propagation (`std::expected`, C++23) & strong types:** Prefer `std::expected<T, Error>` (or status enums under `-fno-exceptions`/C) at compatible C++ seams; use C status codes and opaque handles across `extern "C"` firewalls. Annotate fallible returns `[[nodiscard]]`, wrap units/IDs in distinct structs, and constrain templates with C++20 `concepts`.
 
 ## 2. Modern C11/C23 Safety Idioms
 
-- **Checked arithmetic & compile-time invariants (`<stdckdint.h>`):** Use the C23 standard header **`<stdckdint.h>`** (`ckd_add`, `ckd_sub`, `ckd_mul`) and always check its returned boolean overflow indicator (retaining a guarded fallback such as `__builtin_add_overflow` or explicit precondition bounds checks for C11/older dialects) for allocation-size and bounds math — including unsigned `size_t` multiplications (`count * sizeof(T)`) that wrap silently to undersized allocations! Pair with `static_assert` for layout/constant invariants, `nullptr`, `constexpr`, and `[[nodiscard]]`.
-- **Single-exit resource teardown:** Structure fallible C functions with deterministic zero-initialization (`struct State s = {0};` / `{}` in C23) and a single `goto cleanup;` unwind label freeing initialized handles in reverse order.
-- **Explicit bounds & safe string APIs:** Ban `gets`, `strcpy`, `strcat`, `sprintf`, and VLAs (`-Werror=vla`). Always pair pointers with `size_t` lengths, check `snprintf` return values for truncation (`ret < 0 || (size_t)ret >= cap`), and guarantee explicit NUL termination for APIs consuming C strings (not fixed-length binary byte buffers).
+- **Checked arithmetic (`<stdckdint.h>` — `true` MEANS OVERFLOW!):** Use C23 **`<stdckdint.h>`** (`ckd_add`, `ckd_sub`, `ckd_mul` — remembering the polarity trap: **`ckd_*` returns `true` ON OVERFLOW and `false` on success!**) with a guarded C11 fallback (`__builtin_*_overflow` or explicit precondition bounds) for allocation-size and bounds math — including unsigned `size_t` multiplications (`count * sizeof(T)`). Pair with `static_assert`, `nullptr`, `constexpr`, and `[[nodiscard]]`.
+- **Single-exit resource teardown (POSIX fd invalid-sentinel rule!):** Structure fallible C functions with a single `goto cleanup;` releasing acquired handles in reverse order — **CRITICAL POSIX TRAP:** zero-initializing a struct (`struct State s = {0};` / `{}`) sets `int fd = 0` (which is **standard input `STDIN_FILENO`**, NOT an invalid descriptor!). Initialize every resource to its API-defined invalid sentinel (`fd = -1`, `ptr = NULL`) or track acquisition explicitly before cleanup.
+- **Explicit bounds & safe string APIs:** Ban `gets`, `strcpy`, `strcat`, `sprintf`, and VLAs (`-Werror=vla`). Pair pointers with `size_t` lengths, check `snprintf` returns (`ret < 0 || (size_t)ret >= cap`), and guarantee NUL termination on C string APIs.
 
-## 3. Strict Aliasing & Valid Object Representation
+## 3. Strict Aliasing, `bit_cast` vs. `memcpy`, & Pointer Provenance
 
-- **Never type-pun through unrelated typed pointer accesses:** Dereferencing a `uint8_t*` or `float*` cast to `uint32_t*` / `struct Header*` violates effective-type / strict-aliasing and alignment rules (allowing compilers to delete or reorder memory loads).
-- **Use `std::bit_cast` (C++20) or `memcpy` WITH extent and value-representation validation:** Copying raw bytes via `memcpy(&dst, src, sizeof(dst))` or `std::bit_cast<Dst>(src)` avoids strict-aliasing UB **only** when (1) source and destination are live, non-overlapping accessible extents with sufficient readable bytes, AND (2) the copied byte pattern is a **valid value representation** for `Dst`! Arbitrary wire bytes copied directly into `bool` or a constrained `enum` can produce an invalid representation (UB).
-- **Wire & storage layouts:** Decode untrusted wire scalars into fixed-width unsigned integers (`uint32_t`, `uint64_t`) with explicit byte-order conversion first, then validate domains before constructing `bool`, enums, or domain types — never dump raw host structs with compiler-dependent padding and endianness.
+- **Never type-pun through unrelated typed pointer accesses:** Casting `uint8_t*`/`float*` to `uint32_t*`/`struct Header*` and dereferencing violates effective-type / strict-aliasing and alignment rules.
+- **Separate `std::bit_cast`, byte transport (`memcpy`), and object copying:**
+  - **`std::bit_cast<Dst>(src)` (C++20):** Returns a new value (no destination buffer) and requires `sizeof(Dst) == sizeof(Src)` AND **both `Src` and `Dst` trivially copyable** AND a valid `Dst` value representation.
+  - **`memcpy(&dst, src, n)`:** Requires live, non-overlapping accessible extents of size `>= n`. Reconstituting a C++ object's value from raw bytes requires **trivially copyable** types (copying bytes over a live owning C++ object duplicates/leaks its resource!). In C, copying raw representation bytes for later inspection via character types is distinct from reading through a non-character typed lvalue.
+  - **Wire decoding & enums:** Decode untrusted wire scalars into fixed-width unsigned integers with explicit byte-order conversion before validating domains into `bool` or constrained enums (distinguishing invalid protocol values from valid unnamed values of a fixed-underlying C++ enum).
+- **Cross-allocation pointer provenance (`PNVI-ae-udi`):** Even under `-fno-strict-aliasing`, forming or comparing pointers across distinct allocations (`&x + 1 == &y`) gets miscompiled by GCC/Clang. Keep pointer arithmetic strictly within its originating allocation.
 
-## 4. Header Hygiene & Symbol Visibility
+## 4. Header Hygiene, Symbol Visibility & ELF Linking
 
-- **Self-contained headers:** Every `.h`/`.hpp` header must compile cleanly as the very first `#include` of its matching `.c`/`.cpp` file (catching missing transitive includes immediately).
-- **Zero namespace pollution:** Never place `using namespace ...;` in headers; keep translation-unit internals in anonymous namespaces (`namespace { ... }`) or C `static` functions.
-- **Hide symbols by default on shared libraries:** Compile shared objects with `-fvisibility=hidden` (and `-fvisibility-inlines-hidden` in C++) and export public entrypoints explicitly via an API macro (`__attribute__((visibility("default")))` / `__declspec(dllexport)`).
+- **Self-contained headers & zero namespace pollution:** Every `.h`/`.hpp` must compile as the first `#include` of its matching `.c`/`.cpp`. Never put `using namespace ...;` in headers; keep TU internals in anonymous namespaces or C `static`.
+- **Symbol visibility & cross-DSO RTTI/exception trap:** Compile shared objects with `-fvisibility=hidden` (`-fvisibility-inlines-hidden` in C++) and export public entrypoints explicitly (`visibility("default")` / `__declspec(dllexport)`). **CRITICAL C++ TRAP:** hiding polymorphic base or exception `typeinfo` symbols breaks cross-DSO `catch` and `dynamic_cast` — export shared exception/RTTI base classes explicitly!
+- **ELF linking hygiene:** Control exported ABI surface with GNU **`-Wl,--version-script`**, set an explicit **`DT_SONAME`**, verify `_GLIBCXX_USE_CXX11_ABI` consistency across linked C++ objects, **never** embed empty `RPATH` entries (`::` or leading/trailing `:` searches CWD!), and remember **`DT_RUNPATH` is non-transitive** (unlike legacy `DT_RPATH`).
 
 ## 5. ABI Firewalls for `released` (or ABI-Promised) Shared Libraries
 
-When shipping precompiled shared libraries to external consumers (`release_status: released` or explicit owner ABI promise):
-- **PIMPL (`std::unique_ptr<Impl>`):** Hide private C++ fields behind an opaque pointer with an out-of-line destructor defined in the `.cpp` file so private layout changes never alter `sizeof(PublicClass)` or consumer offsets.
-- **C-ABI Firewall (`extern "C"`):** Across compiler or standard-library boundaries (`libstdc++` vs `libc++`, different compiler majors, or Rust/Python FFI), expose:
-  1. Opaque struct forward declarations (`typedef struct FooHandle FooHandle;`),
-  2. Paired `foo_create(...)` / `foo_destroy(FooHandle*)` functions so the library frees what it allocates (with explicit callback unregistration & quiescence before destruction — see [unsafe-ffi-formal.md](unsafe-ffi-formal.md)),
-  3. Explicit `struct_size` / version headers on extensible option structs, and
-  4. C-representable integer status codes with every C++ exception caught inside the `extern "C"` boundary before crossing foreign frames.
+- **PIMPL (`std::unique_ptr<Impl>`):** Hide private C++ fields behind an opaque pointer with an out-of-line destructor in `.cpp` so private implementation changes never alter `sizeof(PublicClass)` or consumer offsets.
+- **C-ABI Firewall (`extern "C"`):** Remember memory-layout equality does **NOT** guarantee calling-convention equality (`__int128` `clang`/`gcc`, SysV `RAX:RDX` vs MSVC `RCX` 16B returns). Across compiler/stdlib/language boundaries, expose: (1) opaque struct forward declarations, (2) paired `foo_create`/`foo_destroy` (allocator symmetry + callback quiescence; return to coordinator for a separate Slot 5 slice [unsafe-ffi-formal.md](unsafe-ffi-formal.md)), (3) explicit `struct_size`/version headers, and (4) C integer status codes with every C++ exception caught inside the `extern "C"` boundary.
 
-## 6. Cross-Stack & Vendor Delegation (Single Slot per Slice)
+## 6. PostgreSQL `libpq` Client Contract & Cross-Stack Delegation (Single Slot per Slice)
 
-- Defer GPU kernel design (CUDA/Thrust/CUB) to trusted local NVIDIA docs, Qt 6 object-tree/signal conventions to Qt docs, and RTOS/kernel BSP idioms to target SDK docs.
-- For SQL migrations or PostgreSQL RLS policies, keep **one slot per slice** and return its receipt to the coordinator: if the `stack-postgres-data` skill is installed, load its `references/migrations-rls.md` (or open a separate slice loading its `references/design-and-idioms.md` for schema/query modeling); otherwise inspect emitted SQL migrations, transaction boundaries, effective DB roles, and `release_status` directly.
+- **Canonical PostgreSQL `libpq` client contract:** When honoring a `stack-postgres-data` delegated client receipt in this slice (never bounce back into `stack-postgres-data`), verify and return a client receipt bound to the same deployment covering:
+  1. **TLS server identity:** `sslmode=verify-full` paired with trusted `sslrootcert` (never `require`/`prefer`/`disable` where MITM protection is promised),
+  2. **Bounded pools & timeouts:** bounded connection pool caps plus explicit `connect_timeout`, `statement_timeout` (via `options=-c statement_timeout=...` or session setup), and `tcp_user_timeout` / keepalives,
+  3. **PgBouncer transaction-pooling compatibility:** unnamed prepared statements (`PQexecParams` / empty statement name, no persistent `PQprepare` across transactions, no session-level `SET` or advisory locks), and
+  4. **Deterministic teardown:** RAII wrappers calling `PQfinish(conn)` and `PQclear(res)` on every error, cancellation, and shutdown path.
+- **Vendor SDK & cross-stack delegation (open a separate fresh slice and return a concise receipt to the coordinator — never bounce between sibling packs in one worker):** Defer CUDA/Qt 6/RTOS SDK details to trusted local SDK docs. Route PostgreSQL SQL/migration/RLS questions to `stack-postgres-data`'s `references/migrations-rls.md` or its `references/design-and-idioms.md` (else inspect emitted SQL directly), and route Rust FFI changes to `stack-rust`'s `references/unsafe-ffi-formal.md` (else inspect Rust `extern "C"` layouts directly).

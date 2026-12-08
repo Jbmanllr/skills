@@ -1,42 +1,40 @@
 # Rust Deterministic V0 Toolchain (Rust 1.85 Ed. 2024 -- 1.100+)
 
-Verify the execution trust boundary, active toolchain, crate MSRV vs. host-tool MSRV, and configured CI checks from `Cargo.toml`, `rust-toolchain.toml`, and CI workflows before invoking commands or recommending new flags.
+Verify the execution trust boundary, active toolchain, crate MSRV vs. host-tool MSRV, and configured CI checks from trusted `Cargo.toml`, `rust-toolchain.toml`, and CI workflows before invoking commands or recommending new flags. Distinguish deterministic `V0` checks from environment-/time-sensitive `V1` scans.
 
 ## 0. Mandatory Untrusted-PR Execution Boundary (Read Before Running Cargo)
 
-- **CRITICAL BUILD-TIME RCE RULE:** `cargo clippy`, `cargo check`, `cargo test`, `cargo nextest`, `cargo hack`, `cargo modules`, `cargo udeps`, and `cargo semver-checks` compile and execute candidate `build.rs` scripts and procedural macros. **NEVER** run them directly on untrusted PR code with local reviewer privileges, ambient credentials, or write access to the primary repository.
+- **CRITICAL UNIVERSAL CARGO RCE RULE:** **NEVER run ANY `cargo` command** (`clippy`, `check`, `test`, `nextest`, `deny`, `vet`, `fmt`, `machete`, `hakari`, `hack`, `modules`, `udeps`, `semver-checks`, `metadata`, `clean`) inside an untrusted PR checkout with local reviewer privileges, ambient credentials, or write access to the primary repo. `.cargo/config.toml` / `.cargo/config` (`[build] rustc`, `rustc-wrapper`, `[env]`, `[alias]`) executes arbitrary contributor-controlled code immediately on *every* Cargo subcommand (even before `Cargo.lock` exists!), in addition to `build.rs` and proc-macros during compilation.
 - **Required handling for untrusted candidates:**
-  1. Read policy (`AGENTS.md`, `clippy.toml`, `deny.toml`, CI workflows) strictly from trusted `origin/<base>` (recording base policy SHA and candidate SHA).
+  1. Read policy (`AGENTS.md`, `Cargo.toml`, `.cargo/config.toml`, `.cargo/config`, `rust-toolchain.toml`, `rustfmt.toml`, `clippy.toml`, `deny.toml`, `.config/nextest.toml`, `supply-chain/`, CI workflows) strictly from trusted `origin/<base>` tip (never `merge-base` for policy; record policy SHA and candidate SHA).
   2. Consume verified receipts from an **isolated, unprivileged, credential-free CI runner** bound to the exact candidate SHA/tree OID, OR execute inside a freshly created ephemeral no-secret sandbox with no write access to the primary repo.
-  3. **Static-only fallback:** When no isolated runner is available, inspect source statically and run only the isolated out-of-tree `cargo audit --file` lockfile scan (§2), explicitly reporting build, lint, test, and SemVer gates as **`UNVERIFIED`**.
+  3. **Static-only fallback:** When no isolated runner is available, inspect source statically and run only the isolated out-of-tree `cargo-audit audit --file` lockfile scan (§2), explicitly reporting build, lint, test, `cargo-deny`/`cargo-vet`, and SemVer gates as **`UNVERIFIED_RUNTIME`**.
 
 ## 1. Compiler, Curated Clippy & `#[expect]` Discipline
 
 ### Canonical Build & Lint Gate (Trusted Checkout or Isolated Sandbox Only)
 ```bash
-cargo clippy --workspace --all-targets -- -D warnings
+# Use --locked when Cargo.lock is committed (--frozen in offline lanes); record resolved lock digest for lockless libs:
+cargo clippy --workspace --locked --lib --bins --tests -- -D warnings
+# Run benches/examples separately when unwrap_used/expect_used = "deny" is active (allow-unwrap-in-tests skips them!):
+cargo clippy --workspace --locked --benches --examples -- -D warnings
 cargo fmt --all -- --check
 ```
-- **Workspace lint inheritance:** Settings under `[workspace.lints.clippy]` stay silently inactive unless each participating member crate declares `[lints] workspace = true` in its `Cargo.toml`. Verify effective lint configuration on a representative member before trusting a green run.
-- **Avoid uncalibrated blanket `pedantic`/`nursery`:** Both groups churn across compiler releases and often add noisy review warnings; preserve a repository's already-measured policy where effective, and treat any false-positive budget (e.g., Tricorder-style warning calibration) as a locally measured project policy rather than a universal constant.
-- **High-signal lints to enable in `[workspace.lints.clippy]`:**
-  - `unwrap_used = "deny"` and `expect_used = "deny"` in production crates (allow in tests via `clippy.toml` `allow-unwrap-in-tests = true` and `allow-expect-in-tests = true`).
-  - `await_holding_lock = "deny"` and `await_holding_refcell_ref = "deny"` to catch async lock/borrow holds across `.await`.
-  - `large_futures = "deny"` (with tuned `future-size-threshold` in `clippy.toml`) to surface oversized async state machines.
-  - `undocumented_unsafe_blocks = "deny"` and `missing_safety_doc = "deny"` so `unsafe` surfaces carry explicit safety contracts.
-  - `disallowed_methods = "deny"` / `disallowed_types = "deny"` in Cargo lints paired with kebab-case `disallowed-methods = [...]` / `disallowed-types = [...]` arrays in `clippy.toml` (configuring `clippy.toml` lists alone does NOT activate the lints).
-- **Prefer `#[expect(..., reason = "...")]` over `#[allow(...)]`:**
-  - `#[expect(...)]` stabilized in Rust 1.81 (independent of Edition 2024). By default, `rustc` treats `unfulfilled_lint_expectations` as a **warning** (not an error); promote it to `"deny"` (or compile with `-D warnings`) in CI so stale suppressions fail automatically.
-  - Reject bare `#[allow(clippy::all)]` or undocumented `#[allow(...)]` suppressions on production code.
-- **Formatting stability (`rustfmt`):** Avoid unstable nightly `rustfmt.toml` options (`imports_granularity`, `group_imports`) in stable-toolchain CI gates unless the exact nightly date is pinned in `rust-toolchain.toml`.
-- **Supported target cross-checks:** Derive target triples from repository CI/manifests. Only when the crate promises a Windows target, cross-check OS-specific API leaks early (e.g., `cargo clippy --target x86_64-pc-windows-gnu` on Linux) and run tests on native Windows CI runners rather than Wine emulation.
+- **Effective trusted policy verification (CRITICAL):** Reading base policy and then running Clippy inside a candidate checkout does **not** guarantee base policy ran! `[workspace.lints.clippy]` stays silently inactive unless each participating member declares `[lints] workspace = true`, and candidate changes to `Cargo.toml`/`clippy.toml` can weaken lints. Run the authenticated base workflow or verify effective inherited lint settings and trusted `clippy.toml` on affected members before issuing a base-policy receipt.
+- **Avoid uncalibrated blanket `pedantic`/`nursery`:** Preserve a repo's measured policy rather than enabling noisy groups wholesale.
+- **High-signal lints in `[workspace.lints.clippy]`:**
+  - `unwrap_used = "deny"` and `expect_used = "deny"` on production targets (`--lib --bins`), with `clippy.toml` `allow-unwrap-in-tests = true` and `allow-expect-in-tests = true`. **CRITICAL BENCHMARK TRAP:** `allow-unwrap-in-tests`/`allow-expect-in-tests` cover `#[cfg(test)]` and `tests/*.rs` ONLY — they do **NOT** cover `benches/*.rs` (`harness = false` used by `gungraun`/`criterion`/`divan`) or `examples/*.rs`, failing `--all-targets` with exit `101`! Split `--lib --bins --tests` from `--benches --examples` (or add target-level `#![allow(clippy::unwrap_used, clippy::expect_used)]` on benchmarks/examples).
+  - `await_holding_lock = "deny"`, `await_holding_refcell_ref = "deny"`, `large_futures = "deny"` (tuned `future-size-threshold`), `undocumented_unsafe_blocks = "deny"`, `missing_safety_doc = "deny"`, and `disallowed_methods = "deny"` / `disallowed_types = "deny"` paired with kebab-case `disallowed-methods` / `disallowed-types` arrays in `clippy.toml`.
+- **Prefer `#[expect(..., reason = "...")]` over `#[allow(...)]`:** Stabilized in Rust 1.81; `unfulfilled_lint_expectations` defaults to `warn` — promote to `"deny"` (or `-D warnings`) so stale suppressions fail CI. Reject bare `#[allow(clippy::all)]` on production code.
+- **Formatting & target cross-checks:** Avoid unstable nightly `rustfmt.toml` options unless the exact nightly is pinned in `rust-toolchain.toml`. Cross-check Windows targets (`--target x86_64-pc-windows-gnu`) only when Windows is promised, and run Windows tests on native Windows CI runners.
 
 ## 2. Supply Chain, Security & Dependency Hygiene
 
-### `cargo-audit` (`v0.23.0`) -- Isolated Out-of-Tree Lockfile Scan
+### `cargo-audit` (`v0.23+`) -- Isolated Out-of-Tree Lockfile Scan
 ```bash
 set -euo pipefail
-base_tmp="${TMPDIR:-/tmp}"
+# Use a reviewer-controlled temp root strictly OUTSIDE the candidate checkout and its descendants:
+base_tmp=$(cd "${SAFE_TMP_ROOT:-/tmp}" && pwd -P)
 tmpdir=$(mktemp -d "${base_tmp}/cargo-audit.XXXXXX")
 cleanup() {
   case "$tmpdir" in
@@ -46,81 +44,54 @@ cleanup() {
   esac
 }
 trap cleanup EXIT
-# Copy only a verified regular-file Cargo.lock (never follow an untrusted symlink):
-test -f Cargo.lock && test ! -L Cargo.lock
+# Prefer extracting the regular blob from the reviewed Git commit (after verifying mode 100644);
+# on an immutable checkout, exit explicitly if missing or symlink (an AND-list suppresses set -e!):
+if [ ! -f Cargo.lock ] || [ -L Cargo.lock ]; then
+  echo "UNAVAILABLE: Cargo.lock is missing or not a regular file" >&2
+  exit 1
+fi
 cp -- Cargo.lock "$tmpdir/Cargo.lock"
-# Run strictly OUTSIDE the untrusted repo so local .cargo/config.toml cannot hijack tooling:
-(cd "$tmpdir" && cargo audit --file "$tmpdir/Cargo.lock" --no-fetch --db /path/to/pinned-advisory-db --no-yanked)
+# Invoke `cargo-audit audit` directly (bypassing `cargo` wrapper) strictly outside the untrusted repo:
+# Pass --stale for deterministic offline replay on pinned DB snapshots > 90 days old;
+# --no-yanked requires cargo-audit >= 0.23.0 (use yanked.enabled=false or pinned index on 0.22.x):
+(cd "$tmpdir" && cargo-audit audit --file "$tmpdir/Cargo.lock" --no-fetch --stale --db /path/to/pinned-advisory-db-dir --no-yanked)
 ```
-- **CRITICAL UNTRUSTED-REPO TRAP:** Never run bare `cargo audit` (which can invoke `cargo update` when no lockfile path is given) or run with the untrusted checkout as working directory (a malicious `.cargo/config.toml` can hijack Cargo). Copy verified regular-file `Cargo.lock` into a freshly created disposable directory owned by the process, verify canonical prefix/ownership before cleanup, and execute strictly from that directory.
-- **Advisory DB & yank-check reproducibility:** `--no-fetch` alone does not pin inputs — identical lockfiles and advisory DBs can still disagree on yanked crates across cached registry indexes. For reproducible offline `V0`, pin both `--db <revision>` and the registry index (or pass `--no-yanked` and record that yank verification runs in a separate `V1` live scan).
+- **CRITICAL UNTRUSTED-REPO & SHELL TRAPS:** Never run bare `cargo audit` (invokes `cargo update` if lockfile is absent) or any `cargo` wrapper inside the untrusted checkout. Always canonicalize `base_tmp` outside the checkout (`pwd -P` strips macOS `$TMPDIR` trailing `/` and resolves `/tmp`), exit explicitly on non-regular files, record lockfile digest + materialized `--db <directory>` + advisory DB revision, and pair `--no-fetch` with `--stale` (pinned offline snapshots > 90 days exit `2` otherwise) and `--no-yanked` (moving live yank checks to `V1`).
 
-### `cargo-deny` (`v0.22.3`)
+### `cargo-deny` (`v0.22+`) & `cargo-vet` (`0.10.x` GitHub Releases) -- Trusted Checkout or Isolated Sandbox ONLY
 ```bash
-# Reproducible offline V0 (prepopulated cache + pinned lockfile/policy):
+# Reproducible offline V0 (trusted checkout or isolated sandbox ONLY — invokes cargo metadata!):
 cargo deny --offline --frozen check licenses bans sources
-# Separate time-varying V1 advisory scan (or offline with a pinned advisory-db snapshot):
+# Separate time-varying V1 advisory scan (or offline with a pinned advisory-db directory):
 cargo deny check advisories
 ```
-- `licenses`, `bans` (banned crates + `multiple-versions` detecting any duplicate crate versions, including multiple versions within the same major), and `sources` (untrusted registries/git deps) run offline as deterministic `V0` when given `--offline --frozen` and pinned policy. Record missing offline inputs rather than silently fetching.
-- Configure `deny.toml` with an explicit SPDX `allow = [...]` list (not a weak blocklist) and pin target triples (`targets = [...]`) plus `Cargo.lock`.
-
-### `cargo-vet` (GitHub Releases, e.g. `0.10.x`) & Resolver Cooldowns
-- **Distribution & pinning:** `cargo-vet` publishes official binaries via Mozilla's GitHub Releases (do not assume every release tag is mirrored on crates.io); verify the pinned release version and binary checksum configured by the project.
-- **Policy coverage vs. malware detection:** Built-in criteria are **`safe-to-run`** and **`safe-to-deploy`** (any extra criteria such as `ub-risk-*` must be explicitly declared and mapped in `supply-chain/config.toml`). `cargo vet --locked --frozen` enforces project audit-chain policy against trusted org imports, local audits, and exemptions — an exemption or imported audit satisfies the gate without fresh human review, so report policy coverage, active exemptions, trust roots, and human delta audits explicitly rather than claiming automatic zero-day detection.
-- Where Rust `1.100+` resolver cooldowns (`registry.global-min-publish-age` or `registries.<name>.min-publish-age`) are configured, preserve them on dependency upgrades.
+- **`cargo-deny`:** `licenses` (explicit SPDX `allow = [...]`, pinned `targets = [...]`), `bans` (note `multiple-versions` catches duplicate versions across majors AND same-major duplicates arising on `0.x` vs `0.y` or alternate registries, since Cargo unifies `1.x` automatically), and `sources` run offline as `V0` with `--offline --frozen` and pinned policy.
+- **`cargo-vet`:** Official binaries ship via Mozilla GitHub Releases (verify pinned version & checksum). Built-in criteria are **`safe-to-run`** and **`safe-to-deploy`** (extra criteria like `ub-risk-*` must be declared in `supply-chain/config.toml`). Run `cargo vet --locked --frozen` strictly inside a trusted checkout or isolated sandbox, reporting policy coverage, exemptions, trust roots, and delta audits explicitly. Preserve Rust `1.100+` cooldowns (`registry.global-min-publish-age` / `registries.<name>.min-publish-age`) on upgrades.
 
 ### Candidate Unused Dependencies (`cargo-machete` vs `cargo-udeps`)
-- **Fast stable candidate scan:** `cargo machete` (`v0.10.1`, `MIT`) scans `Cargo.toml` heuristics on stable Rust; configure `[package.metadata.cargo-machete] ignored = [...]` for proc-macro, build-only, or link-side-effect crates.
-- **Compiler-artifact candidate scan:** `cargo +nightly udeps --workspace --all-targets` (`v0.1.61`) inspects compiler metadata on nightly, but still has documented blind spots (such as crates used only by doctests, macros, or inactive features/targets). Treat both tools as candidate finders and verify removals across all supported features, targets, and doctests.
+- `cargo machete` (`0.10+`, `MIT`, stable heuristics; configure `[package.metadata.cargo-machete] ignored`) and `cargo +nightly udeps --workspace --all-targets` (`0.1.61+`, compiler metadata, blind to doctests/macros/inactive features) are **candidate finders only** — require trusted/isolated checkout and verify removals across all features, targets, and doctests.
 
 ## 3. Architecture Boundaries, Feature Matrix & SemVer
 
-### Intra-Crate Module Cycles (`cargo-modules` `v0.28.0`)
-```bash
-cargo modules dependencies --acyclic --lib
-cargo modules orphans --deny   # bare `orphans` exits 0 with warnings; pass `--deny` to gate CI
-```
-- Cargo enforces crate-level DAG acyclicity on **normal and build dependencies** (while permitting some `dev-dependencies` cycles; inspect dev edges separately), and allows circular imports inside one crate. Run `cargo-modules --acyclic` for intra-crate cycles, and pass `--deny` on `orphans` only after confirming `#[cfg]` conditional modules are accounted for (otherwise label bare `orphans` advisory).
-- License note: `cargo-modules` is `MPL-2.0` (fine as a standalone dev/CI CLI; preserve MPL file notices per project policy if any MPL files are ever redistributed).
+- **`cargo-modules` (`0.28+`, `MPL-2.0`):** Cargo forbids cyclic normal/build crate deps (allowing some `dev-dependencies` cycles) but allows intra-crate module cycles. Run `cargo modules dependencies --acyclic --lib` and `cargo modules orphans --deny` (bare `orphans` exits `0`; verify `#[cfg]` modules first).
+- **`cargo-hack` (`0.6.47+`):**
+  - `cargo hack --no-dev-deps` temporarily edits real `Cargo.toml` files in place — run strictly in an isolated copy/checkout, never concurrently on a shared tree.
+  - Test every shipped feature tuple explicitly before using `--feature-powerset --depth 2` (depth 2 is a cost heuristic missing 3-way interactions). Avoid compile-only unused-feature heuristics.
+  - **Network download trap:** `cargo hack --rust-version check` unconditionally runs `rustup toolchain add <msrv>` over the network (even under `--print-command-list`!), violating offline/no-download rules — verify `rustup toolchain list` first and run `cargo +<msrv> check` against a pre-installed MSRV toolchain in hermetic CI.
+- **Public Source SemVer (`cargo-semver-checks` `0.52+`) vs. Binary C ABI:**
+  - Run `cargo semver-checks check-release --baseline-rev <pinned-tag-or-sha>` strictly when changes may affect the public artifact (including exported doctests) or owner-mandated CI (not on prose-only edits), honoring explicit compatibility promises under either `release_status` (skipping unpromised freezes in `pre-release` and distinguishing libraries from binaries).
+  - **CRITICAL:** Adding `#[non_exhaustive]` to an *already-released* exhaustive public `enum` or public-field `struct` IS a SemVer breaking change (breaking downstream exhaustive `match`es/struct literals).
+  - `cargo-semver-checks` checks implemented `rustdoc` JSON lints only (not macro expansions, MSRV, behavior, or C ABI layout). For promised C ABIs (`cdylib`/FFI), open a dedicated Slot 5 slice ([unsafe-ffi-formal.md](unsafe-ffi-formal.md)).
+- **Workspace hygiene & nested Cargo:** Pair `cargo hakari generate --diff` with `cargo hakari manage-deps --dry-run`; never run manifest-editing tools over symlinks into the live workspace. Invoke `xtask` explicitly (`cargo run -p xtask --bin xtask`). Preserve inherited `CARGO_*` policy in nested subprocesses, unsetting only specific diagnosed conflicts (e.g., `CARGO_TARGET_DIR`).
 
-### Feature Combinatorics & MSRV (`cargo-hack` `v0.6.47`)
-```bash
-# Run in an isolated checkout/copy when passing --no-dev-deps (temporarily edits Cargo.toml in place!):
-cargo hack check --each-feature --no-dev-deps
-cargo hack check --feature-powerset --depth 2 --no-dev-deps
-```
-- **Concurrent-tree edit hazard:** `cargo hack --no-dev-deps` temporarily modifies and restores real `Cargo.toml` files in place — never run it concurrently against a shared active build tree (use an isolated regular-file checkout/copy or omit `--no-dev-deps`).
-- **Explicit shipped tuples & heuristic depth:** `cargo-hack` verifies compilation, not runtime behavior. Test every shipped/supported feature combination explicitly before applying any combinatorial sampling budget; treat `--depth 2` (or `--skip`/`--group-features`) on large feature sets (e.g., `> 8` features) as an optional CI cost heuristic — three-feature interactions escape depth 2. Avoid compilation-only unused-feature heuristics (such as `cargo-unused-features`) that cannot observe runtime-selected features like TLS backends.
-- Verify declared crate `rust-version` (MSRV) with `cargo hack --rust-version check` when configured, keeping host analyzer toolchains separate from the tested crate MSRV.
+## 4. Quick-Reference Tool Selector
 
-### Public Source SemVer (`cargo-semver-checks` `v0.52.0`) vs. Binary C ABI
-```bash
-cargo semver-checks check-release --baseline-rev <pinned-tag-or-sha>
-```
-- **Pin baseline & scope:** Record the exact release baseline (`--baseline-rev` or pinned crate artifact, not a drifting "latest published"), target triple, feature set, and executed lint classes. Note that host tools (`cargo-semver-checks`, `cargo-deny`, `cargo-modules`) may require a newer host `rustc` than the analyzed crate's MSRV.
-- **Release-status & `#[non_exhaustive]` breaking-change guard:**
-  - Honor explicit compatibility promises under either `release_status`, and distinguish released public libraries from binaries.
-  - `pre-release` (without an explicit freeze promise): skip public-API SemVer freeze gates.
-  - `released` public libraries: run `cargo-semver-checks` on every PR. **CRITICAL:** Adding `#[non_exhaustive]` to an **existing released** exhaustive public `enum` or a `struct` with no private fields IS a SemVer breaking change (breaking downstream exhaustive `match` arms and struct literals). Apply `#[non_exhaustive]` when introducing a new type or during an owner-approved breaking major release; on existing types, compare against the prior interface and compile a representative downstream consumer.
-- **Source lints != full SemVer != C ABI binary layout:** `cargo-semver-checks` checks only its implemented `rustdoc` JSON lints — uncovered field/parameter type changes, macro expansions, MSRV shifts, and behavioral/protocol changes require signature inspection plus a representative downstream compile/integration fixture. It does **NOT** check C ABI binary layout: for `cdylib`/FFI crates promising a C ABI, dispatch a dedicated Slot 5 slice ([unsafe-ffi-formal.md](unsafe-ffi-formal.md)) comparing public C headers/exported symbols and running a precompiled N-1 consumer against the candidate library, binding release provenance/attestation to that exact promoted artifact digest.
-
-### Workspace Hygiene & Nested Cargo Subprocesses
-- **No symlinked mutable mirrors (`cargo-hakari`):** For read-only drift checks, run `cargo hakari generate --diff`. When a tool must edit manifests or lockfiles, never run it over symlinks pointing into the live workspace (writes through symlinks mutate active files before review); copy regular files into a freshly created, ownership-verified temporary directory (or clean worktree), review diffs, and apply explicitly.
-- **`xtask` invocation:** Select the configured workspace package and binary explicitly (e.g., `cargo run -p xtask --bin xtask` or the repository's documented alias), since neither `-p` nor `--bin` alone universally resolves ambiguity when default members exclude `xtask`.
-- **Nested Cargo subprocesses:** Do NOT strip all `CARGO_*` environment variables blindly (doing so removes intentional workspace/CI settings like `CARGO_NET_OFFLINE`, `CARGO_HOME`, `CARGO_BUILD_TARGET`, or registry configs). Preserve inherited policy and unset only specific, diagnosed conflicting variables (such as parent `CARGO_TARGET_DIR` overrides) when spawning nested Cargo commands.
-- **Polyglot monorepos:** Keep uncached Rust `cargo check` tasks decoupled from unrelated non-Rust task runners unless a shared target cache is intentionally configured.
-
-## 4. Quick-Reference Tool & Mode Matrix
-
-| Tool | Defect Class | Mode | Critical Gotcha |
-| :--- | :--- | :---: | :--- |
-| `cargo clippy` | Panics, async lock holds, large futures, unsafe docs | `V0` | Executes `build.rs`/proc-macros (isolate untrusted PRs); members need `[lints] workspace = true`; `clippy.toml` uses kebab-case `disallowed-methods`/`disallowed-types` |
-| `cargo fmt --check` | Formatting drift | `V0` | Avoid nightly-only `rustfmt.toml` options in stable CI |
-| `cargo audit --file <tmp>/Cargo.lock` | Known RustSec advisories / yanked crates | `V0` (`--no-fetch --db`) / `V1` | Copy verified regular-file `Cargo.lock` into fresh owned temp dir outside untrusted repo; pin `--db` + index or pass `--no-yanked` |
-| `cargo deny` | Licenses, duplicate versions, banned crates/sources | `V0` (`--offline --frozen`) / `V1` | `multiple-versions` catches same-major duplicates too; separate live advisory fetches into `V1` |
-| `cargo vet` | Supply-chain audit-chain policy coverage | `V0` (`--locked --frozen`) | Distributed via GitHub Releases; built-ins are `safe-to-run`/`safe-to-deploy`; report exemptions & trust roots explicitly |
-| `cargo machete` / `udeps` | Candidate unused `Cargo.toml` deps | `V0` | Candidate finders only — verify removals across features, targets, and doctests |
-| `cargo modules` | Intra-crate module cycles & orphan files | `V0` | Pass `orphans --deny` to fail CI (bare `orphans` exits 0); Cargo allows dev-dep cycles |
-| `cargo hack` | Broken `--no-default-features` / feature builds | `V0` | `--no-dev-deps` edits `Cargo.toml` in place (isolate from concurrent runs); test shipped tuples explicitly; `--depth 2` is a heuristic |
-| `cargo semver-checks` | Implemented `rustdoc` JSON Rust source API lints | `V0` (`released`) | Pin `--baseline-rev`; adding `#[non_exhaustive]` to existing released types breaks callers; does NOT prove C ABI binary layout (use Slot 5) |
+| Tool | Mode | Primary Section & Key Constraint |
+| :--- | :---: | :--- |
+| `cargo clippy` / `fmt` | `V0` | §0–§1: Isolated/trusted only; `--locked`; verify effective member lints; split `--benches`/`--examples` from `unwrap_used` deny |
+| `cargo-audit audit --file` | `V0` / `V1` | §2: Safe static-only fallback strictly outside checkout; canonical `base_tmp`; `--no-fetch --stale --db <dir> --no-yanked` |
+| `cargo deny` / `cargo vet` | `V0` / `V1` | §0, §2: Isolated/trusted only (reads `.cargo/config.toml`); `--offline --frozen` / `--locked --frozen`; live advisories in `V1` |
+| `cargo machete` / `udeps` | `V0` | §0, §2: Isolated/trusted candidate finders only — verify removals across features, targets, doctests |
+| `cargo modules` | `V0` | §0, §3: Isolated/trusted; `--acyclic --lib` and `orphans --deny` |
+| `cargo hack` | `V0` | §0, §3: Isolated copy for `--no-dev-deps`; check `rustup toolchain list` before `--rust-version` |
+| `cargo semver-checks` | `V0` | §0, §3: Isolated/trusted on public-artifact diffs; pin `--baseline-rev`; C ABI belongs in Slot 5 |

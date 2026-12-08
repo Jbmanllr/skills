@@ -1362,6 +1362,8 @@ function lexForSeamScan(rawSource, lang, ext = "") {
     const isJsx = ext === ".jsx" || ext === ".tsx";
     const stack = [{ kind: "code", braceDepth: 0 }];
     let prevKind = "start"; // "start" | "punct" | "ident" | "close" | "literal"
+    const CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+    const parenStack = [];
     let prevChar = "";
     let prevWord = "";
     let prevWasArrow = false;
@@ -1681,9 +1683,24 @@ function lexForSeamScan(rawSource, lang, ext = "") {
         i = j;
         continue;
       }
+      if (ch === "(") {
+        parenStack.push(prevKind === "ident" && CONTROL_PAREN_KEYWORDS.has(prevWord));
+        prevKind = "punct";
+        prevChar = "(";
+        prevWord = "";
+        prevWasArrow = false;
+        i += 1;
+        continue;
+      }
       if (ch === ")" || ch === "]") {
-        prevKind = "close";
-        prevChar = ch;
+        const isControlClose = ch === ")" && parenStack.length > 0 && parenStack.pop() === true;
+        if (isControlClose) {
+          prevKind = "start";
+          prevChar = "";
+        } else {
+          prevKind = "close";
+          prevChar = ch;
+        }
         prevWord = "";
         prevWasArrow = false;
         i += 1;
@@ -2137,7 +2154,7 @@ function scanProdFile(relPosix, lang, rawSource, findings, ext = "") {
       let cm;
       while ((cm = cmpRe.exec(noComments)) !== null) {
         const tok = cm[1] || cm[2];
-        const tokIdx = cm.index + cm[0].indexOf(tok);
+        const tokIdx = cm.index + (cm[1] ? cm[0].indexOf(tok) : cm[0].lastIndexOf(tok));
         if (!isTokenInCode(codeOnly, tokIdx)) continue;
         pushFinding(
           lineOf(cm.index),

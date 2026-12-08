@@ -129,23 +129,23 @@ export {
 
 const HELP_TEXT = `Usage:
   Execution mode:
-    node skills/harness-gating/scripts/harness-gate.mjs --cmd <command> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --cmd <command> [options]
 
   Probe & Adaptive Workers mode (delegates to gate-probe.mjs):
-    node skills/harness-gating/scripts/harness-gate.mjs --probe [--sample-sec 0|1] [options]
-    node skills/harness-gating/scripts/harness-gate.mjs --workers-for <profile> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --probe [--sample-sec 0|1] [options]
+    node <skill-dir>/scripts/harness-gate.mjs --workers-for <profile> [options]
 
   Preflight mode (delegates to gate-probe.mjs):
-    node skills/harness-gating/scripts/harness-gate.mjs --preflight [options]
+    node <skill-dir>/scripts/harness-gate.mjs --preflight [options]
 
   Plan & 2-Stage Resume mode (delegates resume/sharding to gate-resume.mjs):
-    node skills/harness-gating/scripts/harness-gate.mjs --plan [options]
-    node skills/harness-gating/scripts/harness-gate.mjs --resume-plan [--state-file <path>] [options]
+    node <skill-dir>/scripts/harness-gate.mjs --plan [options]
+    node <skill-dir>/scripts/harness-gate.mjs --resume-plan [--state-file <path>] [options]
 
   LPT Sharding & Duration EWMA mode (delegates to gate-resume.mjs):
-    node skills/harness-gating/scripts/harness-gate.mjs --shard-plan --tests-file <path> --shards <K> [options]
-    node skills/harness-gating/scripts/harness-gate.mjs --tests-file <path> --shard-junits <csv> [options]
-    node skills/harness-gating/scripts/harness-gate.mjs --update-durations --durations-file <path> --shard-junits <csv> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --shard-plan --tests-file <path> --shards <K> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --tests-file <path> --shard-junits <csv> [options]
+    node <skill-dir>/scripts/harness-gate.mjs --update-durations --durations-file <path> --shard-junits <csv> [options]
 
 Cross-OS test execution wrapper, adaptive CPU/RAM/cgroup sizing, fast preflight,
 2-stage post-fix resume, 3-regime fail-fast, LPT sharding with stale-key pruning,
@@ -209,6 +209,7 @@ Plan & Resume Options:
   --vitest-version <semver>       Installed Vitest version (enables --last-failed on >= 5.1 with --vitest-cache)
   --vitest-cache                  Indicate Vitest failure cache is present
   --last-failed-file <path>       Playwright last-run JSON file (verified non-empty before --last-failed)
+  --pytest-last-failed-file <p>   pytest .pytest_cache/v/cache/lastfailed path (verified non-empty before --lf)
   --playwright-project <name>     Optional Playwright project name to verify against .last-run.json metadata
 
 LPT Sharding & Duration EWMA Options:

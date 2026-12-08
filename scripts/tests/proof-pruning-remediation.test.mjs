@@ -910,3 +910,31 @@ test("seam-scan: detects expanded JS env forms, multi-language test-only exports
     assert.match(helpRes.stdout, /<skill-dir>\/scripts\/seam-scan\.mjs/);
   });
 });
+
+test("Audit P2/P3: Yoda NODE_ENV alias substring of 'test' and control-paren regex after if (cond)", () => {
+  withTempDir("seam-audit-edge-", (dir) => {
+    writeFixture(
+      dir,
+      "src/edge.ts",
+      [
+        "const e = process.env.NODE_ENV;",
+        "export const a = 'test' === e ? 1 : 2;",
+        "const t = process.env.NODE_ENV;",
+        "export const b = 'test' === t ? 1 : 2;",
+        "export function check(cond: boolean, s: string) {",
+        "  if (cond) /foo`bar/.test(s);",
+        "  return process.env.NODE_ENV === 'test';",
+        "}",
+        "",
+      ].join("\n"),
+    );
+    writeFixture(dir, "tests/ok.test.ts", "export const ok = true;\n");
+    const res = runSeamScan(["--root", dir, "--src-dirs", "src", "--test-globs", "tests/*.test.ts", "--format", "json"]);
+    assert.equal(res.status, 1, `expected blocking findings: ${res.stdout}`);
+    const payload = JSON.parse(res.stdout);
+    const lines = payload.findings.filter((f) => f.rule === "prod-test-env-branch").map((f) => f.line);
+    assert.ok(lines.includes(2), `missed Yoda alias 'e' on line 2: ${JSON.stringify(payload.findings)}`);
+    assert.ok(lines.includes(4), `missed Yoda alias 't' on line 4: ${JSON.stringify(payload.findings)}`);
+    assert.ok(lines.includes(7), `missed post-control-paren regex seam on line 7: ${JSON.stringify(payload.findings)}`);
+  });
+});

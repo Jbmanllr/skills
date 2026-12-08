@@ -34,7 +34,7 @@ Apply two empirical sizing boundaries before adding test selection: **never appl
 
 - Pair Turborepo `--affected` (`futureFlags.affectedUsingTaskInputs: true` + `transit` task) with `<skill-dir>/scripts/harness-gate.mjs --plan` against `merge-base` (`<base>...HEAD`) plus uncommitted working-tree paths (resolve `<skill-dir>` as the directory containing `SKILL.md`):
   ```bash
-  node <skill-dir>/scripts/harness-gate.mjs --repo <target-repo> --plan --base main --resume --state-file .scratch/gate-state.json --stamp-dir .scratch/stamps --format json
+  node <skill-dir>/scripts/harness-gate.mjs --repo <target-repo> --plan --base main --cmd "npm test" --resume --state-file .scratch/gate-state.json --stamp-dir .scratch/stamps --format json
   ```
 - **Positive docs-only classification:** Classify `docsOnly: true` ONLY when every changed path matches a strict positive allowlist of passive prose extensions (`.md`, `.rst`, `.adoc`) AND clears an explicit deny-list — **excluding** executable, contract, build, dependency, or fixture paths (`TESTING.md`, `AGENTS.md`, `CLAUDE.md`, `SKILL.md`, `requirements*.txt`, `constraints*.txt`, `CMakeLists.txt`, `*.txt`, `*.mdx`, and any path under `test/`, `tests/`, `fixture/`, `fixtures/`, `__fixtures__/`, or `testdata/`). Only when `docsOnly: true` may heavy DB, browser, and full-build gates be skipped in favor of fast docs/link/parity checks.
 - **Fail-open on uncertainty and `git diff` failure:** Any edit to shared configs, dependency lockfiles, build scripts, CI workflows, harness helpers, missing/non-ancestor base SHAs, non-zero `git diff` failures (`docsOnly: false`, select all tiers), or paths unmatched by `.gate-plan.json` MUST escalate to full verification scope rather than skipping checks.

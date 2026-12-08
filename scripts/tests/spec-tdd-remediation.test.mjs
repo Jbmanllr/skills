@@ -817,3 +817,26 @@ test("Adversarial edge cases: JSX zero-assert block with comment, tagged test.ea
     ]);
   });
 });
+
+test("Audit P3: JS control-paren regex after if (cond) does not blind subsequent assertions", () => {
+  withTempDir("weak-assert-audit-ctrl-", (dir) => {
+    const filePath = writeFixture(
+      dir,
+      "tests/ctrl-regex.test.ts",
+      [
+        "test('control paren regex followed by tautology', () => {",
+        "  const s = 'foo`bar';",
+        "  if (s.length > 0) /foo`bar/.test(s);",
+        "  expect(s).toBe(s);",
+        "});",
+        "",
+      ].join("\n"),
+    );
+    const res = runWeakAssert(["--files", filePath, "--format", "json"]);
+    assert.equal(res.status, 1, `expected tautological-assertion after if(cond) /regex/: ${res.stdout}`);
+    assert.ok(
+      res.payload.findings.some((f) => f.rule === "tautological-assertion" && f.line === 4),
+      `missing line 4 tautology: ${JSON.stringify(res.payload.findings)}`,
+    );
+  });
+});

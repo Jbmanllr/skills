@@ -7,9 +7,9 @@ import { fileURLToPath } from "node:url";
 import { parseArgs } from "node:util";
 
 const HELP_TEXT = `Usage:
-  node skills/harness-gating/scripts/gate-probe.mjs --probe [--sample-sec 0|1] [options]
-  node skills/harness-gating/scripts/gate-probe.mjs --workers-for <profile> [options]
-  node skills/harness-gating/scripts/gate-probe.mjs --preflight [options]
+  node <skill-dir>/scripts/gate-probe.mjs --probe [--sample-sec 0|1] [options]
+  node <skill-dir>/scripts/gate-probe.mjs --workers-for <profile> [options]
+  node <skill-dir>/scripts/gate-probe.mjs --preflight [options]
 
 Host/container CPU, RAM, cgroup v2, PSI, FD limit, and disk telemetry probe,
 adaptive worker sizing across 7 workload profiles, and <3s preflight admission check.

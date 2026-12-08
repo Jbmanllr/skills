@@ -36,16 +36,16 @@ import {
 
 const HELP_TEXT = `Usage:
   2-Stage Post-Fix Resume mode:
-    node skills/harness-gating/scripts/gate-resume.mjs --resume-plan [--state-file <path>] [options]
+    node <skill-dir>/scripts/gate-resume.mjs --resume-plan [--state-file <path>] [options]
 
   LPT Sharding & Duration EWMA mode:
-    node skills/harness-gating/scripts/gate-resume.mjs --lpt-plan --tests-file <path> --shards <K> [options]
-    node skills/harness-gating/scripts/gate-resume.mjs --shard-plan --tests-file <path> --shards <K> [options]
-    node skills/harness-gating/scripts/gate-resume.mjs --tests-file <path> --shard-junits <csv> [options]
-    node skills/harness-gating/scripts/gate-resume.mjs --update-durations --durations-file <path> --shard-junits <csv> [options]
+    node <skill-dir>/scripts/gate-resume.mjs --lpt-plan --tests-file <path> --shards <K> [options]
+    node <skill-dir>/scripts/gate-resume.mjs --shard-plan --tests-file <path> --shards <K> [options]
+    node <skill-dir>/scripts/gate-resume.mjs --tests-file <path> --shard-junits <csv> [options]
+    node <skill-dir>/scripts/gate-resume.mjs --update-durations --durations-file <path> --shard-junits <csv> [options]
 
   3-Regime Fail-Fast evaluation mode:
-    node skills/harness-gating/scripts/gate-resume.mjs --regime <preflight|local|ci> [options]
+    node <skill-dir>/scripts/gate-resume.mjs --regime <preflight|local|ci> [options]
 
 2-stage post-fix resume planner, working-tree inputDigest & Stage 2 reuse,
 3-regime fail-fast evaluator, Graham LPT duration sharding, clamped EWMA updates
@@ -1185,6 +1185,10 @@ const GLOBAL_INVALIDATION_BASENAMES = new Set([
   "pipfile.lock",
   "cargo.toml",
   "cargo.lock",
+  "gemfile",
+  "gemfile.lock",
+  "composer.json",
+  "composer.lock",
   "go.mod",
   "go.sum",
   "package.resolved",

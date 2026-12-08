@@ -235,6 +235,8 @@ const JS_REGEX_PRECEDING_KEYWORDS = new Set([
   "instanceof",
 ]);
 
+const JS_CONTROL_PAREN_KEYWORDS = new Set(["if", "while", "for", "with"]);
+
 function canStartJsRegex(prevNonSpace, prevIdent) {
   if (!prevNonSpace) return true;
   if (prevNonSpace === "<") return false;
@@ -272,6 +274,7 @@ function classifySource(rawSource, lang) {
     let prevNonSpace = "";
     let prevIdent = "";
     const templateBraceStack = [];
+    const parenStack = [];
 
     while (i < len) {
       const ch = source[i];
@@ -445,6 +448,21 @@ function classifySource(rawSource, lang) {
           prevIdent = "";
           continue;
         }
+      }
+
+      if (ch === "(") {
+        parenStack.push(JS_CONTROL_PAREN_KEYWORDS.has(prevIdent));
+        prevNonSpace = "(";
+        prevIdent = "";
+        i += 1;
+        continue;
+      }
+      if (ch === ")") {
+        const isControlClose = parenStack.length > 0 && parenStack.pop() === true;
+        prevNonSpace = isControlClose ? ";" : ")";
+        prevIdent = "";
+        i += 1;
+        continue;
       }
 
       if (!/\s/.test(ch)) {

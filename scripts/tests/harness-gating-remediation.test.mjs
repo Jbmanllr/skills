@@ -2150,3 +2150,51 @@ test("C10: --regime marks failFast.mode = post_run_advisory and --help documents
     assert.equal(data.failFast.mode, "post_run_advisory");
   });
 });
+
+test("Audit P2/P3: scoped Stage 2 digest includes Gemfile.lock & composer.lock and --help uses <skill-dir>/scripts/", async () => {
+  const resumeMod = await import(GATE_RESUME_URL);
+  withTempDir("hg-audit-locks-", (dir) => {
+    mkdirSync(join(dir, "src"), { recursive: true });
+    writeFileSync(join(dir, "src/app.rb"), "puts 1\n", "utf8");
+    writeFileSync(join(dir, "Gemfile.lock"), "GEM\n  specs:\n    rack (3.0.0)\n", "utf8");
+    writeFileSync(join(dir, "composer.lock"), '{"packages":[{"name":"a/b","version":"1.0.0"}]}\n', "utf8");
+    const d1 = resumeMod.computeWorkingTreeDigest({
+      repoDir: dir,
+      stepId: "unit",
+      argv: ["rspec"],
+      hostFingerprint: "h",
+      inputPaths: ["src"],
+    });
+    assert.ok(d1.filesHashed.includes("Gemfile.lock"));
+    assert.ok(d1.filesHashed.includes("composer.lock"));
+
+    writeFileSync(join(dir, "Gemfile.lock"), "GEM\n  specs:\n    rack (3.1.0)\n", "utf8");
+    const d2 = resumeMod.computeWorkingTreeDigest({
+      repoDir: dir,
+      stepId: "unit",
+      argv: ["rspec"],
+      hostFingerprint: "h",
+      inputPaths: ["src"],
+    });
+    assert.notEqual(d2.digest, d1.digest);
+
+    writeFileSync(join(dir, "composer.lock"), '{"packages":[{"name":"a/b","version":"1.1.0"}]}\n', "utf8");
+    const d3 = resumeMod.computeWorkingTreeDigest({
+      repoDir: dir,
+      stepId: "unit",
+      argv: ["rspec"],
+      hostFingerprint: "h",
+      inputPaths: ["src"],
+    });
+    assert.notEqual(d3.digest, d2.digest);
+  });
+
+  for (const scriptPath of [HARNESS_GATE, GATE_PROBE, GATE_RESUME]) {
+    const helpRes = runNodeScript(scriptPath, ["--help"]);
+    assert.equal(helpRes.status, 0);
+    assert.match(helpRes.stdout, /<skill-dir>\/scripts\//);
+    assert.doesNotMatch(helpRes.stdout, /node skills\/harness-gating\/scripts\//);
+  }
+  const gateHelp = runNodeScript(HARNESS_GATE, ["--help"]);
+  assert.match(gateHelp.stdout, /--pytest-last-failed-file/);
+});
